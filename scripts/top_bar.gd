@@ -19,6 +19,7 @@ const SCREENS := [
 const MAX_HEIGHT_PORTRAIT := 0.45   # share of the screen height the bar may use before it scrolls
 const MAX_HEIGHT_LANDSCAPE := 0.45
 const WHEEL_STEP_PX := 48
+const DEAD_ZONE_PX := 80   # the least width of the gap in the middle of the first row (the Fairphone camera); a bit wider than the word "Menu"
 const STATUS_ITEM_GAP := 10   # space between the items of the text list (about half a line)
 
 var scroll: ScrollContainer
@@ -48,13 +49,34 @@ func setup(current_scene: String, view_text: String) -> void:
 	box.add_theme_constant_override("separation", STATUS_ITEM_GAP)
 	scroll.add_child(box)
 
-	var row := HFlowContainer.new()
-	box.add_child(row)
-	_add_button(row, "Slower", func() -> void: GameState.change_warp(-1))
-	pause_button = _add_button(row, "Pause", func() -> void: GameState.toggle_pause())
-	_add_button(row, "Faster", func() -> void: GameState.change_warp(1))
+	# With the setting "Front Camera Blocks Center of Screen" (on by default) the first row has a gap in the middle: the time
+	# controls sit in the left half and the screen buttons in the right half, against the right edge, and between them is a gap
+	# of at least DEAD_ZONE_PX at the middle of the screen (the front camera of Jon's Fairphone is there), which grows with the
+	# width of the screen. With the setting off the row is the one of 0.2.20: one flowing row from the left.
+	var left_half: HFlowContainer
+	var row: HFlowContainer   # (the screen buttons)
+	if UserSettings.flag("camera_blocks_center"):
+		var top_row := HBoxContainer.new()
+		box.add_child(top_row)
+		left_half = HFlowContainer.new()
+		left_half.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		top_row.add_child(left_half)
+		var dead_zone := Control.new()
+		dead_zone.custom_minimum_size = Vector2(DEAD_ZONE_PX, 0)
+		top_row.add_child(dead_zone)
+		row = HFlowContainer.new()
+		row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.alignment = FlowContainer.ALIGNMENT_END
+		top_row.add_child(row)
+	else:
+		row = HFlowContainer.new()
+		box.add_child(row)
+		left_half = row
+	_add_button(left_half, "Slower", func() -> void: GameState.change_warp(-1))
+	pause_button = _add_button(left_half, "Pause", func() -> void: GameState.toggle_pause())
+	_add_button(left_half, "Faster", func() -> void: GameState.change_warp(1))
 	if view_text != "":   # a screen without a view button passes ""
-		view_button = _add_button(row, view_text, func() -> void: view_pressed.emit())
+		view_button = _add_button(left_half, view_text, func() -> void: view_pressed.emit())
 	for screen in SCREENS:
 		var path: String = screen[1]
 		if path != current_scene:
@@ -63,8 +85,7 @@ func setup(current_scene: String, view_text: String) -> void:
 					UserSettings.settings_return = current_scene   # (the Back button of Settings then returns here)
 				navigate.emit(path))
 			if path == "res://ship_design.tscn":
-				design_button = button
-				button.visible = false
+				design_button = button   # (visible all the time, see set_design_visible)
 
 	var time_row := HBoxContainer.new()
 	box.add_child(time_row)
@@ -108,7 +129,7 @@ func add_row() -> HFlowContainer:
 	return row
 
 
-## The Ship design button is only offered where the ship is at a shipyard.
+## The Ship design button (visible all the time since 0.2.20; GameState.design_available will grey it out later).
 func set_design_visible(value: bool) -> void:
 	if design_button != null:
 		design_button.visible = value

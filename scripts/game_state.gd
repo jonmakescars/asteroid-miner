@@ -785,9 +785,30 @@ static func planner_available(focus_id: String) -> bool:
 	return body == focus_id or bodies[body]["parent"] == focus_id or not plan.is_empty()
 
 
-## The ship designer is offered in a system with a shipbuilding facility, when the ship is at it.
-static func design_available(focus_id: String) -> bool:
-	return ship_body() == focus_id and not facility_of_kind(focus_id, "shipyard").is_empty()
+## Whether the Ship design item in the menu bar can be used: always (B-052, 0.2.20), the designer can be opened at any time. Whether the
+## design can be CHANGED is design_lock_reason().
+static func design_available(_focus_id: String) -> bool:
+	return true
+
+
+## Why the ship design is locked against changes (0.2.22, decided by Jon on 29 Nov), or "" when it can be changed: the ship has to be in
+## orbit round a body with a shipyard, and neither under thrust or aerobraking (a burn, including the turn of the ship before it) nor
+## committed to a launched plan that has not left yet. Not built yet: a ship that changes itself on board (materials, equipment and
+## labour carried along) and the time a change needs; landing does not exist, a ship at a shipyard is in orbit round its body.
+static func design_lock_reason() -> String:
+	if legs.is_empty():
+		return ""   # (no game running yet: the designer works on the saved design)
+	var body := ship_body()
+	if body == "":
+		return "The ship is on its way between bodies. Its design can only be changed in orbit at a shipyard."
+	if facility_of_kind(body, "shipyard").is_empty():
+		return "There is no shipyard at %s. The design can only be changed in orbit at a shipyard (or by a ship that carries what it needs to rebuild itself, which does not exist yet)." % str(bodies[body]["name"])
+	for window: Dictionary in manoeuvre_windows():
+		if time_jd >= float(window["t0"]) - float(window["lead"]) and time_jd <= float(window["t1"]):
+			return "The ship is under thrust or aerobraking now. The design cannot be changed during a burn."
+	if not plan.is_empty() and bool(plan.get("committed", false)) and not bool(plan.get("departure_done", false)):
+		return "A launched plan is waiting for its departure. Abort it to change the design."
+	return ""
 
 
 # ---------------------------------------------------------------- heat shield

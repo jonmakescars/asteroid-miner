@@ -43,6 +43,7 @@ var scroll_box: ScrollContainer      # the scrolled screen
 var margin_box: MarginContainer      # its margin; the bottom margin grows by the height of the on-screen keyboard
 var keyboard_pad := -1               # the keyboard height (in screen units) that the bottom margin was made for
 var last_focus: Control = null
+var lock_reason := ""                # not empty: the design is locked against changes (GameState.design_lock_reason)
 
 
 func _ready() -> void:
@@ -51,8 +52,12 @@ func _ready() -> void:
 	UserSettings.apply_text_scale(self)
 	if not _load_engines():
 		return
+	GameState.load_data()
+	lock_reason = GameState.design_lock_reason()
 	_apply_saved_design()
 	_build_ui()
+	if lock_reason != "":
+		_lock_controls()
 	_refresh()
 
 
@@ -121,6 +126,13 @@ func _build_ui() -> void:
 	mission_button.pressed.connect(func() -> void: get_tree().change_scene_to_file("res://main.tscn"))
 	box.add_child(mission_button)
 	_add_heading(box, "Ship design (prototype step 5)")
+	if lock_reason != "":
+		var lock_label := Label.new()
+		lock_label.text = "Locked: " + lock_reason
+		lock_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lock_label.custom_minimum_size = Vector2(100, 0)
+		lock_label.add_theme_color_override("font_color", UserSettings.colour("warning"))
+		box.add_child(lock_label)
 	var name_row := HBoxContainer.new()
 	box.add_child(name_row)
 	var name_label := Label.new()
@@ -130,6 +142,7 @@ func _build_ui() -> void:
 	name_row.add_child(name_label)
 	var name_edit := LineEdit.new()
 	name_edit.text = ship_name
+	name_edit.name = "NameEdit"
 	name_edit.custom_minimum_size = Vector2(180, 0)
 	name_edit.max_length = 40
 	name_edit.text_changed.connect(func(text: String) -> void:
@@ -162,6 +175,21 @@ func _build_ui() -> void:
 	result_label.custom_minimum_size = Vector2(100, 0)
 	result_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	box.add_child(result_label)
+
+
+## Locks the design (0.2.22): the controls cannot be changed and the design is not saved (see _save_design).
+func _lock_controls() -> void:
+	var name_edit := find_child("NameEdit", true, false) as LineEdit
+	if name_edit != null:
+		name_edit.editable = false
+	var controls: Array = [payload_ctl, shield_ctl]
+	for ctls in stage_ctls:
+		for key in ["propellant", "thrust", "durability"]:
+			controls.append(ctls[key])
+		(ctls["engine"] as OptionButton).disabled = true
+	for control: Dictionary in controls:
+		(control["edit"] as LineEdit).editable = false
+		(control["slider"] as HSlider).editable = false
 
 
 func _add_heading(parent: Control, text: String) -> void:
@@ -372,6 +400,8 @@ func _input(event: InputEvent) -> void:
 ## tank data of the equivalent single stage: total propellant, the average exhaust velocity weighted by
 ## propellant mass, and the dry mass that gives the same total delta-v (rocket equation).
 func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_analysis: Dictionary) -> void:
+	if lock_reason != "":
+		return   # (locked: the design stays as it is)
 	var file := FileAccess.open(DESIGN_PATH, FileAccess.WRITE)
 	if file == null:
 		return

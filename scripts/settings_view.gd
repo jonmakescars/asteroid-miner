@@ -78,6 +78,8 @@ func _ready() -> void:
 			"Phones and tablets only.")
 	_add_choice(rows, "frame_cap", "Frame rate limit", [[30.0, "30 fps"], [60.0, "60 fps"]])
 	_add_check(rows, "show_frame_rate", "Show frame rate", "Adds a line with the current frames per second to the text at the top of the orbit map.")
+	_add_check(rows, "camera_blocks_center", "Front Camera Blocks Center of Screen",
+			"Leaves a gap in the middle of the menu bar at the top, where the front camera of some phones sits. Off: the buttons use the whole width. Takes effect when the map or another screen is opened again.")
 	_add_check(rows, "lighting_shader", "Lighting shader",
 			"When off, the bodies and the ship are drawn flat, without light and shadow (a fallback). Takes effect when the map is opened again.")
 	_add_section(rows, "Units")

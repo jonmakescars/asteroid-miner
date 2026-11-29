@@ -5,7 +5,7 @@ extends Control
 ##    that can launch (it is in orbit around the body in view or one of its moons), or while a plan waits;
 ##  - ship operations (refuel, load facility kits at a shipyard, deploy a kit) appear with the planner,
 ##    each only where it is possible;
-##  - the Ship design button in the top bar appears where the ship is at a shipyard.
+##  - the Ship design button in the top bar is always there (B-052; it will be greyed out later where a ship cannot be changed).
 ## "Plan" finds the next launch window and the burns; "Launch" commits the plan; then run time forward
 ## (or use "Skip to Departure") and watch the ship follow its orbit legs.
 
