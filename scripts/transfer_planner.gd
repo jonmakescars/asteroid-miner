@@ -273,6 +273,21 @@ static func lambert_transfer(gm: float, origin_fn: Callable, target_fn: Callable
 	}
 
 
+## Where a transfer has to end to arrive on the capture orbit (0.2.23, B-036): not at the centre of the target but displaced by the
+## impact parameter b of the approach hyperbola, to the side the capture orbit needs (way 1: a counter-clockwise orbit round the
+## target, -1: clockwise). v_arrival: the ship's velocity at the end of the transfer, target_velocity: that of the target, both in the
+## frame of the transfer; rp: the periapsis radius of the capture orbit. Returns the offset vector to add to the target's position
+## (b = rp * sqrt(1 + 2 gm / (rp v^2)), v the speed of the ship relative to the target; checked in a script).
+static func aim_offset(v_arrival: Vector2, target_velocity: Vector2, target_gm: float, rp: float, way: int) -> Vector2:
+	var v_relative := v_arrival - target_velocity
+	var speed2 := v_relative.length_squared()
+	if speed2 < 1.0e-9 or rp <= 0.0:
+		return Vector2.ZERO
+	var b := rp * sqrt(1.0 + 2.0 * target_gm / (rp * speed2))
+	var direction := v_relative.normalized()
+	return Vector2(direction.y, -direction.x) * float(way) * b
+
+
 ## Burn from a circular parking orbit straight onto the transfer (both around the same body).
 static func departure_dv_bound(transfer: Dictionary, gm: float) -> float:
 	var r1 := float(transfer["r1"])

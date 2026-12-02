@@ -27,7 +27,7 @@ const DEFAULTS := {
 	"orientation": "auto",     # "auto", "portrait" or "landscape" (phones and tablets)
 	"show_frame_rate": true,   # the frame rate in the info text of the orbit map
 	"frame_cap": 60.0,         # frames per second: 30.0 or 60.0
-	"camera_blocks_center": true,   # a gap in the middle of the top bar (front camera); takes effect when a screen is opened
+	"camera_blocks_center": false,   # a least width of the gap in the top bar (front camera); off since 0.2.26; takes effect when a screen is opened
 	"lighting_shader": true,   # false: bodies and ship are drawn flat, without light and shadow
 }
 

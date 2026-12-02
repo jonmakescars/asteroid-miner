@@ -148,6 +148,8 @@ var abort_button: Button
 var keep_button: Button
 var warning_label: Label
 var launch_dialog: ConfirmationDialog
+var abort_mission_button: Button
+var abort_dialog: ConfirmationDialog
 var lost_overlay: ShipLostOverlay
 var skip_button: Button
 var refuel_button: Button
@@ -209,6 +211,16 @@ func _build_ui() -> void:
 	skip_button = _add_button(row, "Skip to Departure & Launch", _on_skip)
 	abort_button = _add_button(row, "Abort launch", _on_abort)
 	keep_button = _add_button(row, "Keep current course", _on_keep_course)
+	abort_mission_button = _add_button(row, "Abort mission", func() -> void: abort_dialog.popup_centered(Vector2i(int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0)), 0)))
+	abort_dialog = ConfirmationDialog.new()
+	abort_dialog.title = "Abort the mission?"
+	abort_dialog.dialog_text = "The ship stays on its present orbit or course. The rest of the plan (the arrival and the capture burn, or the burns still to come) is cancelled and costs no propellant. You can plan a new course afterwards."
+	abort_dialog.ok_button_text = "Abort mission"
+	abort_dialog.cancel_button_text = "Keep going"
+	abort_dialog.dialog_autowrap = true
+	abort_dialog.wrap_controls = true
+	abort_dialog.confirmed.connect(_do_abort_mission)
+	add_child(abort_dialog)
 	launch_dialog = ConfirmationDialog.new()
 	launch_dialog.title = "Warning"
 	launch_dialog.ok_button_text = "Launch anyway"
@@ -798,47 +810,31 @@ func _postpone_for_route(make_plan: Callable, result: Dictionary) -> Dictionary:
 	var body_name := str(GameState.bodies[str(conflict["body"])]["name"])
 	var original_departure := float(result["t_dep"])
 	var turn := GameState.half_turn_days()
-	var limit := maxf(GameState.dv_left_kms(), (float(result["dv_departure"]) + float(result["dv_arrival"])) * ROUTE_SHIFT_DV_MARGIN)
+	var ideal_dv := float(result["dv_departure"]) + float(result["dv_arrival"])   # (the plan at the best window, before any shift)
+	# (0.2.27, B-063) The cost of the delay is compared like with like: the same solver (a fixed departure) at the original time, not the
+	# window search, which does not give exactly the same delta v for the same time.
+	var ideal_fixed: Dictionary = make_plan.call(original_departure, original_departure, false)
+	if not ideal_fixed.has("error"):
+		ideal_dv = minf(ideal_dv, float(ideal_fixed["dv_departure"]) + float(ideal_fixed["dv_arrival"]))
+	var limit := maxf(GameState.dv_left_kms(), ideal_dv * ROUTE_SHIFT_DV_MARGIN)
 	var steps := int(ROUTE_SHIFT_MAX_DAYS / ROUTE_SHIFT_STEP_DAYS)
-	# Test line: why the tries failed (remove when the shift is confirmed to work).
-	var tried := 0
-	var no_plan := 0
-	var other_time := 0
-	var too_soon := 0
-	var too_costly := 0
-	var blocked := 0
-	var full_failed := 0
-	var first_error := ""
-	var cheapest := 1.0e9
 	for k in range(1, steps + 1):
 		for direction in [1.0, -1.0]:
 			var t := original_departure + float(direction) * float(k) * ROUTE_SHIFT_STEP_DAYS
-			tried += 1
 			var quick: Dictionary = make_plan.call(t, t, true)
-			if quick.has("error"):
-				no_plan += 1
-				first_error = str(quick["error"]) if first_error == "" else first_error
-				continue
-			if absf(float(quick["t_dep"]) - t) > 1.0e-6:
-				other_time += 1
+			if quick.has("error") or absf(float(quick["t_dep"]) - t) > 1.0e-6:
 				continue
 			if t < time_jd + MIN_LAUNCH_DELAY_DAYS + turn + 0.5 * GameState.burn_days(float(quick["dv_departure"])):
-				too_soon += 1
 				continue   # too soon: the ship needs time to turn and for the burn
-			var cost := float(quick["dv_departure"]) + float(quick["dv_arrival"])
-			cheapest = minf(cheapest, cost)
-			if cost > limit:
-				too_costly += 1
+			if float(quick["dv_departure"]) + float(quick["dv_arrival"]) > limit:
 				continue
 			if not GameState.route_conflict(quick, parked).is_empty():
-				blocked += 1
 				continue
 			var shifted: Dictionary = make_plan.call(t, t, false)
 			if shifted.has("error") or not GameState.route_conflict(shifted, parked).is_empty():
-				full_failed += 1
 				continue
-			shifted["route_note"] = "Optimal launch window not possible. Launch moved %+.1f days until %s is out of the way." % [
-					t - original_departure, body_name]
+			shifted["route_note"] = "Optimal launch window not possible. Launch moved %+.1f days until %s is out of the way.%s" % [
+					t - original_departure, body_name, _delay_cost_text(ideal_dv, shifted)]
 			return shifted
 	var step := 1.0
 	for _attempt in 25:
@@ -850,14 +846,33 @@ func _postpone_for_route(make_plan: Callable, result: Dictionary) -> Dictionary:
 		if conflict.is_empty():
 			break
 		step *= 1.4
-	var shift_report := " [Route shift test: tried %d, no plan %d (%s), other time %d, too soon %d, too costly %d (cheapest %.2f km/s, limit %.2f), still blocked %d, full plan failed %d]" % [
-			tried, no_plan, first_error, other_time, too_soon, too_costly, cheapest, limit, blocked, full_failed]
 	if conflict.is_empty():
 		result["route_note"] = "Launch postponed by %.1f days: the route would pass through the sphere of influence of %s.%s" % [
-				float(result["t_dep"]) - original_departure, body_name, shift_report]
+				float(result["t_dep"]) - original_departure, body_name, _delay_cost_text(ideal_dv, result)]
 	else:
 		result["route_note"] = "Warning: the route passes through the sphere of influence of %s." % str(GameState.bodies[str(conflict["body"])]["name"])
 	return result
+
+
+## (B-058) The extra delta v a later or shifted launch costs, against the plan at the best window; the burns line shows the
+## delta v of the plan that is actually flown.
+func _delay_cost_text(ideal_dv: float, shifted: Dictionary) -> String:
+	var extra := float(shifted["dv_departure"]) + float(shifted["dv_arrival"]) - ideal_dv
+	if extra < 0.0005:
+		return ""   # (0.2.27, B-063, decided by Jon) no extra cost: no message about the delta v
+	return " The delay costs %.0f %s of extra delta v." % [UnitFormat.speed_ms(extra * 1000.0), UnitFormat.speed_ms_unit()]
+
+
+## (B-056) One line for the plan text: when the course correction is made and why.
+func _burn_time_note(timing: Dictionary, target_id: String) -> String:
+	var target_name := str(bodies[target_id]["name"])
+	match str(timing["kind"]):
+		"apoapsis":
+			return "Course change burn: in %s, at the apoapsis relative to %s (the ship is rising away from it; the farthest point is the most efficient place for the burn)." % [
+					_span_text(float(timing["t"]) - time_jd), target_name]
+		"none":
+			return "Course change burn: as soon as possible (the ship is rising away from %s, but its present course has no farthest point before it ends)." % target_name
+	return "Course change burn: as soon as possible (the ship is falling towards %s)." % target_name
 
 
 func _on_plan() -> void:
@@ -899,12 +914,24 @@ func _make_plan(keep_aero_off: bool) -> void:
 		if GameState.saved_plan.is_empty() and not plan.is_empty() and plan["committed"]:
 			GameState.saved_plan = plan
 		result = _plan_with_delay(func(start: float, _fixed: float, _quick: bool) -> Dictionary:
-			return CourseChange.make_plan(target_id, start, GameState.target_orbits.get(target_id, {})))
+			# (0.2.26, B-056) The burn is at once when the ship falls towards the target, and at the apoapsis relative to it
+			# when it rises away (even if that is days away).
+			var timing := CourseChange.burn_time(target_id, start)
+			var course := CourseChange.make_plan(target_id, float(timing["t"]), GameState.target_orbits.get(target_id, {}))
+			if not course.has("error"):
+				course["burn_note"] = _burn_time_note(timing, target_id)
+			return course)
 	else:
 		var parked := GameState.parked_leg()
 		if parked.is_empty():
 			return
-		legs = [parked]
+		# (0.2.25, B-055) Between the burns of a running plan the ship is in an orbit, but the plan and its later legs must stay while the
+		# planner is open (they were dropped, which ended the running burn even when the new plan was cancelled): keep them, as in a
+		# course change; only a launched new plan replaces them.
+		if not plan.is_empty() and plan["committed"] and GameState.saved_plan.is_empty():
+			GameState.saved_plan = plan
+		if GameState.saved_plan.is_empty():
+			legs = [parked]
 		result = _plan_with_delay(func(start: float, fixed: float, quick: bool) -> Dictionary:
 			return MissionPlanner.make_plan(str(parked["parent"]), parked["segment"], target_id,
 					start, GameState.target_orbits.get(target_id, {}), fixed, quick))
@@ -994,12 +1021,29 @@ func _on_abort() -> void:
 	if plan.get("midflight", false):
 		legs = plan["legs_before"]
 		GameState.saved_plan = plan["replaces"]
+	elif plan.has("replaces"):   # (a new plan launched in the middle of a running plan: the old one comes back, the launch cost too)
+		GameState.budget_eur += GameState.mission_cost_eur
+		legs = plan["legs_before"]
+		GameState.saved_plan = plan["replaces"]
 	else:
 		GameState.budget_eur += GameState.mission_cost_eur
 		legs = [legs[0]]
 	_sync_aero()
 	_sync_orbit_control()
 	message = "Launch aborted. The plan is unchanged: change what you like and press Launch again."
+
+
+## Aborts the running mission after its departure burn (0.2.24): the ship stays on its orbit or course. An open draft of a course
+## change is dropped first.
+func _do_abort_mission() -> void:
+	if not GameState.can_abort_mission():
+		return
+	if not GameState.saved_plan.is_empty():
+		_drop_draft(false)
+	GameState.abort_mission()
+	paused = true
+	warp_index = 0
+	_sync_orbit_control()
 
 
 func _do_launch() -> void:
@@ -1022,7 +1066,16 @@ func _do_launch() -> void:
 		legs.append(transfer_leg)
 	else:
 		GameState.budget_eur -= GameState.mission_cost_eur
-		legs = [legs[0], transfer_leg]
+		if not GameState.saved_plan.is_empty():
+			# (0.2.25) A new plan from an orbit in the middle of a running plan: that plan and its later legs are replaced
+			# (kept for "Abort launch", which brings them back).
+			plan["legs_before"] = legs.duplicate()
+			plan["replaces"] = GameState.saved_plan
+			GameState.saved_plan = {}
+			var parked_now := GameState.parked_leg()
+			legs = [parked_now if not parked_now.is_empty() else legs[0], transfer_leg]
+		else:
+			legs = [legs[0], transfer_leg]
 	legs.append_array(plan["capture_legs"])
 
 
@@ -1238,6 +1291,7 @@ func _update_ui() -> void:
 	plan_button.text = "Cancel" if not plan.is_empty() and not plan["committed"] else "Plan"
 	target_picker.disabled = destination_ids.is_empty() or burn_pending
 	keep_button.visible = not GameState.saved_plan.is_empty()
+	abort_mission_button.visible = GameState.can_abort_mission()   # (0.2.24)
 	var draft_bad: bool = not plan.is_empty() and not plan["committed"] and str(plan.get("outcome", "ok")) != "ok"
 	var warnings: PackedStringArray = []
 	if draft_bad:
@@ -1456,6 +1510,11 @@ func _info_text() -> String:
 		lines.append("Mission time: %s (launched %s)" % [_span_text(since_zero), GameState.date_text(_mission_zero())])
 	lines.append("Arrival%s: %s (flight %s)" % [" at " + str(plan["target_name"]) if plan.has("via_moon_id") else "",
 			GameState.date_text(float(plan["t_arr"])), _span_text(float(plan["flight_days"]))])
+	if plan.has("burn_note"):   # (0.2.26, B-056)
+		lines.append(str(plan["burn_note"]))
+	if float(plan.get("aim_miss_km", 0.0)) > 0.0:   # (0.2.23, B-036)
+		lines.append("Aim: the transfer ends %s %s from the centre of %s, where the approach to the capture orbit comes in." % [
+				GameState.thousands(roundi(UnitFormat.length(float(plan["aim_miss_km"])))), UnitFormat.length_unit(), plan["target_name"]])
 	if plan.has("follow_up"):
 		lines.append("Total mission time to %s: %s (flight to %s %s, then %s at %s and the transfer to %s)" % [
 				plan["via_moon_name"], _span_text(float(plan["via_total_days"])), plan["target_name"], _span_text(float(plan["flight_days"])),
@@ -1627,8 +1686,8 @@ func _draw_ship_orbit(half_extent: float) -> void:
 	# On the way inside the local view of another body, the blue route of that view is the ship's course (and the
 	# ship is drawn on it), so the orbit of the transfer leg is not drawn as a second line.
 	var context := GameState.ship_context_id
-	if str(leg["kind"]) == "transfer" and context != "" and context != parent_id:
-		return
+	if str(leg["kind"]) == "transfer" and context != "" and context != parent_id and not plan.is_empty():
+		return   # (without a plan, after "Abort mission", there is no blue route: the ring of the leg is drawn, B-061)
 	var apoapsis := float(segment["semi_major_axis_km"]) * (1.0 + float(segment["eccentricity"]))
 	var above_body_px := (apoapsis - float(bodies[parent_id]["radius_km"])) * cam_scale
 	if above_body_px * 1.0 < 2.0 or apoapsis * cam_scale > LINE_FADE_BIG_HALF_SCREENS.y * half_extent:
@@ -1694,10 +1753,39 @@ func _draw_scene(frame_id: String, centre: Vector2, px_per_km: float) -> void:
 			path.append(_to_screen(position_km, centre, px_per_km))
 		draw_polyline(path, _fade(_course(0.9)), _lw(1.5), true)
 	_draw_local_route(frame_id, centre, px_per_km)
+	_draw_ship_course(frame_id, centre, px_per_km)
 	_draw_body(frame_id, centre, px_per_km)
 	for kid_id in kid_ids:
 		var segment := Kepler.segment_at(bodies[kid_id]["orbit_segments"], time_jd)
 		_draw_body(kid_id, _to_screen(Kepler.position_at(segment, time_jd), centre, px_per_km), px_per_km)
+
+
+const SHIP_COURSE_MAX_DAYS := 200.0   # the course of a ship without a plan is drawn this far ahead at most
+
+## (B-061) The course of the ship when there is no plan (after "Abort mission"): the rest of its transfer leg, drawn in the
+## local view of the body whose space the ship is in, from the ship forwards until it leaves the view. With a plan the
+## blue route of the plan is the course (_draw_local_route); in the view of the leg's own centre the ring of the leg is drawn.
+func _draw_ship_course(frame_id: String, centre: Vector2, px_per_km: float) -> void:
+	if not plan.is_empty() or not GameState.ship_in_transit() or GameState.ship_context_id != frame_id:
+		return
+	var leg: Dictionary = GameState.legs[GameState.leg_index_at(time_jd)]
+	if str(leg["kind"]) != "transfer" or str(leg["parent"]) == frame_id:
+		return
+	var radius_km := GameState.view_radius_km(frame_id, time_jd)
+	var path := PackedVector2Array()
+	path.append(_to_screen(GameState.leg_rel_with_offsets(leg, frame_id, time_jd), centre, px_per_km))
+	var step_seconds := 60.0
+	for _k in 200:
+		var t := time_jd + step_seconds / 86400.0
+		if t > time_jd + SHIP_COURSE_MAX_DAYS:
+			break
+		var rel := GameState.leg_rel_with_offsets(leg, frame_id, t)
+		path.append(_to_screen(rel, centre, px_per_km))
+		if rel.length() > radius_km * 1.05:
+			break
+		step_seconds *= 1.12
+	if path.size() > 1:
+		draw_polyline(path, _fade(_course(0.9)), _lw(1.5), true)
 
 
 ## The parts of the planned route that lie inside the local view of a body: the escape from the body the ship
@@ -1879,9 +1967,9 @@ func _update_sky() -> void:
 				shader_material.shader = shader
 				node.material = shader_material
 			else:
-				var material := CanvasItemMaterial.new()
-				material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
-				node.material = material
+				var add_material := CanvasItemMaterial.new()
+				add_material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+				node.material = add_material
 			sky_nodes.append([node, str(layer[1])])
 			created = true
 		if not created:
@@ -1957,20 +2045,21 @@ func _apply_sprites() -> void:
 			node.offset = -(info["pivot"] as Vector2)
 			node.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 			var night_of := str(request.get("night_of", ""))
-			var material: ShaderMaterial = null
+			var sprite_material: ShaderMaterial = null
 			if bool(request.get("additive", false)):
 				var add := CanvasItemMaterial.new()   # (halo layers add their light to the picture)
 				add.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
 				node.material = add
 			if night_of != "":
-				material = SpriteLibrary.night_material(SpriteLibrary.entry(night_of).get("normal") as Texture2D)   # (the lights of a body, lit by its normal map)
+				sprite_material = SpriteLibrary.night_material(SpriteLibrary.entry(night_of).get("normal") as Texture2D)   # (the lights of a body, lit by its normal map)
 			else:
-				material = SpriteLibrary.lit_material(info["normal"] as Texture2D)
-			if material != null:
-				node.set_meta("lit_material", material)
+				sprite_material = SpriteLibrary.lit_material(info["normal"] as Texture2D)
+			if sprite_material != null:
+				node.set_meta("lit_material", sprite_material)
 			sprite_layer.add_child(node)
 			sprite_nodes[node_key] = node
-		var lit_material: ShaderMaterial = node.get_meta("lit_material", null)
+		# (0.2.26a, B-064) get_meta(key, null) logs an error when the key is missing, every frame for every sprite without a lit material: ask first.
+		var lit_material: ShaderMaterial = node.get_meta("lit_material") if node.has_meta("lit_material") else null
 		if str(request.get("night_of", "")) != "" and lit_material == null:
 			node.visible = false   # (no shader or normal map: the lights would show all round, so they are left out)
 			continue
@@ -2033,10 +2122,10 @@ func _apply_ship() -> void:
 		ship_node.offset = -pivot
 		ship_node.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 		ship_node.scale = Vector2.ONE * SHIP_LENGTH_PX / (info["texture"] as Texture2D).get_size().x
-		var material := SpriteLibrary.lit_material(info["normal"] as Texture2D)
-		if material != null:
-			material.set_shader_parameter("sun_elevation", 0.56)
-			ship_node.material = material
+		var ship_lit := SpriteLibrary.lit_material(info["normal"] as Texture2D)
+		if ship_lit != null:
+			ship_lit.set_shader_parameter("sun_elevation", 0.56)
+			ship_node.material = ship_lit
 		ship_layer.add_child(ship_node)
 		if info["glow"] != null:
 			var glow := Sprite2D.new()

@@ -126,9 +126,61 @@ static func destinations() -> Array:
 	return result
 
 
+const BURN_SEARCH_MAX_DAYS := 400.0   # the farthest point is looked for this far ahead at most
+const BURN_SEARCH_STEPS := 480
+const BURN_END_MARGIN_DAYS := 0.5     # the burn is at least this long before the leg of the present course ends
+
+
+## (0.2.26, B-056) When to make a course correction towards target_id, not before earliest (a Julian date). While the ship is
+## falling towards the target body (its distance to it is getting smaller) the burn is made at once. While it is rising away
+## from it, the burn waits for the apoapsis of the present course relative to that body (the farthest point), even if that is
+## days away, because that is the most efficient place for it. Returns {"t": burn time, "kind": "now", "apoapsis" or "none"}.
+## "none": rising away, but the course has no farthest point before its leg ends, so the burn is at once.
+static func burn_time(target_id: String, earliest: float) -> Dictionary:
+	var leg: Dictionary = GameState.legs[GameState.leg_index_at(GameState.time_jd)]
+	if not str(leg["kind"]) in ["transfer", "aero"]:
+		return {"t": earliest, "kind": "now"}
+	var frame := str(leg["parent"])
+	var segment: Dictionary = leg["segment"]
+	var distance := func(t: float) -> float:
+		var ship: Vector2 = Kepler.position_at(segment, t)
+		if target_id == frame:
+			return ship.length()
+		return (ship - GameState.body_rel(target_id, t)).length()
+	var step_day := 0.01   # (about 15 minutes)
+	if float(distance.call(earliest + step_day)) <= float(distance.call(earliest)):
+		return {"t": earliest, "kind": "now"}   # falling towards the body
+	# Rising away: the end of the search is the end of this leg (the next leg of the ship starts there) or a limit.
+	var index := GameState.leg_index_at(GameState.time_jd)
+	var leg_end := INF
+	if index + 1 < GameState.legs.size():
+		leg_end = float(GameState.legs[index + 1]["t_start"]) - BURN_END_MARGIN_DAYS
+	var horizon := minf(earliest + BURN_SEARCH_MAX_DAYS, leg_end)
+	if horizon <= earliest + step_day:
+		return {"t": earliest, "kind": "none"}
+	var step := (horizon - earliest) / float(BURN_SEARCH_STEPS)
+	var t := earliest
+	for _i in BURN_SEARCH_STEPS:
+		var d_next: float = distance.call(t + step)
+		if d_next < float(distance.call(t)):
+			# The farthest point lies between t and t + step: narrow it down by looking where the distance stops rising.
+			var low := t
+			var high := t + step
+			for _k in 30:
+				var middle := 0.5 * (low + high)
+				if float(distance.call(middle + 0.5 * step_day)) > float(distance.call(middle - 0.5 * step_day)):
+					low = middle
+				else:
+					high = middle
+			var found := 0.5 * (low + high)
+			return {"t": maxf(found, earliest), "kind": "apoapsis"}
+		t += step
+	return {"t": earliest, "kind": "none"}
+
+
 ## Plans a course change at t_burn to target_id, into the target orbit (see MissionPlanner.make_plan). The plan
 ## has the same fields as a plan from MissionPlanner, plus "midflight": true.
-static func make_plan(target_id: String, t_burn: float, target_orbit: Dictionary = {}) -> Dictionary:
+static func make_plan(target_id: String, t_burn: float, target_orbit: Dictionary = {}, aim_rp := -1.0) -> Dictionary:
 	var bodies := GameState.bodies
 	var leg: Dictionary = GameState.legs[GameState.leg_index_at(GameState.time_jd)]
 	if not str(leg["kind"]) in ["transfer", "aero"]:
@@ -160,6 +212,7 @@ static func make_plan(target_id: String, t_burn: float, target_orbit: Dictionary
 			central["mid_offsets"] = mid_offsets
 		return central
 
+	var aim_way := -1 if int(orbit.get("dir", 1)) < 0 else 1   # (0.2.23: the side of the target the capture orbit needs)
 	var reference_days := PI * sqrt(pow(0.5 * (r1.length() + (target_fn.call(t_burn) as Vector2).length()), 3.0) / mu) / 86400.0
 	var best: Dictionary = {}
 	var low := 0.1 * reference_days
@@ -169,7 +222,7 @@ static func make_plan(target_id: String, t_burn: float, target_orbit: Dictionary
 		for i in samples + 1:
 			var tof_days := low * pow(high / low, float(i) / float(samples))
 			var candidate := _evaluate(mu, r1, ship_velocity, target_fn, target_id, target_gm, t_burn, tof_days,
-					rp_t, ra_t, frame_radius)
+					rp_t, ra_t, frame_radius, aim_way, aim_rp)
 			if not candidate.is_empty() and (best.is_empty() or float(candidate["cost"]) < float(best["cost"])):
 				best = candidate
 		if best.is_empty():
@@ -209,6 +262,13 @@ static func make_plan(target_id: String, t_burn: float, target_orbit: Dictionary
 		"mid_offsets": mid_offsets,
 	}
 	AeroBraking.setup_plan(plan)   # the aerobraking data, the capture legs, the outcome and the end time
+	if aim_rp <= 0.0 and bool(plan.get("aero", {}).get("enabled", false)):
+		# (0.2.25, B-054) Aim at the periapsis of the first aerobraking pass (in the atmosphere), not at that of the target orbit.
+		var first_pass_rp := float(target["radius_km"]) + float(plan["aero"]["h_km"])
+		if absf(first_pass_rp - rp_t) > 1.0:
+			var aimed_again := make_plan(target_id, t_burn, target_orbit, first_pass_rp)
+			if not aimed_again.has("error"):
+				return aimed_again
 	return plan
 
 
@@ -297,12 +357,19 @@ static func _central_plan(frame: String, t_burn: float, r1: Vector2, ship_veloci
 
 
 static func _evaluate(mu: float, r1: Vector2, ship_velocity: Vector2, target_fn: Callable, _target_id: String,
-		target_gm: float, t_burn: float, tof_days: float, rp_t: float, ra_t: float, frame_radius: float) -> Dictionary:
+		target_gm: float, t_burn: float, tof_days: float, rp_t: float, ra_t: float, frame_radius: float, aim_way := 1, aim_radius := -1.0) -> Dictionary:
 	var t_arr := t_burn + tof_days
 	var r2: Vector2 = target_fn.call(t_arr)
 	var solution := lambert(mu, r1, r2, tof_days * 86400.0)
 	if solution.is_empty():
 		return {}
+	# (0.2.23, B-036) Aimed at the capture point: the course ends at the target plus the offset of the approach, not at its centre.
+	var target_velocity := TransferPlanner.velocity_kms(target_fn, t_arr)
+	var offset := TransferPlanner.aim_offset(solution["v2"], target_velocity, target_gm, rp_t if aim_radius <= 0.0 else aim_radius, aim_way)
+	if offset != Vector2.ZERO:
+		var aimed := lambert(mu, r1, r2 + offset, tof_days * 86400.0)
+		if not aimed.is_empty():
+			solution = aimed
 	var v1: Vector2 = solution["v1"]
 	var v2: Vector2 = solution["v2"]
 	var segment := state_segment(mu, r1, v1, t_burn)
@@ -312,7 +379,7 @@ static func _evaluate(mu: float, r1: Vector2, ship_velocity: Vector2, target_fn:
 	if periapsis < frame_radius * 1.05:
 		return {}
 	var dv_burn := (v1 - ship_velocity).length()
-	var v_inf := (v2 - TransferPlanner.velocity_kms(target_fn, t_arr)).length()
+	var v_inf := (v2 - target_velocity).length()
 	var energy := 0.5 * v_inf * v_inf
 	var dv_capture := TransferPlanner.capture_dv(target_gm, energy, rp_t, ra_t)
 	return {"cost": dv_burn + dv_capture, "tof_days": tof_days, "dv_burn": dv_burn, "dv_capture": dv_capture,

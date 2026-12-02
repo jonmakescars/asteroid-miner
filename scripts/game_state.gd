@@ -468,6 +468,42 @@ static func running_plan() -> Dictionary:
 	return saved_plan if not saved_plan.is_empty() else plan
 
 
+## Whether the rest of the running mission can be aborted (0.2.24): the departure burn is done and the plan has not ended, and the
+## ship is not in the middle of a burn or an aerobraking pass.
+static func can_abort_mission() -> bool:
+	if ship_lost:
+		return false
+	var running := running_plan()
+	if running.is_empty() or not bool(running.get("committed", false)) or not bool(running.get("departure_done", false)):
+		return false
+	if time_jd >= _plan_finish_time(running):
+		return false
+	for window: Dictionary in manoeuvre_windows():
+		if time_jd >= float(window["t0"]) - float(window["lead"]) and time_jd <= float(window["t1"]):
+			return false
+	return true
+
+
+## Aborts the rest of the running mission (0.2.24): the later legs (the rest of a transfer's capture, the next burns of an orbit change)
+## and the plan are dropped, and the ship stays on the orbit or course it is on now. The propellant used so far stays used; the
+## burns that were still to come cost nothing. The course of the leg no longer bends into the capture orbit.
+static func abort_mission() -> void:
+	var running := running_plan()
+	if running.is_empty():
+		return
+	_burn_fuel_gradually(running)
+	var index := leg_index_at(time_jd)
+	var kept: Array = legs.slice(0, index + 1)
+	var current: Dictionary = (kept[index] as Dictionary).duplicate()
+	for key in ["to_hyp", "to_mirror", "to_body", "to_ref", "to_offset"]:
+		current.erase(key)   # (the approach to the capture orbit does not happen)
+	kept[index] = current
+	legs = kept
+	plan = {}
+	saved_plan = {}
+	message = "Mission aborted. The ship stays on its present %s; the rest of the plan is cancelled. Plan a new course when you want to." % ("course" if str(current["kind"]) == "transfer" else "orbit")
+
+
 ## The body the ship is flying around or orbiting (the parent of its current leg).
 static func ship_frame() -> String:
 	return str(legs[leg_index_at(time_jd)]["parent"])

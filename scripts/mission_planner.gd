@@ -54,7 +54,7 @@ static func default_target_orbit(target_id: String) -> Dictionary:
 ## into the target orbit {"rp_alt_km", "ra_alt_km", "offset_deg"} (altitudes above the surface; the default
 ## orbit of the body if empty). Returns the plan, or {"error": text} if no plan is possible.
 static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: String, t_start: float,
-		target_orbit: Dictionary = {}, fixed_departure := -1.0, quick := false) -> Dictionary:
+		target_orbit: Dictionary = {}, fixed_departure := -1.0, quick := false, aim_rp := -1.0) -> Dictionary:
 	var bodies := GameState.bodies
 	var origin: Dictionary = bodies[origin_id]
 	var target: Dictionary = bodies[target_id]
@@ -80,6 +80,8 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 	orbit["ra_alt_km"] = pair.y
 	var rp_t := float(target["radius_km"]) + pair.x
 	var ra_t := float(target["radius_km"]) + pair.y
+	# (0.2.25, B-054) The radius the transfer is aimed at: the periapsis of the target orbit, or with aerobraking that of the first pass (aim_rp, see the end)
+	var aim_radius := rp_t if aim_rp <= 0.0 else aim_rp
 	var capture_radius := maxf(rp_t, 1.0)   # the arrival radius of a transfer to the central body
 	var arrival_energy := 0.0
 	if target_id == origin_id:
@@ -93,6 +95,7 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 	var capture_phase_deg := 0.0
 	var moon_escape: Dictionary = {}   # the escape orbit from a moon to a planet (TransferPlanner.moon_escape), empty otherwise
 	var aimable := true   # arriving from outside the sphere of influence: the periapsis direction can be aimed
+	var aim_miss_km := 0.0   # how far from the centre of the target the transfer ends (0.2.23: at the capture point)
 
 	if target_parent == origin_id:
 		# Down the gravity well's other side: to a moon of the body we orbit. The ship can leave from any
@@ -107,20 +110,27 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 		var rate_difference := absf(1.0 / period_days - 1.0 / target_period)
 		var synodic_days := MAX_ORBIT_SEARCH_PERIODS * period_days if rate_difference < 1.0e-9 else 1.0 / rate_difference
 		horizon = minf(maxf(horizon, 1.2 * synodic_days), MAX_ORBIT_SEARCH_PERIODS * period_days)
-		if origin_dir < 0:
-			# A ship in a clockwise orbit leaves clockwise (the same burn as from a counter-clockwise orbit): the transfer is
-			# planned in the mirror, where the ship runs counter-clockwise and the moon clockwise, and mirrored back. The
-			# launch window is a different one, and the ship meets the moon head-on (the capture there costs more).
-			var mirrored_origin := func(t: float) -> Vector2:
-				var p: Vector2 = origin_fn.call(t)
-				return Vector2(p.x, -p.y)
-			var mirrored_target := func(t: float) -> Vector2:
-				var p: Vector2 = target_fn.call(t)
-				return Vector2(p.x, -p.y)
-			transfer = TransferPlanner.mirror_transfer(TransferPlanner.find_window(origin_gm, mirrored_origin, mirrored_target,
-					t_start, horizon, period_days / 180.0))
-		else:
-			transfer = TransferPlanner.find_window(origin_gm, origin_fn, target_fn, t_start, horizon, period_days / 180.0)
+		var search := func(aim_fn: Callable) -> Dictionary:
+			if origin_dir < 0:
+				# A ship in a clockwise orbit leaves clockwise (the same burn as from a counter-clockwise orbit): the transfer is
+				# planned in the mirror, where the ship runs counter-clockwise and the moon clockwise, and mirrored back. The
+				# launch window is a different one, and the ship meets the moon head-on (the capture there costs more).
+				var mirrored_origin := func(t: float) -> Vector2:
+					var p: Vector2 = origin_fn.call(t)
+					return Vector2(p.x, -p.y)
+				var mirrored_target := func(t: float) -> Vector2:
+					var p: Vector2 = aim_fn.call(t)
+					return Vector2(p.x, -p.y)
+				return TransferPlanner.mirror_transfer(TransferPlanner.find_window(origin_gm, mirrored_origin, mirrored_target,
+						t_start, horizon, period_days / 180.0))
+			return TransferPlanner.find_window(origin_gm, origin_fn, aim_fn, t_start, horizon, period_days / 180.0)
+		transfer = search.call(target_fn)
+		if not transfer.is_empty():   # (0.2.23: again, aimed at the capture point; the first transfer gives the direction of the approach)
+			var aimed := _aimed_target(transfer, target_fn, target_gm, aim_radius, target_dir)
+			var aimed_transfer: Dictionary = search.call(aimed["fn"])
+			if not aimed_transfer.is_empty():
+				transfer = aimed_transfer
+				aim_miss_km = float(aimed["miss_km"])
 		if transfer.is_empty():
 			return {"error": "No launch window found."}
 		dv_departure = TransferPlanner.departure_dv_bound(transfer, origin_gm)
@@ -161,6 +171,11 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 		transfer = _transfer(frame_gm, origin_fn, target_fn, t_start, horizon, step, fixed_departure)
 		if transfer.is_empty():
 			return {"error": "No launch window found."}
+		var aimed := _aimed_target(transfer, target_fn, target_gm, aim_radius, target_dir)   # (0.2.23: aimed at the capture point)
+		var aimed_transfer := _transfer(frame_gm, origin_fn, aimed["fn"], t_start, horizon, step, fixed_departure)
+		if not aimed_transfer.is_empty():
+			transfer = aimed_transfer
+			aim_miss_km = float(aimed["miss_km"])
 		var origin_velocity := TransferPlanner.velocity_kms(origin_fn, float(transfer["t_dep"]))
 		dv_departure = TransferPlanner.departure_dv_escape(transfer, origin_velocity, origin_gm, origin_orbit_radius)
 		if not origin_circular and origin_apoapsis - origin_orbit_radius >= NEARLY_CIRCULAR * origin_apoapsis:
@@ -183,6 +198,12 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 		transfer = _transfer(sun_gm, planet_fn, target_fn, t_start, SYNODIC_SEARCH_DAYS, 1.0, fixed_departure)
 		if transfer.is_empty():
 			return {"error": "No launch window found."}
+		var aimed := _aimed_target(transfer, target_fn, target_gm, aim_radius, target_dir)   # (0.2.23: aimed at the capture point)
+		var aim_fn: Callable = aimed["fn"]
+		var aimed_transfer := _transfer(sun_gm, planet_fn, aim_fn, t_start, SYNODIC_SEARCH_DAYS, 1.0, fixed_departure)
+		if not aimed_transfer.is_empty():
+			transfer = aimed_transfer
+			aim_miss_km = float(aimed["miss_km"])
 		var t_dep := float(transfer["t_dep"])
 		var planet_gm := float(bodies[planet_id]["gm_km3_s2"])
 		var moon_fn := func(t: float) -> Vector2: return GameState.body_rel(origin_id, t)
@@ -206,7 +227,7 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 			var t_try := first + (last - first) * float(k) / float(MOON_WINDOW_STEPS)
 			var try_transfer := transfer
 			if fixed_departure < 0.0:
-				try_transfer = _transfer(sun_gm, planet_fn, target_fn, t_start, SYNODIC_SEARCH_DAYS, 1.0, t_try)
+				try_transfer = _transfer(sun_gm, planet_fn, aim_fn, t_start, SYNODIC_SEARCH_DAYS, 1.0, t_try)
 				if try_transfer.is_empty():
 					continue
 			var escape := TransferPlanner.moon_escape(TransferPlanner.departure_velocity(try_transfer),
@@ -267,6 +288,7 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 		"orbit_dir": target_dir,
 		"origin_dir": origin_dir,
 		"reverse_capture": reverse_capture,
+		"aim_miss_km": aim_miss_km,
 	}
 	if not moon_escape.is_empty():
 		plan["moon_escape"] = moon_escape
@@ -277,6 +299,14 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 		plan["outcome"] = "ok"
 		return plan
 	AeroBraking.setup_plan(plan)   # adds the aerobraking data and the capture legs
+	if aim_rp <= 0.0 and aim_miss_km > 0.0 and bool(plan.get("aero", {}).get("enabled", false)):
+		# (0.2.25, B-054) With aerobraking the ship has to come in at the first pass, in the atmosphere, not at the periapsis of the
+		# target orbit: aim again at the periapsis of the first pass (its altitude is known now).
+		var first_pass_rp := float(target["radius_km"]) + float(plan["aero"]["h_km"])
+		if absf(first_pass_rp - rp_t) > 1.0:
+			var aimed_again := make_plan(origin_id, orbit_segment, target_id, t_start, target_orbit, fixed_departure, quick, first_pass_rp)
+			if not aimed_again.has("error"):
+				return aimed_again
 	return plan
 
 
@@ -373,6 +403,20 @@ static func _transfer(gm: float, origin_fn: Callable, target_fn: Callable, t_sta
 		return TransferPlanner.find_window(gm, origin_fn, target_fn, t_start, horizon, step)
 	var reference := TransferPlanner.transfer_for_departure(gm, origin_fn, target_fn, fixed_departure)
 	return TransferPlanner.lambert_transfer(gm, origin_fn, target_fn, fixed_departure, float(reference["flight_days"]))
+
+
+## The target as the transfer has to aim at it (0.2.23, B-036): its position plus the offset of the capture point (see
+## TransferPlanner.aim_offset), worked out from the transfer to its centre. Returns {"fn": the Callable for the position, "miss_km":
+## the distance from the centre}. The transfer found for this function arrives on the approach hyperbola that is captured into the target
+## orbit, so the course drawn in the larger view no longer aims at the centre and then jumps.
+static func _aimed_target(transfer: Dictionary, target_fn: Callable, target_gm: float, rp_t: float, way: int) -> Dictionary:
+	var offset := TransferPlanner.aim_offset(TransferPlanner.arrival_velocity(transfer),
+			TransferPlanner.velocity_kms(target_fn, float(transfer["t_arr"])), target_gm, rp_t, way)
+	if offset == Vector2.ZERO:
+		return {"fn": target_fn, "miss_km": 0.0}
+	var shifted := func(t: float) -> Vector2:
+		return (target_fn.call(t) as Vector2) + offset
+	return {"fn": shifted, "miss_km": offset.length()}
 
 
 ## A change of the ship's orbit around the body it is at (a new periapsis, apoapsis and axis): two burns at the

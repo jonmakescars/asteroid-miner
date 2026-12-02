@@ -19,7 +19,7 @@ const SCREENS := [
 const MAX_HEIGHT_PORTRAIT := 0.45   # share of the screen height the bar may use before it scrolls
 const MAX_HEIGHT_LANDSCAPE := 0.45
 const WHEEL_STEP_PX := 48
-const DEAD_ZONE_PX := 80   # the least width of the gap in the middle of the first row (the Fairphone camera); a bit wider than the word "Menu"
+const DEAD_ZONE_PX := 80   # the least width of the gap in the first row with the setting on (the Fairphone camera); a bit wider than the word "Menu"
 const STATUS_ITEM_GAP := 10   # space between the items of the text list (about half a line)
 
 var scroll: ScrollContainer
@@ -31,6 +31,11 @@ var date_label: Label
 var status_label: Label
 var ship_label: Label
 var orbit_label: Label
+var top_row: HBoxContainer   # the first row: time controls, gap, screen buttons
+var left_group: HBoxContainer
+var gap: Control
+var right_group: HBoxContainer
+var wrap_row: HBoxContainer   # a line of its own for the screen buttons when the first row is too narrow
 var label_px := 0   # the font size the labels have now (the map label setting)
 
 
@@ -49,29 +54,27 @@ func setup(current_scene: String, view_text: String) -> void:
 	box.add_theme_constant_override("separation", STATUS_ITEM_GAP)
 	scroll.add_child(box)
 
-	# With the setting "Front Camera Blocks Center of Screen" (on by default) the first row has a gap in the middle: the time
-	# controls sit in the left half and the screen buttons in the right half, against the right edge, and between them is a gap
-	# of at least DEAD_ZONE_PX at the middle of the screen (the front camera of Jon's Fairphone is there), which grows with the
-	# width of the screen. With the setting off the row is the one of 0.2.20: one flowing row from the left.
-	var left_half: HFlowContainer
-	var row: HFlowContainer   # (the screen buttons)
-	if UserSettings.flag("camera_blocks_center"):
-		var top_row := HBoxContainer.new()
-		box.add_child(top_row)
-		left_half = HFlowContainer.new()
-		left_half.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		top_row.add_child(left_half)
-		var dead_zone := Control.new()
-		dead_zone.custom_minimum_size = Vector2(DEAD_ZONE_PX, 0)
-		top_row.add_child(dead_zone)
-		row = HFlowContainer.new()
-		row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		row.alignment = FlowContainer.ALIGNMENT_END
-		top_row.add_child(row)
-	else:
-		row = HFlowContainer.new()
-		box.add_child(row)
-		left_half = row
+	# The first row (0.2.26, B-059): the time controls sit against the left corner, the screen buttons against the right
+	# corner, and between them is one gap that takes all the width that is left. With the setting "Front Camera Blocks Center
+	# of Screen" (off by default) the gap is at least DEAD_ZONE_PX wide (the front camera of some phones sits there); with
+	# the setting off it can shrink to nothing. Each group is as wide as its buttons. When both groups do not fit in one
+	# line (a narrow screen) the screen buttons move to a line of their own below, against the right edge (_fit_row).
+	top_row = HBoxContainer.new()
+	box.add_child(top_row)
+	left_group = HBoxContainer.new()
+	top_row.add_child(left_group)
+	gap = Control.new()
+	gap.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	gap.custom_minimum_size = Vector2(DEAD_ZONE_PX if UserSettings.flag("camera_blocks_center") else 0, 0)
+	top_row.add_child(gap)
+	right_group = HBoxContainer.new()
+	top_row.add_child(right_group)
+	wrap_row = HBoxContainer.new()
+	wrap_row.alignment = BoxContainer.ALIGNMENT_END
+	wrap_row.visible = false
+	box.add_child(wrap_row)
+	var left_half := left_group
+	var row := right_group
 	_add_button(left_half, "Slower", func() -> void: GameState.change_warp(-1))
 	pause_button = _add_button(left_half, "Pause", func() -> void: GameState.toggle_pause())
 	_add_button(left_half, "Faster", func() -> void: GameState.change_warp(1))
@@ -140,7 +143,26 @@ func set_view_text(text: String) -> void:
 		view_button.text = text
 
 
+## Keeps the screen buttons in the first row when both groups fit in it, and moves them to the line below when not.
+## The decision only depends on the widths of the groups, so it does not flicker.
+func _fit_row() -> void:
+	if top_row == null or box.size.x <= 0.0:
+		return
+	var needed := left_group.get_combined_minimum_size().x + gap.custom_minimum_size.x \
+			+ right_group.get_combined_minimum_size().x + 2.0 * top_row.get_theme_constant("separation")
+	var wrapped := right_group.get_parent() == wrap_row
+	if needed <= box.size.x and wrapped:
+		wrap_row.remove_child(right_group)
+		top_row.add_child(right_group)
+		wrap_row.visible = false
+	elif needed > box.size.x and not wrapped:
+		top_row.remove_child(right_group)
+		wrap_row.add_child(right_group)
+		wrap_row.visible = true
+
+
 func refresh() -> void:
+	_fit_row()
 	var screen := get_viewport_rect().size
 	var limit := screen.y * (MAX_HEIGHT_LANDSCAPE if screen.x > screen.y else MAX_HEIGHT_PORTRAIT)
 	var wanted := minf(box.get_combined_minimum_size().y, limit)
