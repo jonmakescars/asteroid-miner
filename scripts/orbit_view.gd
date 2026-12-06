@@ -166,7 +166,7 @@ var buy_button: Button
 var shield_button: Button
 var aero_row: HFlowContainer
 var aero_check: CheckButton
-var passes_slider: HSlider
+var passes_edit: LineEdit   # (0.3.21: a text box, was a slider) the number of aerobraking passes, 1 to AeroBraking.MAX_PASSES
 var passes_label: Label
 var altitude_slider: HSlider
 var altitude_label: Label
@@ -243,21 +243,39 @@ func _build_ui() -> void:
 	aero_check = CheckButton.new()
 	aero_check.text = "Aerobrake"
 	aero_check.toggled.connect(func(pressed: bool) -> void:
-		_apply_aero(pressed, int(passes_slider.value), altitude_slider.value))
+		if syncing_aero:
+			return
+		if _draft_aero_open():
+			# (0.3.22) before the first calculation: switching it on calculates the route with the planner's suggestion; off is only noted
+			if pressed:
+				_set_draft_aero("force_auto", _passes_value(), -1.0)
+				_on_calculate()
+			else:
+				_set_draft_aero("off", _passes_value(), -1.0)
+			return
+		if _new_plan_open():
+			_replan_with_aero("force_auto" if pressed else "off", _passes_value(), -1.0)   # (0.3.21) works out the route again
+			return
+		_apply_aero(pressed, _passes_value(), altitude_slider.value))
 	aero_row.add_child(aero_check)
 	passes_label = Label.new()
+	passes_label.text = "Passes:"
 	aero_row.add_child(passes_label)
-	passes_slider = HSlider.new()
-	passes_slider.min_value = 1
-	passes_slider.max_value = AeroBraking.MAX_PASSES
-	passes_slider.step = 1
-	passes_slider.custom_minimum_size = Vector2(160, 40)
-	# Changing the number of passes picks the periapsis altitude that still reaches the target orbit; this is
-	# slow enough to wait until the slider is released.
-	passes_slider.value_changed.connect(func(value: float) -> void:
-		passes_label.text = "Passes: %d" % int(value))
-	passes_slider.drag_ended.connect(func(_changed: bool) -> void: _on_passes_changed())
-	aero_row.add_child(passes_slider)
+	# (0.3.21) A text box instead of a slider: type the number of passes (1 to 20) and press Enter. The periapsis altitude that still
+	# reaches the target orbit with that many passes is found and the route is calculated again.
+	passes_edit = LineEdit.new()
+	passes_edit.text = "1"
+	passes_edit.max_length = 2
+	passes_edit.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	passes_edit.custom_minimum_size = Vector2(64, 40)
+	passes_edit.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER
+	passes_edit.text_submitted.connect(func(_text: String) -> void:
+		passes_edit.release_focus()
+		_on_passes_changed())
+	passes_edit.focus_exited.connect(func() -> void:   # (0.3.22) clicking away counts as Enter, if the number changed
+		if not syncing_aero and _passes_value() != _passes_shown():
+			_on_passes_changed())
+	aero_row.add_child(passes_edit)
 	altitude_label = Label.new()
 	altitude_label.text = "Periapsis altitude:"
 	aero_row.add_child(altitude_label)
@@ -270,7 +288,7 @@ func _build_ui() -> void:
 	altitude_slider.drag_started.connect(func() -> void: altitude_dragging = true)
 	altitude_slider.drag_ended.connect(func(_changed: bool) -> void:
 		altitude_dragging = false
-		_apply_aero(aero_check.button_pressed, int(passes_slider.value), altitude_slider.value))
+		_apply_aero(aero_check.button_pressed, _passes_value(), altitude_slider.value))
 	altitude_slider.value_changed.connect(func(value: float) -> void:
 		if syncing_aero:
 			return
@@ -278,7 +296,7 @@ func _build_ui() -> void:
 		if altitude_dragging:
 			altitude_spin.set_value_no_signal(value * UnitFormat.length_factor())
 		else:
-			_apply_aero(aero_check.button_pressed, int(passes_slider.value), value))
+			_apply_aero(aero_check.button_pressed, _passes_value(), value))
 	aero_row.add_child(altitude_slider)
 	altitude_plus = _add_button(aero_row, "+", func() -> void: _nudge_altitude(0.1))
 	altitude_spin = SpinBox.new()
@@ -287,7 +305,7 @@ func _build_ui() -> void:
 	altitude_spin.custom_minimum_size = Vector2(120, 40)
 	altitude_spin.value_changed.connect(func(value: float) -> void:
 		if not syncing_aero:
-			_apply_aero(aero_check.button_pressed, int(passes_slider.value), value / UnitFormat.length_factor(), true))
+			_apply_aero(aero_check.button_pressed, _passes_value(), value / UnitFormat.length_factor(), true))
 	aero_row.add_child(altitude_spin)
 	_add_button(aero_row, "Auto", _on_aero_auto)
 	orbit_row = bar.add_row()
@@ -743,6 +761,7 @@ func _on_target_changed() -> void:
 			message = ""
 			route_draft = {"target_id": new_id, "orbit": _draft_orbit(new_id)}
 			_sync_orbit_control()
+			_calculate_for_atmosphere()
 			return
 	legs = [GameState.parked_leg()]
 	plan = {}
@@ -945,6 +964,19 @@ func _open_route_draft() -> void:
 	_sync_orbit_control()
 	last_target = _frame_id()
 	_start_zoom(last_target, false)
+	_calculate_for_atmosphere()
+
+
+## (0.3.25) A destination with an atmosphere (and a ship with a heat shield): the route is calculated once as soon as the planner opens (or
+## the destination changes), so that the aerobraking controls show the planner's suggestion instead of placeholders. Not for a new orbit
+## round the body the ship is at, which has no aerobraking in the new planner.
+func _calculate_for_atmosphere() -> void:
+	if not _draft_aero_open() or _plan_thread != null:
+		return
+	var target_id := str(route_draft["target_id"])
+	if target_id == GameState.ship_body() or target_id == GameState.ship_frame():
+		return
+	_on_calculate()
 
 
 ## (0.3.19) Does an open course (a hyperbola: a flyby after an abort, or the escape from a planet) stop the planner? Not when the new in-flight
@@ -963,8 +995,27 @@ func _flight_planner_ok(target_id: String) -> bool:
 
 ## (0.3.18) "Calculate Route": works out the launch window and the burns for the target orbit that is set.
 func _on_calculate() -> void:
-	if route_draft.is_empty() or _plan_thread != null:
+	if _plan_thread != null:
 		return
+	if route_draft.is_empty():
+		# (0.3.23) A route that is calculated already: calculate it again (a new launch window, or the aerobraking settings that were
+		# changed since). The aerobraking settings of the plan stay as they are: off stays off (a player who keeps the shield for later is
+		# not overruled), a plan with aerobraking keeps its passes and altitude.
+		if plan.is_empty() or bool(plan["committed"]):
+			return
+		var plan_aero: Dictionary = plan.get("aero", {})
+		if not bool(plan_aero.get("available", false)):
+			AeroBraking.request = {"mode": "auto"}
+		elif bool(plan_aero["enabled"]):
+			AeroBraking.request = {"mode": "manual", "n": int(plan_aero["n"]), "h_km": float(plan_aero["h_km"])}
+		else:
+			AeroBraking.request = {"mode": "off"}
+		_make_plan(bool(plan_aero.get("available", false)) and not bool(plan_aero["enabled"]), func() -> void:   # (an old plan with aerobraking off keeps it off too)
+			if not plan.is_empty():
+				last_target = _frame_id()
+				_start_zoom(last_target, false))
+		return
+	AeroBraking.request = _draft_request()
 	_make_plan(false, func() -> void:
 		if not plan.is_empty():
 			last_target = _frame_id()
@@ -1001,6 +1052,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		message = "The ship is on an open course round %s (a flyby after an abort). A new course cannot be planned from it yet; wait until it has left, or reset the game." % GameState.ship_frame().capitalize()
 		return
 	var aero_was_off: bool = keep_aero_off and not plan.is_empty() and not bool(plan.get("aero", {}).get("enabled", false))
+	if aero_was_off and str(AeroBraking.request.get("mode", "auto")) == "auto":
+		AeroBraking.request = {"mode": "off"}   # (0.3.21, new solver) an earlier decision to switch aerobraking off is kept
 	if GameState.ship_in_transit():
 		# A course change: the plan the ship is following stays saved until the new one is launched.
 		if GameState.saved_plan.is_empty() and not plan.is_empty() and plan["committed"]:
@@ -1011,7 +1064,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		var course_work := func() -> Dictionary:
 			return _plan_with_delay(func(start: float, _fixed: float, _quick: bool) -> Dictionary:
 				if new_planner:
-					var fresh := FlightPlanner.plan(target_id, start, GameState.target_orbits.get(target_id, {}))
+					var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
+						return FlightPlanner.plan(target_id, start, GameState.target_orbits.get(target_id, {})))
 					if not fresh.has("fallback"):
 						return fresh
 				# (0.2.26, B-056) The burn is at once when the ship falls towards the target, and at the apoapsis relative to it
@@ -1109,6 +1163,7 @@ func _exit_tree() -> void:
 ## The part of planning that comes after the calculation: shows the plan (or the error) and sets up the controls.
 func _apply_plan_result(result: Dictionary, aero_was_off: bool) -> void:
 	paused = true
+	AeroBraking.request = {"mode": "auto"}   # (0.3.21) the request of the player's aerobraking settings is used up
 	if result.has("error"):
 		if not route_draft.is_empty():
 			plan = {}   # (0.3.18) the planner stays open on the target orbit: change it and calculate again
@@ -1140,13 +1195,19 @@ func _on_target_orbit_changed(rp_alt_km: float, ra_alt_km: float, offset_deg: fl
 	if route_draft.is_empty() and (plan.is_empty() or plan["committed"]):
 		return
 	GameState.target_orbits[target_id] = orbit
+	var kept_aero: Dictionary = route_draft.get("aero", {})
+	if kept_aero.is_empty() and not plan.is_empty() and bool(plan.get("aero", {}).get("available", false)) and not bool(plan["aero"]["enabled"]):
+		kept_aero = {"mode": "off", "n": 1, "h_km": -1.0}   # (0.3.22) aerobraking switched off stays off
 	plan = {}
 	message = ""
 	route_draft = {"target_id": target_id, "orbit": _draft_orbit(target_id)}
+	if not kept_aero.is_empty():
+		route_draft["aero"] = kept_aero
 	_sync_orbit_control()
 
 
 func _sync_orbit_control() -> void:
+	_sync_aero()   # (0.3.22) the aerobraking controls follow the draft too
 	var control_id: String
 	var orbit: Dictionary
 	if not plan.is_empty():
@@ -1184,6 +1245,9 @@ func _on_launch() -> void:
 
 func _confirm_then(action: Callable) -> void:
 	if plan.is_empty():
+		return
+	if not bool(plan["committed"]) and bool(plan.get("aero_stale", false)):
+		message = "The aerobraking settings are newer than the course: press Calculate Route first."
 		return
 	if plan["committed"] or str(plan.get("outcome", "ok")) == "ok":
 		action.call()
@@ -1284,13 +1348,18 @@ func _on_skip() -> void:
 	_skip_to_departure()
 
 
-func _skip_to_departure() -> void:
+## The time the skip to the departure stops at: a little before the burn, and never past the start of the ship's turn for the first burn.
+func _skip_target_jd() -> float:
 	var target_jd := float(plan["t_dep"]) - SKIP_LEAD_DAYS
-	# Never skip past the start of the ship's turn for the first burn: stop a few seconds before it.
 	for window: Dictionary in GameState.manoeuvre_windows():
 		if float(window["t1"]) > time_jd:
 			target_jd = minf(target_jd, float(window["t0"]) - float(window["lead"]) - 5.0 / 86400.0)
 			break
+	return target_jd
+
+
+func _skip_to_departure() -> void:
+	var target_jd := _skip_target_jd()
 	time_jd = maxf(time_jd, target_jd)
 	paused = false
 	warp_index = 0
@@ -1305,19 +1374,40 @@ func _on_refuel() -> void:
 func _sync_aero() -> void:
 	syncing_aero = true
 	var aero: Dictionary = plan.get("aero", {})
-	if aero.get("available", false):
+	if _draft_aero_open():
+		# (0.3.22) Before the first calculation: the controls hold the settings Calculate Route will use (nothing set = the planner decides).
+		var draft := _draft_aero()
+		var atmosphere: Dictionary = bodies[str(route_draft["target_id"])]["atmosphere"]
+		var h_min := float(atmosphere["min_periapsis_altitude_km"])
+		var h_max := AeroBraking.interface_altitude_km(atmosphere) - 1.0
+		var h := clampf(float(draft["h_km"]) if float(draft["h_km"]) >= 0.0 else h_min, h_min, h_max)
+		aero_check.set_pressed_no_signal(str(draft["mode"]) in ["manual", "force_auto"])
+		passes_edit.text = str(int(draft["n"]))
+		altitude_slider.min_value = maxf(h_min, h - AeroBraking.BAND_KM)
+		altitude_slider.max_value = maxf(minf(h_max, h + AeroBraking.BAND_KM), altitude_slider.min_value + 0.1)
+		altitude_slider.set_value_no_signal(h)
+		altitude_spin.min_value = h_min * UnitFormat.length_factor()
+		altitude_spin.max_value = h_max * UnitFormat.length_factor()
+		altitude_spin.set_value_no_signal(h * UnitFormat.length_factor())
+		passes_edit.editable = true
+		altitude_slider.editable = true
+		altitude_spin.editable = true
+		altitude_minus.disabled = false
+		altitude_plus.disabled = false
+		passes_label.modulate = Color(1, 1, 1, 1)
+		altitude_label.modulate = passes_label.modulate
+	elif aero.get("available", false):
 		var enabled: bool = aero["enabled"]
 		aero_check.set_pressed_no_signal(enabled)
-		passes_slider.set_value_no_signal(float(aero["n"]))
+		passes_edit.text = str(int(aero["n"]))
 		altitude_slider.min_value = float(aero["band_lo"])
 		altitude_slider.max_value = maxf(float(aero["band_hi"]), float(aero["band_lo"]) + 0.1)
 		altitude_slider.set_value_no_signal(float(aero["h_km"]))
 		altitude_spin.min_value = float(aero["h_min_km"]) * UnitFormat.length_factor()
 		altitude_spin.max_value = float(aero["h_max_km"]) * UnitFormat.length_factor()
 		altitude_spin.set_value_no_signal(float(aero["h_km"]) * UnitFormat.length_factor())
-		passes_label.text = "Passes: %d" % int(aero["n"])
 		# Without aerobraking the passes and the altitude do not apply: grey them out.
-		passes_slider.editable = enabled
+		passes_edit.editable = enabled
 		altitude_slider.editable = enabled
 		altitude_spin.editable = enabled
 		altitude_minus.disabled = not enabled
@@ -1328,24 +1418,94 @@ func _sync_aero() -> void:
 
 
 func _nudge_altitude(delta_km: float) -> void:
-	_apply_aero(aero_check.button_pressed, int(passes_slider.value), altitude_spin.value / UnitFormat.length_factor() + delta_km, true)
+	_apply_aero(aero_check.button_pressed, _passes_value(), altitude_spin.value / UnitFormat.length_factor() + delta_km, true)
+
+
+## (0.3.21) The number of passes in the text box (1 to AeroBraking.MAX_PASSES; anything that is not a number counts as 1).
+func _passes_value() -> int:
+	var text := passes_edit.text.strip_edges()
+	return clampi(int(text) if text.is_valid_int() else 1, 1, AeroBraking.MAX_PASSES)
+
+
+## (0.3.22) The number of passes the plan (or the draft) has now: what the text box is compared with when it loses the focus.
+func _passes_shown() -> int:
+	if not plan.is_empty() and plan.get("aero", {}).has("n"):
+		return int(plan["aero"]["n"])
+	return int(_draft_aero().get("n", 1))
+
+
+## (0.3.22) The planner is open but the route is not calculated yet and the destination has an atmosphere (and the ship a heat shield):
+## the aerobraking controls are shown from the start; what is set there is used by Calculate Route (route_draft["aero"]).
+func _draft_aero_open() -> bool:
+	if not plan.is_empty() or route_draft.is_empty() or GameState.ship_shield_cm <= 0.0:
+		return false
+	return bodies[str(route_draft["target_id"])].get("atmosphere") is Dictionary
+
+
+func _draft_aero() -> Dictionary:
+	return route_draft.get("aero", {"mode": "force_auto", "n": 1, "h_km": -1.0})   # (0.3.23) by default aerobraking is on (the planner's suggestion)
+
+
+func _set_draft_aero(mode: String, passes: int, altitude_km: float) -> void:
+	if route_draft.is_empty():
+		return
+	route_draft["aero"] = {"mode": mode, "n": passes, "h_km": altitude_km}
+	_sync_aero()
+
+
+## (0.3.22) The aerobraking request of the draft, for Calculate Route.
+func _draft_request() -> Dictionary:
+	var draft := _draft_aero()
+	var mode := str(draft["mode"])
+	if mode == "manual":
+		return {"mode": "manual", "n": int(draft["n"]), "h_km": float(draft["h_km"])}
+	return {"mode": mode}
+
+
+## (0.3.21) True if the plan on the screen is one of the new solver that can still be changed: its aerobraking settings change the
+## arrival (the periapsis is aimed at the passes), so a change calculates the route again.
+func _new_plan_open() -> bool:
+	return not plan.is_empty() and not bool(plan["committed"]) and bool(plan.get("new_solver", false)) and bool(plan.get("aero", {}).get("available", false))
+
+
+## (0.3.21) Calculates the route again with other aerobraking settings: mode "off", "force_auto" (the planner's suggestion), "manual"
+## (passes and altitude; an altitude below zero is found for the passes). The same as pressing Calculate Route.
+func _replan_with_aero(mode: String, passes: int, altitude_km: float) -> void:
+	if _plan_thread != null:
+		return
+	AeroBraking.request = {"mode": mode, "n": passes, "h_km": altitude_km}
+	_make_plan(false)
 
 
 func _apply_aero(enabled: bool, passes: int, altitude_km: float, recenter := false) -> void:
+	if _draft_aero_open():
+		_set_draft_aero("manual", passes, altitude_km)   # (0.3.22) an altitude set before the first calculation
+		return
 	if plan.is_empty() or plan["committed"]:
 		return
 	AeroBraking.reserve_kms = float(plan.get("via_reserve_kms", 0.0))
 	AeroBraking.apply(plan, enabled, passes, clampf(altitude_km, float(plan["aero"]["h_min_km"]), float(plan["aero"]["h_max_km"])), recenter)
 	AeroBraking.reserve_kms = 0.0
+	if bool(plan.get("new_solver", false)):
+		# (0.3.22) Only the aerobraking numbers are worked out here (fast); the course itself is aimed at the periapsis of the passes when
+		# Calculate Route is pressed. Until then the plan is stale and cannot be launched.
+		var aero: Dictionary = plan["aero"]
+		var stale: bool = bool(aero["enabled"]) and (not plan.has("aero_aimed_h") or absf(float(aero["h_km"]) - float(plan["aero_aimed_h"])) > 0.02)
+		plan["aero_stale"] = stale
+		if stale:
+			message = "The course is not aimed at this periapsis yet: press Calculate Route. The aerobraking numbers below are already updated."
 	MissionPlanner.update_follow_up(plan)   # (stage 2 of a route via a planet starts from the orbit this leaves the ship in)
 	_sync_aero()
 
 
 ## A new number of passes: find the periapsis altitude that gives the target orbit with that many passes.
 func _on_passes_changed() -> void:
+	var n := _passes_value()
+	if _draft_aero_open():
+		_set_draft_aero("manual", n, -1.0)   # (0.3.22) the altitude for n passes is found when the route is calculated
+		return
 	if plan.is_empty() or plan["committed"] or not plan["aero"]["available"]:
 		return
-	var n := int(passes_slider.value)
 	var h := AeroBraking.find_altitude(plan["aero"]["ctx"], n, AeroBraking.SEARCH_DT)
 	if h < 0.0:
 		message = "%d passes cannot slow the ship enough, even at the lowest periapsis." % n
@@ -1355,12 +1515,19 @@ func _on_passes_changed() -> void:
 
 ## Back to the planner's suggestion.
 func _on_aero_auto() -> void:
+	if _draft_aero_open():
+		_set_draft_aero("auto", _passes_value(), -1.0)   # (0.3.22) the same as Calculate Route with nothing set by hand
+		_on_calculate()
+		return
 	if plan.is_empty() or plan["committed"] or not plan["aero"]["available"]:
+		return
+	if _new_plan_open():
+		_replan_with_aero("auto", _passes_value(), -1.0)   # (0.3.21) works out the route again with the planner's suggestion, used only if it is cheaper than the burn
 		return
 	var suggestion := AeroBraking.suggest(plan["aero"]["ctx"])
 	if suggestion.is_empty():
 		message = "The planner has no safe aerobraking suggestion for this shield."
-		_apply_aero(false, int(passes_slider.value), altitude_slider.value)
+		_apply_aero(false, _passes_value(), altitude_slider.value)
 	else:
 		_apply_aero(true, int(suggestion["n"]), float(suggestion["h_km"]), true)
 
@@ -1488,7 +1655,10 @@ func _update_ui() -> void:
 	plan_button.disabled = destination_ids.is_empty() or burn_pending
 	plan_button.text = "Cancel" if not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]) else "Plan"
 	calc_button.visible = true   # (0.3.19) also in flight: a course change is calculated with it as well
-	calc_button.disabled = route_draft.is_empty() or _plan_thread != null   # (0.3.18) greyed out once the route is calculated
+	# (0.3.23) Calculate Route is always offered while the planner is open (also for a route that is calculated and unchanged: the launch
+	# window may have passed); greyed out only when there is no planner open or a calculation is running.
+	var planner_open: bool = not route_draft.is_empty() or (not plan.is_empty() and not bool(plan["committed"]))
+	calc_button.disabled = not planner_open or _plan_thread != null
 	target_picker.disabled = destination_ids.is_empty() or burn_pending
 	keep_button.visible = not GameState.saved_plan.is_empty()
 	abort_mission_button.visible = GameState.can_abort_mission()   # (0.2.24)
@@ -1498,15 +1668,21 @@ func _update_ui() -> void:
 		warnings.append(str(plan["outcome_text"]))
 	if not plan.is_empty() and not plan["committed"] and str(plan.get("warning", "")) != "":
 		warnings.append(str(plan["warning"]))
+	var not_aimed: bool = not plan.is_empty() and not bool(plan["committed"]) and bool(plan.get("aero_stale", false))
+	if not_aimed:
+		warnings.append("The course is not aimed at the new aerobraking settings yet. Press Calculate Route; Launch is not possible until then.")
 	warning_label.text = "Warning: " + "\nWarning: ".join(warnings) if not warnings.is_empty() else ""
 	warning_label.visible = not warnings.is_empty()
 	var affordable := not plan.is_empty() and _route_dv_total() <= GameState.dv_left_kms() + 0.00001
 	var window_open := not plan.is_empty() and time_jd < float(plan["t_dep"]) + LATE_LAUNCH_DAYS
 	var funded: bool = GameState.budget_eur >= GameState.mission_cost_eur or (not plan.is_empty() and plan.get("midflight", false))
-	launch_button.disabled = plan.is_empty() or plan["committed"] or not affordable or not window_open or not funded
-	skip_button.disabled = plan.is_empty() or not window_open or not affordable or (not funded and not plan["committed"])
+	launch_button.disabled = plan.is_empty() or plan["committed"] or not affordable or not window_open or not funded or not_aimed
+	skip_button.disabled = plan.is_empty() or not window_open or not affordable or (not funded and not plan["committed"]) or not_aimed
 	abort_button.visible = not plan.is_empty() and plan["committed"] and not plan["departure_done"]
 	skip_button.text = "Skip to Departure" if not plan.is_empty() and plan["committed"] else "Skip to Departure & Launch"
+	# (0.3.23) Once the skip has been made (the time is at the stop before the departure burn) there is nothing left to skip to.
+	var waiting_for_burn: bool = not plan.is_empty() and bool(plan["committed"]) and not bool(plan["departure_done"])
+	skip_button.visible = plan.is_empty() or not bool(plan["committed"]) or (waiting_for_burn and time_jd < _skip_target_jd() - 1.0e-9)
 	var ship_body := GameState.ship_body()
 	var plant: Dictionary = GameState.facility_of_kind(ship_body, "propellant_plant") if ship_body != "" else {}
 	refuel_button.visible = not plant.is_empty()
@@ -1522,8 +1698,8 @@ func _update_ui() -> void:
 	var frame_id := _frame_id()
 	planner_row.visible = GameState.planner_available(frame_id)
 	ops_row.visible = true
-	aero_row.visible = planner_row.visible and not plan.is_empty() and not plan["committed"] \
-			and bool(plan.get("aero", {}).get("available", false))
+	aero_row.visible = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
+			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open())   # (0.3.22) also before the first calculation
 	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
 	shield_button.visible = at_yard and GameState.shield_used_mj_m2 > 0.0
 	shield_button.disabled = GameState.shield_replace_problem() != ""
@@ -1986,7 +2162,7 @@ func _draw_scene(frame_id: String, centre: Vector2, px_per_km: float) -> void:
 		_draw_body(kid_id, _to_screen(Kepler.position_at(segment, time_jd), centre, px_per_km), px_per_km)
 
 
-const SHIP_MARKER_MAX_PX := 100000.0   # (B-062) the ship's triangle and name are not drawn farther than this from the origin of the screen
+const SHIP_MARKER_MAX_PX := 30000.0   # (B-062) the ship's triangle and name are not drawn farther than this from the origin of the screen
 const SHIP_COURSE_MAX_DAYS := 200.0   # the course of a ship without a plan is drawn this far ahead at most
 
 ## (B-061) The course of the ship when there is no plan (after "Abort mission"): the rest of its transfer leg, drawn in the

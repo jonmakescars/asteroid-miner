@@ -32,6 +32,7 @@ const TOF_REFINE_SAMPLES := 16
 const TOF_TRIES := 3                          # the next best (different) flight times are tried when one does not work out
 const TOF_DISTINCT := 0.15                    # ... where "different" means by more than this fraction
 const END_MARGIN_DAYS := 40.0                 # the flight of a Newton step is calculated this long after the planned arrival
+const MOON_EARTH_CLEARANCE_KM := 20000.0       # (0.3.26) to the Moon from outside Earth's space: the line to the Moon must pass Earth at least this far (periapsis radius)
 const PERI_END_MARGIN_DAYS := 3.0             # for an aim burn on the way in: the flight is calculated this long after the periapsis
 
 
@@ -52,11 +53,13 @@ static func case_for(frame: String, target_id: String) -> String:
 	if frame == target_id:
 		return "here"
 	if frame == "sun":
-		return "sun" if PLANETS.has(target_id) else ""
+		return "sun" if (PLANETS.has(target_id) or target_id == "moon") else ""   # (0.3.26) also the Moon, from the space of the Sun
 	if PLANETS.has(frame):
 		if PLANETS.has(target_id):
 			return "sibling"
-		return "down" if frame == "earth" and target_id == "moon" else ""
+		if target_id == "moon":
+			return "down" if frame == "earth" else "sibling"   # (0.3.26) Mars space to the Moon: out of Mars, across the Sun, into Earth's space
+		return ""
 	if frame == "moon":
 		if target_id == "earth":
 			return "up"
@@ -88,20 +91,27 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary) -> 
 	var ra_t := float(target["radius_km"]) + pair.y
 	var sgn := float(orbit["dir"])
 	var side := -sgn
+	# (0.3.21) With aerobraking (AeroBraking.plan_with_aero) the arrival is aimed at the periapsis of the passes: the solvers get that
+	# radius in place of the periapsis of the target orbit, and TransferSolver._assemble the orbit's own one (aero_orbit_rp).
+	var aim_rp := TransferSolver.aero_aim_rp if TransferSolver.aero_aim_rp > 0.0 and kind != "here" else rp_t
+	TransferSolver.aero_orbit_rp = rp_t
+	if kind == "here":
+		TransferSolver.aero_aim_rp = -1.0   # (an orbit change round the body the ship is at has no aerobraking in the new planner yet)
 	TransferSolver._log("in-flight plan to %s from the state in the space of %s at t=%.4f: r %.1f km, v %.5f km/s; target orbit rp %.1f km, ra %.1f km" % [
 			target_id, frame, t_burn, Trajectory._len(state["r"]), Trajectory._len(state["v"]), rp_t, ra_t])
 	var result := {}
 	match kind:
 		"here":
 			result = _plan_here(state, target_id, orbit, rp_t, ra_t, sgn)
+			result["aero_skip"] = true
 		"sun":
-			result = _plan_in_sun(state, target_id, orbit, rp_t, ra_t, sgn, side)
+			result = _plan_in_sun(state, target_id, orbit, aim_rp, ra_t, sgn, side)
 		"down":
-			result = _plan_down(state, target_id, orbit, rp_t, ra_t, sgn, side)
+			result = _plan_down(state, target_id, orbit, aim_rp, ra_t, sgn, side)
 		"up":
-			result = _plan_up(state, target_id, orbit, rp_t, ra_t, sgn)
+			result = _plan_up(state, target_id, orbit, aim_rp, ra_t, sgn)
 		_:
-			result = _plan_from_space_of(state, target_id, orbit, rp_t, ra_t, sgn, side)   # sibling and moon_out
+			result = _plan_from_space_of(state, target_id, orbit, aim_rp, ra_t, sgn, side)   # sibling and moon_out
 	if result.has("error") or result.has("fallback"):
 		return result
 	result["midflight"] = true
@@ -178,6 +188,24 @@ static func _arc_cost(frame: String, r1: Array, v1: Array, origin_id: String, rn
 		var vi := Trajectory._len(Trajectory._sub(sol[0], v_origin))
 		dep = absf(sqrt(vi * vi + 2.0 * Trajectory.gm_of(origin_id) / rn_o) - speed_o)
 	var va := Trajectory._len(Trajectory._sub(sol[1], vt))
+	if target_id == "moon":
+		# (0.3.26) Arriving at the Moon from outside the space of Earth: the ship comes in on a hyperbola of Earth, not of the Moon. Its
+		# velocity relative to the Moon at the Moon is worked out from that (the straight line to the Moon's place, bent by Earth's pull
+		# only in speed), and a flight whose line runs too close to Earth before it reaches the Moon is left out (the Moon is behind Earth).
+		var vinf_e: Array = Trajectory._sub(sol[1], Trajectory.vel_xy("sun", "earth", t_arr))
+		var vi2 := Trajectory._dot(vinf_e, vinf_e)
+		if vi2 < 1.0e-9:
+			return -1.0
+		var rm_e: Array = Trajectory.rel_xy("earth", "moon", t_arr)
+		var u: Array = TransferSolver._unit(vinf_e)
+		var mu_e := Trajectory.gm_of("earth")
+		if Trajectory._dot(rm_e, u) > 0.0:
+			var b := absf(TransferSolver._cross(rm_e, u))
+			var rp_earth := -mu_e / vi2 + sqrt(mu_e * mu_e / (vi2 * vi2) + b * b)
+			if rp_earth < MOON_EARTH_CLEARANCE_KM:
+				return -1.0
+		var speed_m := sqrt(vi2 + 2.0 * mu_e / Trajectory._len(rm_e))
+		va = Trajectory._len(Trajectory._sub(TransferSolver._scale(u, speed_m), Trajectory.vel_xy("earth", "moon", t_arr)))
 	var cap := sqrt(va * va + 2.0 * mu_t / rp_t) - sqrt(mu_t / rp_t)
 	return dep + cap
 
@@ -250,8 +278,15 @@ static func _plan_in_sun(state: Dictionary, target_id: String, orbit: Dictionary
 		if arc.is_empty():
 			continue
 		var t_arr := t0 + tof
-		var end_jd := t_arr + END_MARGIN_DAYS
+		var end_jd := t_arr + (MOON_END_MARGIN_DAYS if target_id == "moon" else END_MARGIN_DAYS)
 		var dv0: Array = Trajectory._sub(arc[0], v1)
+		if target_id == "moon":
+			# (0.3.26) the straight arc to the Moon's place misses it once Earth's pull is counted: aim the real flight at the Moon first
+			var aimed := TransferSolver._aim_at_moon(state, dv0, target_id, arc[1], t_arr)
+			if aimed.is_empty():
+				TransferSolver._log("this flight time could not be aimed at the Moon, trying the next one")
+				continue
+			dv0 = aimed
 		var solved := TransferSolver._newton(state, dv0, target_id, rp_t, end_jd)
 		if solved.is_empty():
 			# Newton can stall at its noise floor: the Lambert estimate is kept when it is already close enough.
@@ -303,7 +338,7 @@ static func _plan_from_space_of(state: Dictionary, target_id: String, orbit: Dic
 			continue
 		var rv := Trajectory.propagate(state["r"], state["v"], mu_o, (float(escape["t"]) - t0) * TransferSolver.DAY_S)
 		var burn_state := {"frame": origin, "t": float(escape["t"]), "r": rv[0], "v": rv[1]}
-		var end_jd := t_arr + TransferSolver.FLIGHT_MARGIN_SIB_DAYS
+		var end_jd := t_arr + (MOON_END_MARGIN_DAYS if target_id == "moon" else TransferSolver.FLIGHT_MARGIN_SIB_DAYS)
 		var sib := TransferSolver._solve_sibling(burn_state, escape["dv"], arc[2], "sun", target_id, rp_t, t_arr, end_jd, side)
 		if sib.has("error"):
 			last_error = str(sib["error"])

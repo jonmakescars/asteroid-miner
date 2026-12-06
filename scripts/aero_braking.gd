@@ -19,8 +19,8 @@ const SHIELD_KG_PER_M2_CM := 3.0         # shield mass per m2 of area and cm of 
 const SHIELD_MJ_PER_M2_CM := 15.0        # heat load a shield can take per cm of thickness
 const G_LIMIT := 10.0                    # peak deceleration limit for cargo-only ships (g)
 const HEAT_MARGIN := 0.8                 # the planner uses at most this share of the shield's capacity
-const MAX_PASSES := 64
-const PASS_COUNTS := [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]   # tried in this order by the planner
+const MAX_PASSES := 20                   # (0.3.21: was 64) the most passes the player can ask for (text box) and the planner tries
+const PASS_COUNTS := [1, 2, 3, 4, 6, 8, 12, 16, 20]   # tried in this order by the planner
 const SEARCH_DT := 2.0                   # time step (s) for searching
 const FINAL_DT := 1.0                    # time step (s) for the numbers that are shown
 const INTERFACE_DENSITY := 1.0e-8        # the pass starts where the density is this small (kg/m3)
@@ -29,6 +29,11 @@ const BAND_KM := 8.0                     # the periapsis slider covers this far 
 
 static var reserve_kms := 0.0   # (0.2.18) propellant kept back for a later stage of the route (the second stage of a plan via a planet), km/s
 static var _acc := PackedFloat64Array([0.0, 0.0, 0.0])   # scratch: radial accel, tangential accel, drag accel
+## (0.3.21, step 6) What the next plan of the new solver should do about aerobraking (read and reset by plan_with_aero): {"mode"} is "auto"
+## (the planner's suggestion, if it is cheaper), "force_auto" (the suggestion, even if it is not cheaper: the player switched
+## aerobraking on; the Auto button uses "auto"), "manual" (with "n" passes and the periapsis altitude "h_km", or -1 to find the altitude for n passes) or "off". The
+## orbit view sets it before it plans and resets it (to "auto") when the plan is shown.
+static var request := {"mode": "auto"}
 
 
 # ---------------------------------------------------------------- ship size and shield
@@ -374,8 +379,9 @@ static func select_orbit_variant(plan: Dictionary, with_aerobraking: bool, h_km 
 
 
 ## Prepares plan["aero"] for a plan made by MissionPlanner (which provides rp_t, ra_t, offset_deg,
-## arrival_energy, capture_phase_deg, gm_target and dv_capture) and switches the suggestion on if there is one.
-static func setup_plan(plan: Dictionary) -> void:
+## arrival_energy, capture_phase_deg, gm_target and dv_capture) and switches the suggestion on if there is one. With known ({"n", "h_km"},
+## 0.3.21) that setting is used in place of the planner's suggestion (which takes long to search for).
+static func setup_plan(plan: Dictionary, known := {}) -> void:
 	var target: Dictionary = GameState.bodies[plan["target_id"]]
 	var aero := {"available": false, "enabled": false, "outcome": "ok", "message": ""}
 	plan["aero"] = aero
@@ -419,7 +425,7 @@ static func setup_plan(plan: Dictionary) -> void:
 		aero["message"] = "The target orbit has more energy than the orbit the ship arrives on, so aerobraking cannot help here and the capture is propulsive. You can still switch aerobraking on."
 		aero["off_reason"] = aero["message"]
 		return
-	var suggestion := suggest(ctx)
+	var suggestion: Dictionary = known if not known.is_empty() else suggest(ctx)
 	if suggestion.is_empty():
 		aero["n"] = 1
 		aero["h_km"] = maxf(find_altitude(ctx, 1, SEARCH_DT), float(aero["h_min_km"]))
@@ -437,6 +443,84 @@ static func setup_plan(plan: Dictionary) -> void:
 		apply(plan, false, int(suggestion["n"]), float(suggestion["h_km"]), true)
 		aero["message"] = "Aerobraking would not save any propellant here, so the capture is propulsive. You can still switch aerobraking on."
 		aero["off_reason"] = aero["message"]
+
+
+## (0.3.21, step 6) A plan of the new solver with aerobraking. solve is a Callable (aim_radius_km, propulsive_capture_dv) -> plan; it is
+## called with (-1, 0) for the plan without aerobraking (the periapsis of the target orbit) and, when aerobraking is used, once more
+## with the radius of the periapsis of the passes: the arrival hyperbola then has its periapsis in the atmosphere (the solvers are given
+## that radius in place of rp_orbit, see TransferSolver.aero_aim_rp), and apply() adds the passes, the burns after them and the legs
+## of the orbit (the solve callable also sets TransferSolver.aero_orbit_rp, the periapsis radius of the target orbit). Where aerobraking does not apply the plan without it is returned, with the reason in plan["aero"]["message"].
+static func plan_with_aero(target_id: String, solve: Callable) -> Dictionary:
+	var req: Dictionary = request.duplicate()   # (not reset here: the launch search may plan the same course several times; the orbit view resets it)
+	TransferSolver.aero_aim_rp = -1.0
+	TransferSolver.aero_ref_dv = 0.0
+	var base: Dictionary = solve.call(-1.0, 0.0)
+	var target: Dictionary = GameState.bodies[target_id]
+	if base.has("error") or base.has("fallback") or bool(base.get("aero_skip", false)) or not (target.get("atmosphere") is Dictionary) or not bool(base.get("new_solver", false)):
+		return base
+	setup_plan(base)   # (the passes and the periapsis the planner suggests; the legs are only used if the plan stays as it is)
+	var aero: Dictionary = base["aero"]
+	if not bool(aero["available"]):
+		return base
+	var ctx: Dictionary = aero["ctx"]
+	var mode := str(req.get("mode", "auto"))
+	var n := int(aero["n"])
+	var h := float(aero["h_km"])
+	var notice := ""
+	if mode == "off":
+		apply(base, false, n, h)
+		return base
+	elif mode == "auto":
+		if not bool(aero["enabled"]):
+			return base
+	elif mode == "force_auto":
+		var suggestion := suggest(ctx)
+		if suggestion.is_empty():
+			# (0.3.22) No suggestion that keeps the heat margin: plan it anyway (one pass, at the altitude that reaches the target orbit); the
+			# plan shows the heat warning, as in version 0.2.
+			n = 1
+			h = find_altitude(ctx, 1, SEARCH_DT)
+			if h < 0.0:
+				h = float(aero["h_min_km"])
+			notice = "The planner has no safe aerobraking suggestion for this shield (see the warning below). "
+		else:
+			n = int(suggestion["n"])
+			h = float(suggestion["h_km"])
+	else:
+		n = clampi(int(req.get("n", n)), 1, MAX_PASSES)
+		h = float(req.get("h_km", -1.0))
+		if h < 0.0:
+			h = find_altitude(ctx, n, SEARCH_DT)
+			if h < 0.0:
+				h = float(aero["h_min_km"])
+				notice = "%d passes cannot slow the ship enough, even at the lowest periapsis. " % n
+	h = clampf(h, float(aero["h_min_km"]), float(aero["h_max_km"]))
+	# The propulsive plan's cost, for comparing and as the reference of the plan with aerobraking.
+	var propulsive_dv := float(base["dv_departure"]) + float(base["dv_capture"]) + axis_turn_dv(base)
+	var radius := float(target["radius_km"])
+	TransferSolver.aero_aim_rp = radius + h
+	TransferSolver.aero_ref_dv = float(base["dv_capture"])
+	var aimed: Dictionary = solve.call(radius + h, float(base["dv_capture"]))
+	TransferSolver.aero_aim_rp = -1.0
+	if aimed.has("error"):
+		apply(base, false, n, h)
+		aero["message"] = notice + "The course could not be aimed at the periapsis of the aerobraking passes (%s): the capture is propulsive." % str(aimed["error"])
+		return base
+	setup_plan(aimed, {"n": n, "h_km": h})
+	if not bool(aimed["aero"]["available"]):
+		apply(base, false, n, h)
+		return base
+	apply(aimed, true, n, h, true)
+	aimed["aero_aimed_h"] = h   # (0.3.22) the periapsis altitude the course is aimed at; the orbit view marks the plan stale if the player changes it
+	var aimed_aero: Dictionary = aimed["aero"]
+	if mode == "auto" and (str(aimed_aero["outcome"]) != "ok" or float(aimed["dv_departure"]) + float(aimed["dv_arrival"]) >= propulsive_dv - 1.0e-6):
+		apply(base, false, n, h)   # (not cheaper after all, or the aimed flight does not work out: the plan without aerobraking)
+		aero["message"] = "Aerobraking would not save any propellant here, so the capture is propulsive. You can still switch aerobraking on."
+		aero["off_reason"] = aero["message"]
+		return base
+	if notice != "":
+		aimed_aero["message"] = notice + str(aimed_aero["message"])
+	return aimed
 
 
 ## Centres the range of the periapsis slider on altitude h_km.

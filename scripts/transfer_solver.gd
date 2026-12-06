@@ -28,6 +28,7 @@ const SIB_TOF_MAX_DAYS := 330.0
 const FLIGHT_MARGIN_SIB_DAYS := 40.0
 const ESCAPE_FLIGHT_DAYS := 12.0   # stage 1 of a planet transfer: the ship is flown this long after the burn (out of the planet's sphere of influence)
 const AIM_TOLERANCE_KM := 20.0
+const MOON_AIM_TOLERANCE_KM := 300.0   # (0.3.26) the real flight passes the place of the moon (plus the aim offset) within this; the final solve (stage 2) does the rest
 const AIM_ITERATIONS := 14
 const ESCAPE_TIME_SAMPLES := 48    # burn times tried over one orbit of the ship when it leaves a moon
 const ESCAPE_ANGLE_SAMPLES := 120  # directions of the burn tried at each of them
@@ -55,6 +56,13 @@ static func _phase_seconds(dt: float, period_s: float) -> float:
 
 ## A line in the Godot output for the tests (the stage and the time since the planning began).
 static var _t_begin_ms := 0
+
+## (0.3.21, step 6) Aerobraking. AeroBraking.plan_with_aero sets these before a solve: aero_aim_rp > 0 means the arrival is aimed at the
+## periapsis of the aerobraking passes (radius, km; the rp_t the solvers are given is that radius), aero_orbit_rp is the periapsis radius
+## of the target orbit the passes end in, and aero_ref_dv the propulsive capture burn (km/s) of the plan without aerobraking.
+static var aero_aim_rp := -1.0
+static var aero_orbit_rp := 0.0
+static var aero_ref_dv := 0.0
 
 ## (0.3.11) The reason the last measurement or Newton solve gave up (for the log when stage 1 fails).
 ## (0.3.14) The time (Time.get_ticks_msec) after which _solve2 gives up, or 0 for no limit.
@@ -495,16 +503,25 @@ static func _correct_at_exit(burn_state: Dictionary, dv: Array, frame: String, t
 		var vt: Array = Trajectory.vel_xy(frame, target, t_arr)
 		var tof_s := (t_arr - float(s_exit["t"])) * DAY_S
 		var sol := lambert(mu_f, s_exit["r"], rt, tof_s)
+		var aim_last: Array = [0.0, 0.0]
 		for _n in 2:
 			if sol.is_empty():
 				break
 			var aim := _aim_point(mu_t, Trajectory._sub(sol[1], vt), rp_t, side)
+			aim_last = aim
 			sol = lambert(mu_f, s_exit["r"], Trajectory._add(rt, aim), tof_s)
 		if sol.is_empty():
 			_log("course correction: no Lambert arc from the exit point")
 			return {}
 		var dv0: Array = Trajectory._sub(sol[0], s_exit["v"])
 		_log("course correction: Lambert estimate %.4f m/s" % (1000.0 * Trajectory._len(dv0)))
+		if str(GameState.bodies[target]["parent"]) != frame and target != frame:
+			# (0.3.26) a moon of a planet other than the one the ship comes from: Earth's pull bends the path before the Moon is reached
+			var toward := _aim_at_moon(s_exit, dv0, target, aim_last, t_arr)
+			if toward.is_empty():
+				_log("course correction: the flight could not be aimed at %s" % target)
+				return {}
+			dv0 = toward
 		var solved := _newton(s_exit, dv0, target, rp_t, end_jd)
 		if not solved.is_empty():
 			dv_corr = solved["dv"]
@@ -525,6 +542,35 @@ static func _correct_at_exit(burn_state: Dictionary, dv: Array, frame: String, t
 		return {}
 	_log("course correction: %.4f m/s at t=%.4f (exit from the sphere of influence), periapsis now %.1f km (wanted %.1f km)" % [1000.0 * size, float(s_exit["t"]), float(info["rp"]), rp_t])
 	return {"dv": dv_corr, "info": info, "before": before}
+
+
+## (0.3.26, step 7) The burn (or correction) vector dv such that the real flight (all the spaces it passes through, with the pull of the planet
+## the moon belongs to) is at the place of the moon plus the aim offset (relative to the moon) at the time t_arr. Starts from dv0, the vector
+## of a straight Lambert arc, which misses once the planet's pull counts. Returns the vector or [].
+static func _aim_at_moon(start: Dictionary, dv0: Array, target: String, aim: Array, t_arr: float) -> Array:
+	var parent := str(GameState.bodies[target]["parent"])
+	var goal: Array = Trajectory._add(Trajectory.rel_xy(parent, target, t_arr), aim)
+	var measure := func(x: Array) -> Array:
+		var v: Array = Trajectory._add(start["v"], x)
+		if not is_finite(float(v[0])) or not is_finite(float(v[1])):
+			return []
+		var job := _fly({"frame": start["frame"], "t": start["t"], "r": start["r"], "v": v}, t_arr + 1.0)
+		var stretch := {}
+		for segment: Dictionary in job.segments:
+			if float(segment["t0"]) <= t_arr:
+				stretch = segment
+		if stretch.is_empty():
+			return []
+		var seg_frame := str(stretch["frame"])
+		var rv := Trajectory.propagate(stretch["r0"], stretch["v0"], Trajectory.gm_of(seg_frame), (t_arr - float(stretch["t0"])) * DAY_S)
+		var pos: Array = Trajectory._add(Trajectory.rel_xy(parent, seg_frame, t_arr), rv[0])
+		var miss: Array = Trajectory._sub(pos, goal)
+		if not is_finite(float(miss[0])) or not is_finite(float(miss[1])):
+			return []
+		return miss
+	var x := _solve2(measure, dv0, MOON_AIM_TOLERANCE_KM, AIM_ITERATIONS, 1.0e-3, false, "aim at the moon", AIM_DIFF_KMS)
+	_log("aim at the moon: %s" % ("failed" if x.is_empty() else "done, %.4f km/s" % Trajectory._len(x)))
+	return x
 
 
 # ---------------------------------------------------------------- the search
@@ -768,7 +814,8 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 	var up: bool = ctx["up"]
 	var sibling: bool = ctx["sibling"]
 	var orbit: Dictionary = ctx["orbit"]
-	var rp_t: float = ctx["rp_t"]
+	var aero_pass := aero_aim_rp > 0.0   # (0.3.21) the flight ends at the periapsis of the aerobraking passes, not at the target orbit
+	var rp_t: float = aero_orbit_rp if aero_pass else float(ctx["rp_t"])
 	var ra_t: float = ctx["ra_t"]
 	var sgn: float = ctx["sgn"]
 	var mu_t: float = ctx["mu_t"]
@@ -793,12 +840,19 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 	# The capture burn at the periapsis.
 	var r_p: Array = info["r"]
 	var v_p: Array = info["v"]
-	var capture := OrbitSolver.burn_to_orbit(r_p, v_p, mu_t, rp_t, ra_t, sgn)
-	if capture.is_empty():
-		_log("The capture at %s did not work out (the periapsis is off by more than 0.1 %%)." % str(bodies[target_id]["name"]))
-		return {"error": "The capture at %s did not work out (the periapsis is off by more than 0.1 %%)." % str(bodies[target_id]["name"])}
-	var dv_capture := Trajectory._len(capture["dv"])
-	var final_segment := Trajectory.segment_from_state({"frame": target_id, "t": t_capture, "r": r_p, "v": capture["v_new"]})
+	var dv_capture := aero_ref_dv
+	var final_segment: Dictionary
+	if aero_pass:
+		# (0.3.21) No capture burn here: the ship stays on the arrival hyperbola, whose periapsis is in the atmosphere. AeroBraking.apply
+		# adds the passes and the burns after them; the numbers of the plan without aerobraking (dv_capture) are the reference.
+		final_segment = Trajectory.segment_from_state({"frame": target_id, "t": t_capture, "r": r_p, "v": v_p})
+	else:
+		var capture := OrbitSolver.burn_to_orbit(r_p, v_p, mu_t, rp_t, ra_t, sgn)
+		if capture.is_empty():
+			_log("The capture at %s did not work out (the periapsis is off by more than 0.1 %%)." % str(bodies[target_id]["name"]))
+			return {"error": "The capture at %s did not work out (the periapsis is off by more than 0.1 %%)." % str(bodies[target_id]["name"])}
+		dv_capture = Trajectory._len(capture["dv"])
+		final_segment = Trajectory.segment_from_state({"frame": target_id, "t": t_capture, "r": r_p, "v": capture["v_new"]})
 	var energy := float(Trajectory.elements(r_p, v_p, mu_t)["energy"])
 	var burn_text := "Transfer: departure burn %s, arrival (periapsis at %s) %s, flight %s." % [
 			GameState.date_text(t_burn), str(bodies[target_id]["name"]), GameState.date_text(t_capture), OrbitSolver._span_text(t_capture - t_burn)]
@@ -827,7 +881,7 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 		"dv_circularize": 0.0,
 		"arrival_energy": energy,
 		"capture_phase_deg": float(final_segment["argument_of_periapsis_deg"]),
-		"capture_anomaly": float(final_segment["mean_anomaly_deg"]) * float(Kepler.direction(final_segment)),
+		"capture_anomaly": 0.0 if aero_pass else float(final_segment["mean_anomaly_deg"]) * float(Kepler.direction(final_segment)),
 		"gm_target": mu_t,
 		"dv_capture": dv_capture,
 		"orbit_dir": int(sgn),
