@@ -28,7 +28,9 @@ const SIB_TOF_MAX_DAYS := 330.0
 const FLIGHT_MARGIN_SIB_DAYS := 40.0
 const ESCAPE_FLIGHT_DAYS := 12.0   # stage 1 of a planet transfer: the ship is flown this long after the burn (out of the planet's sphere of influence)
 const AIM_TOLERANCE_KM := 20.0
-const MOON_AIM_TOLERANCE_KM := 300.0   # (0.3.26) the real flight passes the place of the moon (plus the aim offset) within this; the final solve (stage 2) does the rest
+const MOON_AIM_TOLERANCE_KM := 300.0   # (0.3.26) the flight passes the place of the moon (plus the aim offset) within this; the final solve (stage 2) does the rest
+const MOON_AIM_ACCEPT_KM := 3000.0     # (0.3.27) ... or, when the steps stall, within this (stage 2 closed 6000 km in five steps in the 0.3.26 test)
+const MOON_PLANET_CLEARANCE_KM := 500.0   # (0.3.27) the flight to the moon may not pass the planet closer than this above its surface
 const AIM_ITERATIONS := 14
 const ESCAPE_TIME_SAMPLES := 48    # burn times tried over one orbit of the ship when it leaves a moon
 const ESCAPE_ANGLE_SAMPLES := 120  # directions of the burn tried at each of them
@@ -503,12 +505,10 @@ static func _correct_at_exit(burn_state: Dictionary, dv: Array, frame: String, t
 		var vt: Array = Trajectory.vel_xy(frame, target, t_arr)
 		var tof_s := (t_arr - float(s_exit["t"])) * DAY_S
 		var sol := lambert(mu_f, s_exit["r"], rt, tof_s)
-		var aim_last: Array = [0.0, 0.0]
 		for _n in 2:
 			if sol.is_empty():
 				break
 			var aim := _aim_point(mu_t, Trajectory._sub(sol[1], vt), rp_t, side)
-			aim_last = aim
 			sol = lambert(mu_f, s_exit["r"], Trajectory._add(rt, aim), tof_s)
 		if sol.is_empty():
 			_log("course correction: no Lambert arc from the exit point")
@@ -517,7 +517,7 @@ static func _correct_at_exit(burn_state: Dictionary, dv: Array, frame: String, t
 		_log("course correction: Lambert estimate %.4f m/s" % (1000.0 * Trajectory._len(dv0)))
 		if str(GameState.bodies[target]["parent"]) != frame and target != frame:
 			# (0.3.26) a moon of a planet other than the one the ship comes from: Earth's pull bends the path before the Moon is reached
-			var toward := _aim_at_moon(s_exit, dv0, target, aim_last, t_arr)
+			var toward := _aim_at_moon(s_exit, dv0, target, rp_t, side, t_arr)
 			if toward.is_empty():
 				_log("course correction: the flight could not be aimed at %s" % target)
 				return {}
@@ -544,16 +544,17 @@ static func _correct_at_exit(burn_state: Dictionary, dv: Array, frame: String, t
 	return {"dv": dv_corr, "info": info, "before": before}
 
 
-## (0.3.26, step 7) The burn (or correction) vector dv such that the real flight (all the spaces it passes through, with the pull of the planet
-## the moon belongs to) is at the place of the moon plus the aim offset (relative to the moon) at the time t_arr. Starts from dv0, the vector
-## of a straight Lambert arc, which misses once the planet's pull counts. Returns the vector or [].
-static func _aim_at_moon(start: Dictionary, dv0: Array, target: String, aim: Array, t_arr: float) -> Array:
-	var parent := str(GameState.bodies[target]["parent"])
-	var goal: Array = Trajectory._add(Trajectory.rel_xy(parent, target, t_arr), aim)
-	var measure := func(x: Array) -> Array:
-		var v: Array = Trajectory._add(start["v"], x)
-		if not is_finite(float(v[0])) or not is_finite(float(v[1])):
-			return []
+## (0.3.27) The state [r, v] (relative to the body `parent`, which the moon belongs to) at the time t_arr of the flight that leaves the
+## state `start` with the velocity v. A start in the space of the Sun is flown by hand: the two-body orbit round the Sun up to the sphere of
+## influence of the parent (found by stepping and bisection), then the two-body orbit round the parent, exactly as the real flight is
+## patched together, but in about a hundred propagations instead of the event-driven flight (which took half a second). Any other start is
+## flown for real. Returns [] when the flight does not work out.
+static func _state_in_parent(start: Dictionary, v: Array, parent: String, t_arr: float) -> Array:
+	var t0 := float(start["t"])
+	var span := (t_arr - t0) * DAY_S
+	if span <= 0.0:
+		return []
+	if str(start["frame"]) != "sun" or parent == "sun":
 		var job := _fly({"frame": start["frame"], "t": start["t"], "r": start["r"], "v": v}, t_arr + 1.0)
 		var stretch := {}
 		for segment: Dictionary in job.segments:
@@ -562,14 +563,90 @@ static func _aim_at_moon(start: Dictionary, dv0: Array, target: String, aim: Arr
 		if stretch.is_empty():
 			return []
 		var seg_frame := str(stretch["frame"])
-		var rv := Trajectory.propagate(stretch["r0"], stretch["v0"], Trajectory.gm_of(seg_frame), (t_arr - float(stretch["t0"])) * DAY_S)
-		var pos: Array = Trajectory._add(Trajectory.rel_xy(parent, seg_frame, t_arr), rv[0])
-		var miss: Array = Trajectory._sub(pos, goal)
+		var rv_s := Trajectory.propagate(stretch["r0"], stretch["v0"], Trajectory.gm_of(seg_frame), (t_arr - float(stretch["t0"])) * DAY_S)
+		if seg_frame == parent:
+			return rv_s
+		return [Trajectory._add(Trajectory.rel_xy(parent, seg_frame, t_arr), rv_s[0]), Trajectory._add(Trajectory.vel_xy(parent, seg_frame, t_arr), rv_s[1])]
+	var mu_s := Trajectory.gm_of("sun")
+	var soi := Trajectory.soi_of(parent)
+	var r0: Array = start["r"]
+	var gap := func(sec: float) -> Array:
+		var rv: Array = Trajectory.propagate(r0, v, mu_s, sec)
+		var jd := t0 + sec / DAY_S
+		var rel: Array = Trajectory._sub(rv[0], Trajectory.rel_xy("sun", parent, jd))
+		var vrel: Array = Trajectory._sub(rv[1], Trajectory.vel_xy("sun", parent, jd))
+		return [Trajectory._len(rel) - soi, rel, vrel, rv]
+	var here: Array = gap.call(0.0)
+	var g := float(here[0])
+	if g <= 0.0 or not is_finite(g):
+		return []
+	var lo := 0.0
+	var hi := -1.0
+	var sec := 0.0
+	var last: Array = here
+	var guard := 0
+	while sec < span and guard < 400:
+		guard += 1
+		var bound := 1.2 * Trajectory._len(last[2]) + 3.0   # km/s: the fastest the gap can close
+		sec = minf(sec + maxf(600.0, 0.5 * g / bound), span)
+		var next: Array = gap.call(sec)
+		var g2 := float(next[0])
+		if not is_finite(g2):
+			return []
+		if g2 <= 0.0:
+			hi = sec
+			break
+		lo = sec
+		g = g2
+		last = next
+	if hi < 0.0:
+		return [last[1], last[2]] if sec >= span else []   # not yet in the space of the parent at t_arr
+	for _k in 40:
+		var mid := 0.5 * (lo + hi)
+		if float((gap.call(mid) as Array)[0]) <= 0.0:
+			hi = mid
+		else:
+			lo = mid
+	var entry: Array = gap.call(hi)
+	return Trajectory.propagate(entry[1], entry[2], Trajectory.gm_of(parent), span - hi)
+
+
+## (0.3.26, step 7; 0.3.27 fast and side-aware) The burn (or correction) vector dv such that the flight (all the spaces it passes through,
+## with the pull of the planet the moon belongs to) is at the place of the moon plus the aim offset at the time t_arr. The aim offset is
+## the impact parameter of the arrival hyperbola with the periapsis rp_t, to the side `side` (+1 clockwise orbit, -1 counter-clockwise) of
+## the velocity the ship really has relative to the moon at that time (0.3.26 took the velocity of a straight arc, which Earth's pull
+## bends: the ship could arrive on the wrong side and turn round at the periapsis). Starts from dv0, the vector of a straight Lambert arc.
+## Returns the vector or [] (also when the flight passes too close to the planet).
+static func _aim_at_moon(start: Dictionary, dv0: Array, target: String, rp_t: float, side: float, t_arr: float) -> Array:
+	var parent := str(GameState.bodies[target]["parent"])
+	var mu_t := Trajectory.gm_of(target)
+	var measure := func(x: Array) -> Array:
+		var v: Array = Trajectory._add(start["v"], x)
+		if not is_finite(float(v[0])) or not is_finite(float(v[1])):
+			return []
+		var s := _state_in_parent(start, v, parent, t_arr)
+		if s.is_empty():
+			return []
+		var vrel: Array = Trajectory._sub(s[1], Trajectory.vel_xy(parent, target, t_arr))
+		if Trajectory._len(vrel) < 1.0e-6:
+			return []
+		var aim := _aim_point(mu_t, vrel, rp_t, side)
+		var goal: Array = Trajectory._add(Trajectory.rel_xy(parent, target, t_arr), aim)
+		var miss: Array = Trajectory._sub(s[0], goal)
 		if not is_finite(float(miss[0])) or not is_finite(float(miss[1])):
 			return []
 		return miss
-	var x := _solve2(measure, dv0, MOON_AIM_TOLERANCE_KM, AIM_ITERATIONS, 1.0e-3, false, "aim at the moon", AIM_DIFF_KMS)
-	_log("aim at the moon: %s" % ("failed" if x.is_empty() else "done, %.4f km/s" % Trajectory._len(x)))
+	var x := _solve2(measure, dv0, MOON_AIM_TOLERANCE_KM, AIM_ITERATIONS, 1.0e-3, false, "aim at the moon", AIM_DIFF_KMS, MOON_AIM_ACCEPT_KM)
+	if x.is_empty():
+		_log("aim at the moon: failed")
+		return []
+	var s_end := _state_in_parent(start, Trajectory._add(start["v"], x), parent, t_arr)
+	if not s_end.is_empty():
+		var rp_planet := _periapsis_radius(s_end[0], s_end[1], Trajectory.gm_of(parent))
+		if rp_planet < Trajectory.radius_of(parent) + MOON_PLANET_CLEARANCE_KM:
+			_log("aim at the moon: the flight passes %s at %.0f km from its centre, too close" % [parent, rp_planet])
+			return []
+	_log("aim at the moon: done, %.4f km/s" % Trajectory._len(x))
 	return x
 
 

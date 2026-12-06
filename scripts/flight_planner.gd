@@ -123,6 +123,28 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary) -> 
 	return result
 
 
+## (0.3.27) A rough estimate (km/s) of the departure burn of a new course, from the straight Lambert arc of the best flight time (no aiming,
+## no solving; a few milliseconds), for the lead time of the burn: the precise plan is then made once, with the burn already allowed for.
+## Returns -1.0 where there is no cheap estimate (the caller then uses the lead time without the burn and checks the plan afterwards).
+static func rough_burn_kms(target_id: String, t_burn: float) -> float:
+	if not TARGETS.has(target_id):
+		return -1.0
+	var state := Trajectory.ship_state(t_burn)
+	if case_for(str(state["frame"]), target_id) != "sun":
+		return -1.0
+	var target: Dictionary = GameState.bodies[target_id]
+	var orbit := MissionPlanner.default_target_orbit(target_id)
+	orbit.merge(GameState.target_orbits.get(target_id, {}), true)
+	var rp_t := float(target["radius_km"]) + float(orbit["rp_alt_km"])
+	var t0 := float(state["t"])
+	var candidates := _tof_candidates("sun", state["r"], state["v"], "sun", 0.0, 0.0, [0.0, 0.0], target_id, t0, SUN_TOF_MIN_DAYS, SUN_TOF_MAX_DAYS, rp_t)
+	for tof: float in candidates:
+		var arc := _aimed_arc("sun", state["r"], target_id, t0, tof, rp_t, 1.0)
+		if not arc.is_empty():
+			return Trajectory._len(Trajectory._sub(arc[0], state["v"]))
+	return -1.0
+
+
 static func _cost(result: Dictionary) -> float:
 	return float(result["dv_departure"]) + float(result["dv_arrival"])
 
@@ -282,7 +304,7 @@ static func _plan_in_sun(state: Dictionary, target_id: String, orbit: Dictionary
 		var dv0: Array = Trajectory._sub(arc[0], v1)
 		if target_id == "moon":
 			# (0.3.26) the straight arc to the Moon's place misses it once Earth's pull is counted: aim the real flight at the Moon first
-			var aimed := TransferSolver._aim_at_moon(state, dv0, target_id, arc[1], t_arr)
+			var aimed := TransferSolver._aim_at_moon(state, dv0, target_id, rp_t, side, t_arr)
 			if aimed.is_empty():
 				TransferSolver._log("this flight time could not be aimed at the Moon, trying the next one")
 				continue
@@ -296,12 +318,26 @@ static func _plan_in_sun(state: Dictionary, target_id: String, orbit: Dictionary
 		if solved.is_empty():
 			TransferSolver._log("this flight time did not work out, trying the next one")
 			continue
+		if _wrong_sense(solved["info"], target_id, sgn):
+			continue
 		var ctx := {"origin": "sun", "target": target_id, "frame": "sun", "up": false, "sibling": false, "orbit": orbit, "rp_t": rp_t, "ra_t": ra_t,
 				"sgn": sgn, "origin_dir": 1, "mu_t": Trajectory.gm_of(target_id)}
 		var assembled := TransferSolver._assemble(ctx, state, solved, {})
 		if not assembled.has("error"):
 			return assembled
 	return {"error": "No course to %s was found from here (no flight with the periapsis asked for)." % str(GameState.bodies[target_id]["name"])}
+
+
+## (0.3.27) True when the flight arrives at the Moon on the wrong side: the orbit at the periapsis goes round the Moon the other way from
+## the one asked for (sgn +1 counter-clockwise, -1 clockwise), so that the capture burn would have to turn the ship round. Only for the Moon.
+static func _wrong_sense(info: Dictionary, target_id: String, sgn: float) -> bool:
+	if target_id != "moon" or not info.has("r") or not info.has("v"):
+		return false
+	var h := TransferSolver._cross(info["r"], info["v"])
+	if h * sgn < 0.0:
+		TransferSolver._log("this flight arrives at the Moon on the wrong side (the orbit goes the other way round), trying the next flight time")
+		return true
+	return false
 
 
 # ---------------------------------------------------------------- the space of another planet
@@ -346,6 +382,8 @@ static func _plan_from_space_of(state: Dictionary, target_id: String, orbit: Dic
 		var solved: Dictionary = sib["solved"]
 		if solved.is_empty():
 			TransferSolver._log("this flight time did not work out, trying the next one")
+			continue
+		if _wrong_sense(solved["info"], target_id, sgn):
 			continue
 		var ctx := {"origin": origin, "target": target_id, "frame": "sun", "up": false, "sibling": true, "orbit": orbit, "rp_t": rp_t, "ra_t": ra_t,
 				"sgn": sgn, "origin_dir": origin_dir, "mu_t": Trajectory.gm_of(target_id)}

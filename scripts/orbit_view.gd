@@ -12,6 +12,7 @@ extends Control
 const PLAN_IN_THREAD := true   # (0.3.17) a transfer with the new solver is calculated on another thread (false: as before, on the main thread)
 const SKIP_LEAD_DAYS := 120.0 / 86400.0  # "skip to departure" stops two minutes before the burn
 const LATE_LAUNCH_DAYS := 300.0 / 86400.0  # a plan can still be launched this long after its departure time
+const LAUNCH_DELAY_TOLERANCE_DAYS := 300.0 / 86400.0   # (0.3.27) a plan whose burn starts up to 5 minutes short of the lead time is accepted (the lead time was re-planned for seconds)
 const MIN_LAUNCH_DELAY_DAYS := 20.0 / 86400.0  # the first burn (the start of the ship's turn for it) is never earlier than this after "now"
 const MIN_BODY_RADIUS_PX := 3.0
 const BIG_BODY_PX := 60.0             # a body bigger than this (radius on the screen) does not take taps in the time-control area
@@ -830,16 +831,21 @@ func _drop_draft(show_followed_course: bool) -> void:
 ## Makes a plan whose first burn starts at least MIN_LAUNCH_DELAY_DAYS after now, counted from the moment the ship
 ## starts turning for it (the burn is centred on the departure time: half of its duration before it, and the turn
 ## before that). make_plan(start_jd) is the planner to call.
-func _plan_with_delay(make_plan: Callable) -> Dictionary:
+## (0.3.27) With a rough estimate of the burn (rough_dv_kms, km/s; -1 when there is none) the lead time includes one whole burn duration
+## (the burn needs only half of it, so a precise burn up to twice as long as the rough one still fits) and the precise plan is made once.
+## The plan is checked afterwards, with a tolerance of LAUNCH_DELAY_TOLERANCE_DAYS, and made again only if the burn does not fit.
+func _plan_with_delay(make_plan: Callable, rough_dv_kms: float = -1.0) -> Dictionary:
 	var turn := GameState.half_turn_days()
 	var delay := MIN_LAUNCH_DELAY_DAYS + turn
+	if rough_dv_kms >= 0.0:
+		delay += GameState.burn_days(rough_dv_kms)
 	var result: Dictionary = make_plan.call(time_jd + delay, -1.0, false)
 	for _attempt in 2:
 		if result.has("error"):
 			break
 		var burn := GameState.burn_days(float(result.get("dv_departure", 0.0)))
 		var needed := MIN_LAUNCH_DELAY_DAYS + turn + 0.5 * burn
-		if float(result["t_dep"]) >= time_jd + needed:
+		if float(result["t_dep"]) >= time_jd + needed - LAUNCH_DELAY_TOLERANCE_DAYS:
 			break
 		delay = needed
 		result = make_plan.call(time_jd + delay, -1.0, false)
@@ -1062,7 +1068,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		# (the Moon, other planets) the old planner (CourseChange) is used on the main thread, as before.
 		var new_planner := _flight_planner_ok(target_id)
 		var course_work := func() -> Dictionary:
-			return _plan_with_delay(func(start: float, _fixed: float, _quick: bool) -> Dictionary:
+			var rough_dv := FlightPlanner.rough_burn_kms(target_id, time_jd + MIN_LAUNCH_DELAY_DAYS + GameState.half_turn_days()) if new_planner else -1.0
+			var make_course := func(start: float, _fixed: float, _quick: bool) -> Dictionary:
 				if new_planner:
 					var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
 						return FlightPlanner.plan(target_id, start, GameState.target_orbits.get(target_id, {})))
@@ -1074,7 +1081,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 				var course := CourseChange.make_plan(target_id, float(timing["t"]), GameState.target_orbits.get(target_id, {}))
 				if not course.has("error") and not course.has("burn_note"):   # (0.3.3: an orbit change round this body has its own note)
 					course["burn_note"] = _burn_time_note(timing, target_id)
-				return course)
+				return course
+			return _plan_with_delay(make_course, rough_dv)
 		if new_planner and PLAN_IN_THREAD and AeroBraking.reserve_kms <= 0.0 and _start_plan_thread(course_work, aero_was_off, on_done):
 			return
 		_apply_plan_result(course_work.call(), aero_was_off)
