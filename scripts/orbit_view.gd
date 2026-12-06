@@ -9,6 +9,7 @@ extends Control
 ## "Plan" finds the next launch window and the burns; "Launch" commits the plan; then run time forward
 ## (or use "Skip to Departure") and watch the ship follow its orbit legs.
 
+const PLAN_IN_THREAD := true   # (0.3.17) a transfer with the new solver is calculated on another thread (false: as before, on the main thread)
 const SKIP_LEAD_DAYS := 120.0 / 86400.0  # "skip to departure" stops two minutes before the burn
 const LATE_LAUNCH_DAYS := 300.0 / 86400.0  # a plan can still be launched this long after its departure time
 const MIN_LAUNCH_DELAY_DAYS := 20.0 / 86400.0  # the first burn (the start of the ship's turn for it) is never earlier than this after "now"
@@ -63,6 +64,9 @@ var legs: Array:
 var plan: Dictionary:
 	get: return GameState.plan
 	set(value): GameState.plan = value
+var route_draft: Dictionary:   # (0.3.18) the planner is open but the route is not calculated yet (GameState.route_draft)
+	get: return GameState.route_draft
+	set(value): GameState.route_draft = value
 var message: String:
 	get: return GameState.message
 	set(value): GameState.message = value
@@ -94,6 +98,9 @@ var press_point := Vector2.ZERO
 var last_tap_point := Vector2.ZERO
 var last_context := ""          # the context of the ship at the last frame (a change of it resets the view, see _update_context_zoom)
 var auto_frame := ""            # the body the "auto" view currently shows (see _update_auto_frame)
+var _plan_thread: Thread = null     # (0.3.17) the thread that calculates a course (null: none)
+var _plan_state: Dictionary = {}    # {"done" (set by the thread), "aero_was_off", "on_done"} of the calculation that is running
+var _calc_overlay: CalcOverlay = null
 var destination_ids: Array = []  # what the destination picker currently offers
 var picker_origin := ""         # the body the picker was filled for
 
@@ -143,6 +150,7 @@ var bar: TopBar
 var info_label: RichTextLabel
 var target_picker: OptionButton
 var plan_button: Button
+var calc_button: Button   # (0.3.18) "Calculate Route"
 var launch_button: Button
 var abort_button: Button
 var keep_button: Button
@@ -186,6 +194,8 @@ func _ready() -> void:
 		return
 	_build_ui()
 	_fill_destinations(GameState.view_target_id)
+	_sync_aero()   # (0.3.18) a plan or a route draft that was open when the screen was left shows its controls again
+	_sync_orbit_control()
 
 
 func _goto(scene_path: String) -> void:
@@ -207,6 +217,7 @@ func _build_ui() -> void:
 	target_picker.item_selected.connect(func(_i: int) -> void: _on_target_changed())
 	row.add_child(target_picker)
 	plan_button = _add_button(row, "Plan", _on_plan)
+	calc_button = _add_button(row, "Calculate Route", _on_calculate)
 	launch_button = _add_button(row, "Launch", _on_launch)
 	skip_button = _add_button(row, "Skip to Departure & Launch", _on_skip)
 	abort_button = _add_button(row, "Abort launch", _on_abort)
@@ -662,6 +673,8 @@ func _rebase() -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if _plan_thread != null:
+		return   # (0.3.17) nothing can be changed while a course is calculated
 	var key := event as InputEventKey
 	if key == null or not key.pressed or key.echo:
 		return
@@ -715,23 +728,45 @@ func _fill_destinations(keep_id: String) -> void:
 
 
 func _on_target_changed() -> void:
-	if GameState.ship_in_transit():
+	var route_open: bool = not route_draft.is_empty() or (not plan.is_empty() and not bool(plan["committed"]))
+	if GameState.ship_in_transit() and not route_open:
 		_drop_draft(false)   # another destination was picked: the draft of the old one is no longer meant
 		return
-	if not plan.is_empty() and not bool(plan["committed"]) and not GameState.parked_leg().is_empty():
-		# The planner is open: it stays open for the new destination. The orbit that was chosen stays, as far as it is
-		# possible around the new body; the limits of the sliders and the aerobraking start again for the new body.
+	if route_open and (not GameState.parked_leg().is_empty() or GameState.ship_in_transit()):
+		# (0.3.18) The planner is open: it stays open for the new destination, without calculating (Calculate Route does that). The orbit
+		# that was chosen stays, as far as it is possible around the new body; the limits of the sliders start again for the new body.
 		var new_id := _selected_target_id()
 		if new_id != "":
-			GameState.target_orbits[new_id] = _orbit_for_body(new_id, plan.get("via_moon_orbit", plan["target_orbit"]))
-			_make_plan(false)
-			if not plan.is_empty():
-				last_target = _frame_id()
-				_start_zoom(last_target, false)
+			var old_orbit: Dictionary = route_draft["orbit"] if not route_draft.is_empty() else plan.get("via_moon_orbit", plan["target_orbit"])
+			GameState.target_orbits[new_id] = _orbit_for_body(new_id, old_orbit)
+			plan = {}
+			message = ""
+			route_draft = {"target_id": new_id, "orbit": _draft_orbit(new_id)}
+			_sync_orbit_control()
 			return
 	legs = [GameState.parked_leg()]
 	plan = {}
+	route_draft = {}
 	message = ""
+
+
+## (0.3.18) The target orbit of the planner while the route is not calculated: the orbit chosen for this destination (or the default one;
+## when the destination is the body the ship is at, the orbit the ship is on now), with the altitudes put in order.
+func _draft_orbit(target_id: String) -> Dictionary:
+	var orbit := MissionPlanner.default_target_orbit(target_id)
+	var parked := GameState.parked_leg()
+	if not parked.is_empty() and str(parked["parent"]) == target_id:
+		var segment: Dictionary = parked["segment"]
+		var a := float(segment["semi_major_axis_km"])
+		var e := float(segment["eccentricity"])
+		var radius := float(bodies[target_id]["radius_km"])
+		orbit = {"rp_alt_km": a * (1.0 - e) - radius, "ra_alt_km": a * (1.0 + e) - radius, "offset_deg": 0.0, "dir": Kepler.direction(segment)}
+	orbit.merge(GameState.target_orbits.get(target_id, {}), true)
+	orbit["dir"] = -1 if int(orbit.get("dir", 1)) < 0 else 1
+	var pair := OrbitControl.normalise(float(orbit["rp_alt_km"]), float(orbit["ra_alt_km"]), "rp")
+	orbit["rp_alt_km"] = pair.x
+	orbit["ra_alt_km"] = pair.y
+	return orbit
 
 
 ## The orbit (rp_alt_km, ra_alt_km, offset_deg) kept for another body: the same numbers, except that the periapsis
@@ -758,6 +793,7 @@ func _on_keep_course() -> void:
 
 
 func _drop_draft(show_followed_course: bool) -> void:
+	route_draft = {}
 	if GameState.saved_plan.is_empty():
 		return
 	plan = GameState.saved_plan
@@ -876,23 +912,74 @@ func _burn_time_note(timing: Dictionary, target_id: String) -> String:
 
 
 func _on_plan() -> void:
-	if not plan.is_empty() and not plan["committed"]:
+	if not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]):
 		_cancel_plan()
 		return
+	_open_route_draft()   # (0.3.19) also in flight: the course change is opened as a draft, and Calculate Route works it out
+
+
+## (0.3.18) Opens the planner without calculating: the target orbit of the chosen destination is shown (and drawn on the map) and can be
+## changed; "Calculate Route" finds the launch window and the burns, and only then can the ship be launched.
+func _open_route_draft() -> void:
+	var target_id := _selected_target_id()
+	var parked := GameState.parked_leg()
+	var in_transit := GameState.ship_in_transit()
+	if target_id == "" or (parked.is_empty() and not in_transit):
+		return
+	if _open_course_blocks(target_id):
+		message = "The ship is on an open course round %s (a flyby after an abort). A new course cannot be planned from it yet; wait until it has left, or reset the game." % GameState.ship_frame().capitalize()
+		return
 	# A new orbit around the body the ship is at starts from the current orbit, not from an earlier choice.
-	var here := GameState.ship_body() if GameState.ship_body() != "" else GameState.ship_frame()
-	if _selected_target_id() == here and not GameState.ship_in_transit():
-		GameState.target_orbits.erase(here)
-	_make_plan(false)
-	if not plan.is_empty():
-		last_target = _frame_id()
-		_start_zoom(last_target, false)   # the planner always starts from the automatic view
+	if not parked.is_empty() and target_id == str(parked["parent"]):
+		GameState.target_orbits.erase(target_id)
+	# Between the burns of a running plan the plan and its later legs stay while the planner is open (B-055); in flight (a course change)
+	# the plan the ship is following stays saved until the new one is launched.
+	if not plan.is_empty() and plan["committed"] and GameState.saved_plan.is_empty():
+		GameState.saved_plan = plan
+	if not in_transit and GameState.saved_plan.is_empty():
+		legs = [parked]
+	plan = {}
+	message = ""
+	route_draft = {"target_id": target_id, "orbit": _draft_orbit(target_id)}
+	paused = true
+	_sync_orbit_control()
+	last_target = _frame_id()
+	_start_zoom(last_target, false)
+
+
+## (0.3.19) Does an open course (a hyperbola: a flyby after an abort, or the escape from a planet) stop the planner? Not when the new in-flight
+## planner (FlightPlanner) plans from the state of the ship, which also works on a hyperbola.
+func _open_course_blocks(target_id: String) -> bool:
+	if not Kepler.is_hyperbolic(GameState.legs[GameState.leg_index_at(time_jd)]["segment"]):
+		return false
+	return not _flight_planner_ok(target_id)
+
+
+## (0.3.19) True when the course change to this destination is planned by FlightPlanner (from the state of the ship in flight).
+func _flight_planner_ok(target_id: String) -> bool:
+	return UserSettings.flag("new_transfers") and GameState.ship_in_transit() and target_id != "" \
+			and FlightPlanner.handles(target_id, time_jd + MIN_LAUNCH_DELAY_DAYS)
+
+
+## (0.3.18) "Calculate Route": works out the launch window and the burns for the target orbit that is set.
+func _on_calculate() -> void:
+	if route_draft.is_empty() or _plan_thread != null:
+		return
+	_make_plan(false, func() -> void:
+		if not plan.is_empty():
+			last_target = _frame_id()
+			_start_zoom(last_target, false))
 
 
 ## Cancel: forgets the orbit chosen for this destination and closes the planner. A course change in flight
 ## goes back to showing the course the ship is following.
 func _cancel_plan() -> void:
-	GameState.target_orbits.erase(str(plan["target_id"]))
+	if not plan.is_empty():
+		GameState.target_orbits.erase(str(plan["target_id"]))
+	if not route_draft.is_empty():
+		GameState.target_orbits.erase(str(route_draft["target_id"]))
+	GameState.target_orbits.erase(_selected_target_id())
+	route_draft = {}
 	if not GameState.saved_plan.is_empty():
 		_drop_draft(true)
 		return
@@ -905,42 +992,132 @@ func _cancel_plan() -> void:
 
 ## Plans the next departure with the player's target orbit for the chosen destination. With keep_aero_off an
 ## earlier decision to switch aerobraking off is kept.
-func _make_plan(keep_aero_off: bool) -> void:
+func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
+	if _plan_thread != null:
+		return   # (0.3.17) a course is being calculated; nothing can start another one
 	var target_id := _selected_target_id()
+	if _open_course_blocks(target_id):
+		# (0.3.2) the old planners work from an ellipse; (0.3.19) the in-flight planner (FlightPlanner) also plans from a hyperbola
+		message = "The ship is on an open course round %s (a flyby after an abort). A new course cannot be planned from it yet; wait until it has left, or reset the game." % GameState.ship_frame().capitalize()
+		return
 	var aero_was_off: bool = keep_aero_off and not plan.is_empty() and not bool(plan.get("aero", {}).get("enabled", false))
-	var result: Dictionary
 	if GameState.ship_in_transit():
 		# A course change: the plan the ship is following stays saved until the new one is launched.
 		if GameState.saved_plan.is_empty() and not plan.is_empty() and plan["committed"]:
 			GameState.saved_plan = plan
-		result = _plan_with_delay(func(start: float, _fixed: float, _quick: bool) -> Dictionary:
-			# (0.2.26, B-056) The burn is at once when the ship falls towards the target, and at the apoapsis relative to it
-			# when it rises away (even if that is days away).
-			var timing := CourseChange.burn_time(target_id, start)
-			var course := CourseChange.make_plan(target_id, float(timing["t"]), GameState.target_orbits.get(target_id, {}))
-			if not course.has("error"):
-				course["burn_note"] = _burn_time_note(timing, target_id)
-			return course)
-	else:
-		var parked := GameState.parked_leg()
-		if parked.is_empty():
+		# (0.3.19) The new in-flight planner (FlightPlanner) plans from the state of the ship, on another thread; where it does not apply
+		# (the Moon, other planets) the old planner (CourseChange) is used on the main thread, as before.
+		var new_planner := _flight_planner_ok(target_id)
+		var course_work := func() -> Dictionary:
+			return _plan_with_delay(func(start: float, _fixed: float, _quick: bool) -> Dictionary:
+				if new_planner:
+					var fresh := FlightPlanner.plan(target_id, start, GameState.target_orbits.get(target_id, {}))
+					if not fresh.has("fallback"):
+						return fresh
+				# (0.2.26, B-056) The burn is at once when the ship falls towards the target, and at the apoapsis relative to it
+				# when it rises away (even if that is days away).
+				var timing := {"t": start, "kind": "now"} if target_id == GameState.ship_frame() else CourseChange.burn_time(target_id, start)
+				var course := CourseChange.make_plan(target_id, float(timing["t"]), GameState.target_orbits.get(target_id, {}))
+				if not course.has("error") and not course.has("burn_note"):   # (0.3.3: an orbit change round this body has its own note)
+					course["burn_note"] = _burn_time_note(timing, target_id)
+				return course)
+		if new_planner and PLAN_IN_THREAD and AeroBraking.reserve_kms <= 0.0 and _start_plan_thread(course_work, aero_was_off, on_done):
 			return
-		# (0.2.25, B-055) Between the burns of a running plan the ship is in an orbit, but the plan and its later legs must stay while the
-		# planner is open (they were dropped, which ended the running burn even when the new plan was cancelled): keep them, as in a
-		# course change; only a launched new plan replaces them.
-		if not plan.is_empty() and plan["committed"] and GameState.saved_plan.is_empty():
-			GameState.saved_plan = plan
-		if GameState.saved_plan.is_empty():
-			legs = [parked]
-		result = _plan_with_delay(func(start: float, fixed: float, quick: bool) -> Dictionary:
+		_apply_plan_result(course_work.call(), aero_was_off)
+		if on_done.is_valid():
+			on_done.call()
+		return
+	var parked := GameState.parked_leg()
+	if parked.is_empty():
+		return
+	# (0.2.25, B-055) Between the burns of a running plan the ship is in an orbit, but the plan and its later legs must stay while the
+	# planner is open (they were dropped, which ended the running burn even when the new plan was cancelled): keep them, as in a
+	# course change; only a launched new plan replaces them.
+	if not plan.is_empty() and plan["committed"] and GameState.saved_plan.is_empty():
+		GameState.saved_plan = plan
+	if GameState.saved_plan.is_empty():
+		legs = [parked]
+	var work := func() -> Dictionary:
+		return _plan_with_delay(func(start: float, fixed: float, quick: bool) -> Dictionary:
 			return MissionPlanner.make_plan(str(parked["parent"]), parked["segment"], target_id,
 					start, GameState.target_orbits.get(target_id, {}), fixed, quick))
+	if _plan_in_thread(parked, target_id) and _start_plan_thread(work, aero_was_off, on_done):
+		return
+	_apply_plan_result(work.call(), aero_was_off)
+	if on_done.is_valid():
+		on_done.call()
+
+
+## (0.3.17) The transfers of the new solver (planet to planet, Earth and Moon) are calculated on another thread; everything else (the old
+## planners, which write to shared variables such as AeroBraking.reserve_kms) stays on the main thread.
+func _plan_in_thread(parked: Dictionary, target_id: String) -> bool:
+	if not PLAN_IN_THREAD or not UserSettings.flag("new_transfers") or AeroBraking.reserve_kms > 0.0:
+		return false
+	var origin_id := str(parked["parent"])
+	return origin_id != target_id and TransferSolver.supported(origin_id, target_id)
+
+
+## (0.3.17) Starts the calculation on a thread: the game time stops, an overlay with a rotating arc and "Calculating Course." takes the
+## taps, and _poll_plan_thread finishes the plan on the main thread when the thread is done. False if the thread could not be started.
+func _start_plan_thread(work: Callable, aero_was_off: bool, on_done: Callable) -> bool:
+	Trajectory.warm_caches()
+	var state := {"done": false, "aero_was_off": aero_was_off, "on_done": on_done}
+	var runner := func() -> Variant:
+		var outcome: Variant = work.call()
+		state["done"] = true
+		return outcome
+	var thread := Thread.new()
+	if thread.start(runner) != OK:
+		return false
+	_plan_thread = thread
+	_plan_state = state
+	paused = true
+	GameState.planning_busy = true
+	_calc_overlay = CalcOverlay.new()
+	add_child(_calc_overlay)
+	return true
+
+
+## (0.3.17) Called every frame: when the thread has finished, takes its plan and shows it (as the old synchronous planning did).
+func _poll_plan_thread() -> void:
+	if _plan_thread == null or not bool(_plan_state.get("done", false)):
+		return
+	var outcome: Variant = _plan_thread.wait_to_finish()
+	_plan_thread = null
+	GameState.planning_busy = false
+	if is_instance_valid(_calc_overlay):
+		_calc_overlay.queue_free()
+	_calc_overlay = null
+	var on_done: Callable = _plan_state["on_done"]
+	var aero_was_off := bool(_plan_state["aero_was_off"])
+	_plan_state = {}
+	if outcome is Dictionary:
+		_apply_plan_result(outcome as Dictionary, aero_was_off)
+	else:
+		_apply_plan_result({"error": "The course calculation failed (see the Godot output)."}, false)
+	if on_done.is_valid():
+		on_done.call()
+
+
+func _exit_tree() -> void:
+	if _plan_thread != null:   # a thread must be finished before it is freed
+		_plan_thread.wait_to_finish()
+		_plan_thread = null
+		GameState.planning_busy = false
+
+
+## The part of planning that comes after the calculation: shows the plan (or the error) and sets up the controls.
+func _apply_plan_result(result: Dictionary, aero_was_off: bool) -> void:
 	paused = true
 	if result.has("error"):
-		plan = GameState.saved_plan if not GameState.saved_plan.is_empty() else {}
-		GameState.saved_plan = {}
+		if not route_draft.is_empty():
+			plan = {}   # (0.3.18) the planner stays open on the target orbit: change it and calculate again
+		else:
+			plan = GameState.saved_plan if not GameState.saved_plan.is_empty() else {}
+			GameState.saved_plan = {}
 		message = str(result["error"])
 	else:
+		route_draft = {}
 		plan = result
 		message = str(result.get("route_note", ""))
 		if aero_was_off and plan["aero"]["available"]:
@@ -952,21 +1129,35 @@ func _make_plan(keep_aero_off: bool) -> void:
 		_sync_orbit_control()
 
 
-## The player changed the target orbit: remember it for this destination and plan again.
+## The player changed the target orbit: remember it for this destination. In flight (a course change) the plan is made again at once;
+## with the ship in orbit (0.3.18) the route that was calculated is dropped, the new orbit is drawn on the map and "Calculate Route"
+## has to be pressed again.
 func _on_target_orbit_changed(rp_alt_km: float, ra_alt_km: float, offset_deg: float, direction: int) -> void:
-	if plan.is_empty() or plan["committed"]:
+	if _plan_thread != null:
 		return
-	GameState.target_orbits[_selected_target_id()] = {"rp_alt_km": rp_alt_km, "ra_alt_km": ra_alt_km, "offset_deg": offset_deg,
-			"dir": direction}
-	_make_plan(true)
+	var target_id := _selected_target_id()
+	var orbit := {"rp_alt_km": rp_alt_km, "ra_alt_km": ra_alt_km, "offset_deg": offset_deg, "dir": direction}
+	if route_draft.is_empty() and (plan.is_empty() or plan["committed"]):
+		return
+	GameState.target_orbits[target_id] = orbit
+	plan = {}
+	message = ""
+	route_draft = {"target_id": target_id, "orbit": _draft_orbit(target_id)}
+	_sync_orbit_control()
 
 
 func _sync_orbit_control() -> void:
-	if plan.is_empty():
+	var control_id: String
+	var orbit: Dictionary
+	if not plan.is_empty():
+		control_id = _control_body_id()
+		orbit = plan.get("via_moon_orbit", plan["target_orbit"])   # (on the way to a moon: the orbit around the moon)
+	elif not route_draft.is_empty():
+		control_id = str(route_draft["target_id"])
+		orbit = route_draft["orbit"]
+	else:
 		return
-	var control_id := _control_body_id()
 	var target: Dictionary = bodies[control_id]
-	var orbit: Dictionary = plan.get("via_moon_orbit", plan["target_orbit"])   # (on the way to a moon: the orbit around the moon)
 	orbit_control.setup(float(target["radius_km"]), GameState.max_orbit_altitude_km(control_id))
 	orbit_control.set_orbit(float(orbit["rp_alt_km"]), float(orbit["ra_alt_km"]), float(orbit["offset_deg"]), int(orbit.get("dir", 1)))
 
@@ -1076,6 +1267,7 @@ func _do_launch() -> void:
 			legs = [parked_now if not parked_now.is_empty() else legs[0], transfer_leg]
 		else:
 			legs = [legs[0], transfer_leg]
+	legs.append_array(plan.get("mid_legs", []))   # (0.3.4: the later legs of a flight planned by the new solver)
 	legs.append_array(plan["capture_legs"])
 
 
@@ -1227,6 +1419,9 @@ func _ship_abs(jd: float) -> Vector2:
 func _frame_id() -> String:
 	var index := _leg_index_at(time_jd)
 	var parent_id := str(legs[index]["parent"])
+	# (0.3.18) With the planner open and no route yet the view shows the body of the target orbit.
+	if (index == 0 or _in_transit()) and not route_draft.is_empty():
+		return str(route_draft["target_id"])
 	# Before departure show the system the transfer happens in (for example the Sun for a planet transfer).
 	if index == 0 and not plan.is_empty() and plan["frame"] != parent_id:
 		return str(plan["frame"])
@@ -1253,6 +1448,7 @@ func _update_auto_frame() -> void:
 # ---------------------------------------------------------------- time and text
 
 func _process(delta: float) -> void:
+	_poll_plan_thread()
 	GameState.advance(delta)
 	if not GameState.lost_event.is_empty() and not is_instance_valid(lost_overlay):
 		var event: Dictionary = GameState.lost_event
@@ -1265,6 +1461,8 @@ func _process(delta: float) -> void:
 	_update_camera(delta)
 	if picker_origin != _picker_key():
 		_fill_destinations(_selected_target_id())
+	if UserSettings.flag("show_new_course"):
+		Trajectory.update(GameState.time_jd)
 	_update_ui()
 	_update_sky()
 	queue_redraw()
@@ -1288,7 +1486,9 @@ func _update_ui() -> void:
 	var in_transit := _in_transit()
 	var burn_pending: bool = not plan.is_empty() and plan["committed"] and not plan["departure_done"]
 	plan_button.disabled = destination_ids.is_empty() or burn_pending
-	plan_button.text = "Cancel" if not plan.is_empty() and not plan["committed"] else "Plan"
+	plan_button.text = "Cancel" if not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]) else "Plan"
+	calc_button.visible = true   # (0.3.19) also in flight: a course change is calculated with it as well
+	calc_button.disabled = route_draft.is_empty() or _plan_thread != null   # (0.3.18) greyed out once the route is calculated
 	target_picker.disabled = destination_ids.is_empty() or burn_pending
 	keep_button.visible = not GameState.saved_plan.is_empty()
 	abort_mission_button.visible = GameState.can_abort_mission()   # (0.2.24)
@@ -1324,7 +1524,7 @@ func _update_ui() -> void:
 	ops_row.visible = true
 	aero_row.visible = planner_row.visible and not plan.is_empty() and not plan["committed"] \
 			and bool(plan.get("aero", {}).get("available", false))
-	orbit_row.visible = planner_row.visible and not plan.is_empty() and not plan["committed"]
+	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
 	shield_button.visible = at_yard and GameState.shield_used_mj_m2 > 0.0
 	shield_button.disabled = GameState.shield_replace_problem() != ""
 	bar.set_design_visible(GameState.design_available(frame_id))
@@ -1465,6 +1665,8 @@ func _info_text() -> String:
 	lines.append("Budget: %s EUR" % GameState.thousands(GameState.budget_eur))
 	if UserSettings.flag("show_frame_rate"):
 		lines.append("Frame rate: %d fps (limit %d)" % [Engine.get_frames_per_second(), int(UserSettings.number("frame_cap"))])
+	if UserSettings.flag("show_new_course"):
+		lines.append_array(Trajectory.summary_lines())
 	if GameState.stop_reason != "" and Time.get_ticks_msec() - GameState.stop_ms < 20000:   # (a test line: why the warp dropped)
 		lines.append("Warp stopped: %s" % GameState.stop_reason)
 	var turn_shown := retro_shown if (retro_shown > 0.001 and retro_shown < 0.999) else fixed_shown
@@ -1487,7 +1689,12 @@ func _info_text() -> String:
 				GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), plant_unit,
 				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), plant_unit])
 	if plan.is_empty():
-		if message != "":
+		if not route_draft.is_empty():
+			lines.append("Plan: %s %s (route not calculated yet)" % ["new orbit around" if str(route_draft["target_id"]) == str(GameState.ship_body()) else "to", bodies[str(route_draft["target_id"])]["name"]])
+			lines.append("Set the target orbit (the new orbit is drawn on the map), then press Calculate Route to find the launch window. Launch is possible after that.")
+			if message != "":
+				lines.append(message)
+		elif message != "":
 			lines.append(message)
 		elif _in_transit():
 			lines.append("In transit.")
@@ -1613,6 +1820,14 @@ func _draw_map() -> void:
 	if GameState.ship_lost:
 		return   # the ship and its course are gone
 	_draw_ship_orbit(half_extent)
+	if UserSettings.flag("show_new_course"):
+		# (0.3.1c) the orange line is drawn last, on top of the old lines, so that the ring of the ship's orbit cannot hide it
+		for n in scene_ids.size():
+			var new_id := str(scene_ids[n])
+			line_alpha = float(scene_alphas[n][0])
+			if line_alpha > 0.01:
+				_draw_new_course(new_id, _screen_of(new_id), cam_scale)
+		line_alpha = 1.0
 	var ship_km := GameState.ship_rel(cam_body, time_jd)
 	var p := _to_screen(ship_km - cam_offset, centre, cam_scale)
 	# The ship points the way it flies (on the screen).
@@ -1655,11 +1870,15 @@ func _draw_map() -> void:
 			burn_now = 0   # (the engine only burns once the ship points the right way)
 	ship_request = {"pos": p, "angle": heading, "sun": Vector2(to_sun.x, -to_sun.y).rotated(-heading),
 			"burn": burn_now, "retro": retro, "heat": GameState.heat_at(time_jd), "alpha": sprite_a, "light": _ship_light(orbited)}
-	if triangle_a > 0.0:
+	# (B-062) A ship millions of pixels off the screen (zoomed in on Mars while the ship is near Earth) has a position so big that the
+	# 32-bit corners of its triangle fall together and Godot reports "triangulation failed": it is not drawn then, nothing to see anyway.
+	var ship_marker_ok := is_finite(p.x) and is_finite(p.y) and absf(p.x) < SHIP_MARKER_MAX_PX and absf(p.y) < SHIP_MARKER_MAX_PX
+	if triangle_a > 0.0 and ship_marker_ok:
 		var triangle := Color.WHITE.lerp(Color(1.0, 0.5, 0.15), float(ship_request["heat"]))   # glows orange while it heats up
 		triangle.a = triangle_a
 		draw_colored_polygon(PackedVector2Array([p + Vector2(0, -7), p + Vector2(6, 5), p + Vector2(-6, 5)]), triangle)
-	draw_string(ThemeDB.fallback_font, p + Vector2(10, 22), GameState.ship_name, HORIZONTAL_ALIGNMENT_LEFT, -1, UserSettings.map_text_px(16), Color.WHITE)
+	if ship_marker_ok:
+		draw_string(ThemeDB.fallback_font, p + Vector2(10, 22), GameState.ship_name, HORIZONTAL_ALIGNMENT_LEFT, -1, UserSettings.map_text_px(16), Color.WHITE)
 
 
 ## More points for a line that is much bigger than the screen, so that its corners do not show.
@@ -1683,11 +1902,16 @@ func _draw_ship_orbit(half_extent: float) -> void:
 	if not morph.is_empty():
 		parent_id = str(morph["parent"])
 		segment = morph["segment"]
+	# (0.3.9) During a burn into or out of an open orbit the new course (orange) shows the orbit the ship is flying.
+	if UserSettings.flag("show_new_course") and not GameState.burn_state_at(time_jd).is_empty():
+		return
 	# On the way inside the local view of another body, the blue route of that view is the ship's course (and the
 	# ship is drawn on it), so the orbit of the transfer leg is not drawn as a second line.
 	var context := GameState.ship_context_id
 	if str(leg["kind"]) == "transfer" and context != "" and context != parent_id and not plan.is_empty():
 		return   # (without a plan, after "Abort mission", there is no blue route: the ring of the leg is drawn, B-061)
+	if Kepler.is_hyperbolic(segment):
+		return   # (0.3.2) an open orbit has no ring: its course is drawn by _draw_ship_course
 	var apoapsis := float(segment["semi_major_axis_km"]) * (1.0 + float(segment["eccentricity"]))
 	var above_body_px := (apoapsis - float(bodies[parent_id]["radius_km"])) * cam_scale
 	if above_body_px * 1.0 < 2.0 or apoapsis * cam_scale > LINE_FADE_BIG_HALF_SCREENS.y * half_extent:
@@ -1739,7 +1963,7 @@ func _draw_scene(frame_id: String, centre: Vector2, px_per_km: float) -> void:
 		draw_polyline(line, _fade(Color(1, 1, 1, 0.25)), _lw(1.0), true)
 
 	# Planned transfer path, drawn when the transfer happens around the body at the centre of the view.
-	if not plan.is_empty() and plan["frame"] == frame_id:
+	if not plan.is_empty() and plan["frame"] == frame_id and not plan.get("new_solver", false):
 		var path := PackedVector2Array()
 		# The course the ship flies (B-036): the departure and the approach are stretched into the local courses, as for
 		# the ship (GameState.leg_rel_with_offsets). The points are closer together near both ends, where the course bends.
@@ -1752,7 +1976,9 @@ func _draw_scene(frame_id: String, centre: Vector2, px_per_km: float) -> void:
 					else GameState.leg_rel_with_offsets(transfer_leg, frame_id, t)
 			path.append(_to_screen(position_km, centre, px_per_km))
 		draw_polyline(path, _fade(_course(0.9)), _lw(1.5), true)
+	_draw_new_plan_flight(frame_id, centre, px_per_km)
 	_draw_local_route(frame_id, centre, px_per_km)
+	_draw_route_draft(frame_id, centre, px_per_km)
 	_draw_ship_course(frame_id, centre, px_per_km)
 	_draw_body(frame_id, centre, px_per_km)
 	for kid_id in kid_ids:
@@ -1760,6 +1986,7 @@ func _draw_scene(frame_id: String, centre: Vector2, px_per_km: float) -> void:
 		_draw_body(kid_id, _to_screen(Kepler.position_at(segment, time_jd), centre, px_per_km), px_per_km)
 
 
+const SHIP_MARKER_MAX_PX := 100000.0   # (B-062) the ship's triangle and name are not drawn farther than this from the origin of the screen
 const SHIP_COURSE_MAX_DAYS := 200.0   # the course of a ship without a plan is drawn this far ahead at most
 
 ## (B-061) The course of the ship when there is no plan (after "Abort mission"): the rest of its transfer leg, drawn in the
@@ -1769,7 +1996,7 @@ func _draw_ship_course(frame_id: String, centre: Vector2, px_per_km: float) -> v
 	if not plan.is_empty() or not GameState.ship_in_transit() or GameState.ship_context_id != frame_id:
 		return
 	var leg: Dictionary = GameState.legs[GameState.leg_index_at(time_jd)]
-	if str(leg["kind"]) != "transfer" or str(leg["parent"]) == frame_id:
+	if str(leg["kind"]) != "transfer" or (str(leg["parent"]) == frame_id and not Kepler.is_hyperbolic(leg["segment"])):
 		return
 	var radius_km := GameState.view_radius_km(frame_id, time_jd)
 	var path := PackedVector2Array()
@@ -1788,9 +2015,84 @@ func _draw_ship_course(frame_id: String, centre: Vector2, px_per_km: float) -> v
 		draw_polyline(path, _fade(_course(0.9)), _lw(1.5), true)
 
 
+## (0.3.1, a test) The course of the new trajectory core (Trajectory): the state of the ship flown forward with no more burns,
+## drawn thin and orange next to the old lines so that the two can be compared. It starts at the ship and is drawn only in the
+## view of the body whose space the ship is in or any body its course passes (points beyond the view are left out).
+func _draw_new_course(frame_id: String, centre: Vector2, px_per_km: float) -> void:
+	if not UserSettings.flag("show_new_course"):
+		return
+	var max_radius := GameState.view_radius_km(frame_id, time_jd) * 1.2
+	var colour := _fade(Color(1.0, 0.55, 0.1, 0.95))
+	for run: Dictionary in Trajectory.runs_for(frame_id, max_radius):
+		var points: PackedVector2Array = run["pts"]
+		if points.size() < 2:
+			continue
+		var line := PackedVector2Array()
+		for point in points:
+			line.append(_to_screen(point, centre, px_per_km))
+		draw_polyline(line, colour, _lw(1.0), true)
+
+
+## (0.3.4) The flight of a plan of the new solver (TransferSolver): its legs, each drawn where it lies inside the view of the body at the
+## centre of the screen (the points are closer together where the course is near that body, so the bend of a flyby shows).
+func _draw_new_plan_flight(frame_id: String, centre: Vector2, px_per_km: float) -> void:
+	if plan.is_empty() or not plan.get("new_solver", false):
+		return
+	var radius_km := GameState.view_radius_km(frame_id, time_jd) * 1.2
+	var flight: Array = plan["flight_legs"]
+	var colour := _fade(_course(0.9))
+	for i in flight.size():
+		var leg: Dictionary = flight[i]
+		var t_first := float(plan["t_dep"]) if i == 0 else float(leg["t_start"])
+		var t_last := float(plan["t_arr"]) if i == flight.size() - 1 else float((flight[i + 1] as Dictionary)["t_start"])
+		var line := PackedVector2Array()
+		var t := t_first
+		var previous := Vector2.ZERO
+		var have_previous := false
+		var speed := 1.0   # km/s, until two points give a better value
+		var step_days_last := 0.001
+		for _k in 900:
+			var rel := GameState.leg_rel_with_offsets(leg, frame_id, t)
+			if rel.length() <= radius_km:
+				line.append(_to_screen(rel, centre, px_per_km))
+			elif line.size() > 1:
+				draw_polyline(line, colour, _lw(1.5), true)
+				line = PackedVector2Array()
+			if have_previous:
+				speed = maxf(rel.distance_to(previous) / maxf(step_days_last * 86400.0, 1.0), 0.05)
+			previous = rel
+			have_previous = true
+			if t >= t_last:
+				break
+			var gap := maxf(rel.length() - 0.0, 0.05 * radius_km)
+			var step_days_next := clampf(0.04 * gap / speed / 86400.0, 30.0 / 86400.0, 0.25)
+			step_days_last = step_days_next
+			t = minf(t + step_days_next, t_last)
+		if line.size() > 1:
+			draw_polyline(line, colour, _lw(1.5), true)
+
+
 ## The parts of the planned route that lie inside the local view of a body: the escape from the body the ship
 ## leaves, the approach to the body it goes to, and the orbits it will have there (aerobraking passes and the
 ## final orbit). The path is the same one the ship follows (GameState.leg_rel_with_offsets).
+## (0.3.18) The target orbit of the planner before the route is calculated: drawn round its body from the numbers of the orbit control
+## (periapsis, apoapsis, offset, direction), so that it can be seen next to the moons and the other ships. The arrival will turn a circular
+## orbit to the direction of the approach; an orbit with an offset keeps its axis (the offset is measured in the frame of the body).
+func _draw_route_draft(frame_id: String, centre: Vector2, px_per_km: float) -> void:
+	if route_draft.is_empty() or str(route_draft["target_id"]) != frame_id:
+		return
+	var orbit: Dictionary = route_draft["orbit"]
+	var radius := float(bodies[frame_id]["radius_km"])
+	var rp := maxf(radius + float(orbit["rp_alt_km"]), 1.0)
+	var ra := maxf(radius + float(orbit["ra_alt_km"]), rp)
+	var axis := 0.0 if OrbitControl.is_circular(rp, ra) else float(orbit["offset_deg"])
+	var segment := AeroBraking._ellipse(float(bodies[frame_id]["gm_km3_s2"]), rp, ra, time_jd, axis, 0.0, int(orbit.get("dir", 1)))
+	var ring := PackedVector2Array()
+	for point in Kepler.orbit_points(segment, _sample_count(float(segment["semi_major_axis_km"]) * px_per_km, _half_screen(), 64)):
+		ring.append(_to_screen(point, centre, px_per_km))
+	draw_polyline(ring, _fade(_course(0.7)), _lw(1.0), true)
+
+
 func _draw_local_route(frame_id: String, centre: Vector2, px_per_km: float) -> void:
 	if plan.is_empty():
 		return

@@ -586,7 +586,7 @@ static func _use_propulsive_capture(plan: Dictionary) -> void:
 ## It flies past the target on a hyperbola (periapsis at the target orbit's periapsis) and stays on its orbit around
 ## the Sun. The capture burn is not counted any more, and the plan says so.
 static func _make_propulsive_flyby(plan: Dictionary) -> void:
-	if str(plan.get("outcome", "ok")) != "ok" or plan.get("orbit_change", false) or plan.get("committed", false):
+	if str(plan.get("outcome", "ok")) != "ok" or plan.get("orbit_change", false) or plan.get("committed", false) or plan.get("new_solver", false):
 		return
 	if not plan.has("arrival_energy") or float(plan["arrival_energy"]) <= 0.0 or str(plan.get("frame", "")) == str(plan["target_id"]):
 		return

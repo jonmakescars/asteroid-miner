@@ -86,6 +86,10 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 	var arrival_energy := 0.0
 	if target_id == origin_id:
 		return _plan_orbit_change(origin_id, orbit_segment, t_start, orbit, rp_t, ra_t)
+	if UserSettings.flag("new_transfers") and AeroBraking.reserve_kms <= 0.0 and TransferSolver.supported(origin_id, target_id):
+		# (0.3.4, step 5a; 0.3.5, step 5b) Earth to Moon and Moon to Earth, Earth to Mars and Mars to Earth: planned from the state of the ship
+		# with the new trajectory core (not the first stage of a route to a moon of another planet, which needs the aerobraking).
+		return TransferSolver.plan(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 	var target_fn := func(t: float) -> Vector2: return GameState.body_rel(target_id, t)
 
 	var frame := ""

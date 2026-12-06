@@ -123,6 +123,13 @@ static func destinations() -> Array:
 	var result: Array = (GameState.children[frame] as Array).duplicate()
 	if frame != "sun":
 		result.append(frame)   # a new orbit around the body the ship is flying to
+	# (0.3.20, B-071) With the new in-flight planner every body it can plan a course to is offered, from whatever space the ship is in
+	# (a ship that has just left Earth can be sent to Mars, not only to Earth and the Moon).
+	if UserSettings.flag("new_transfers"):
+		var ship_frame := str(Trajectory.ship_state(GameState.time_jd)["frame"])
+		for id in FlightPlanner.TARGETS:
+			if not result.has(id) and FlightPlanner.case_for(ship_frame, id) != "":
+				result.append(id)
 	return result
 
 
@@ -207,9 +214,11 @@ static func make_plan(target_id: String, t_burn: float, target_orbit: Dictionary
 	var frame_radius := float(bodies[frame]["radius_km"])
 	var mid_offsets := _position_offsets(leg, t_burn)
 	if target_id == frame:
-		var central := _central_plan(frame, t_burn, r1, ship_velocity, mu, orbit, rp_t, ra_t)
+		# (0.3.3, B-065) A new orbit round the body the ship flies round: planned from the state of the ship with one or two burns at the
+		# cheapest time (OrbitSolver), not by the old rule that the new periapsis must be below the ship.
+		var central := OrbitSolver.plan(frame, t_burn, orbit, rp_t, ra_t, leg)
 		if not central.has("error"):
-			central["mid_offsets"] = mid_offsets
+			central["mid_offsets"] = _position_offsets(leg, float(central["t_dep"]))
 		return central
 
 	var aim_way := -1 if int(orbit.get("dir", 1)) < 0 else 1   # (0.2.23: the side of the target the capture orbit needs)

@@ -50,6 +50,7 @@ static var start_jd := 0.0
 static var initialized := false
 static var time_jd := 0.0
 static var paused := true
+static var planning_busy := false   # (0.3.17) a course is being calculated on another thread: the game time stands still
 static var warp_index := 0
 
 # The ship and its mission. legs: {parent, segment, t_start, label, kind}; kind is "orbit" or "transfer".
@@ -58,6 +59,7 @@ static var legs: Array = []
 static var plan: Dictionary = {}
 ## While the player plans a course change in flight, plan is the draft and this is the plan that keeps running.
 static var saved_plan: Dictionary = {}
+static var route_draft: Dictionary = {}   # (0.3.18) the planner is open, the route is not calculated yet: {"target_id", "orbit" (rp_alt_km, ra_alt_km, offset_deg, dir)}
 ## The target orbit the player chose for each destination body: {rp_alt_km, ra_alt_km, offset_deg}.
 static var target_orbits: Dictionary = {}
 static var message := ""
@@ -146,6 +148,7 @@ static func reset_mission() -> void:
 	warp_index = 0
 	plan = {}
 	saved_plan = {}
+	route_draft = {}
 	target_orbits = {}
 	message = ""
 	cargo = []
@@ -306,6 +309,8 @@ static func _burn_fuel_gradually(a_plan: Dictionary, finish := false) -> void:
 ## Advances the game clock by delta real seconds. On departure and arrival the burns are taken from
 ## the tanks; on arrival the plan is finished and the time flow drops to real time.
 static func advance(delta: float) -> void:
+	if planning_busy:
+		return
 	if not paused:
 		var step := delta * float(WARP_STEPS[warp_index])
 		var entry := _next_atmosphere_entry()
@@ -385,8 +390,15 @@ static func advance(delta: float) -> void:
 				next_plan = running.get("follow_up", {})
 			plan = {}
 			saved_plan = {}
+			route_draft = {}
 			if not next_plan.is_empty():
 				_launch_follow_up(next_plan, float(running.get("t_zero", running["t_dep"])))
+	var tail: Dictionary = legs[legs.size() - 1]
+	if not ship_lost and tail.has("hit_at") and time_jd >= float(tail["hit_at"]):
+		ship_health = 0.0
+		message = "Ship lost: it hit %s." % str(bodies[str(tail["hit_body"])]["name"])
+		_lose_ship(message, false)
+		warp_index = 0
 	_update_facilities()
 
 
@@ -401,6 +413,7 @@ static func _launch_follow_up(a_plan: Dictionary, t_zero: float) -> void:
 	a_plan["committed"] = true
 	a_plan["t_zero"] = t_zero   # (the mission time goes on from the departure of stage 1)
 	legs = [parked, transfer_leg]
+	legs.append_array(a_plan.get("mid_legs", []))
 	legs.append_array(a_plan["capture_legs"])
 	plan = a_plan
 	warp_index = 0   # (the ship waits in the orbit for the window of stage 2; the time flow starts again slowly)
@@ -436,11 +449,21 @@ static func orbit_status_text() -> String:
 	var a := float(shown["semi_major_axis_km"])
 	var e := float(shown["eccentricity"])
 	var radius := float(body["radius_km"])
+	if e > 1.0:
+		# (0.3.2) an open orbit (the course of an aborted ship past a body): no apoapsis
+		var open_position: Vector2 = Kepler.position_at(segment, time_jd)
+		var open_fn := func(t: float) -> Vector2: return Kepler.position_at(segment, t)
+		var open_speed := TransferPlanner.velocity_kms(open_fn, time_jd, TransferPlanner.SHORT_WINDOW_DAYS).length()
+		var open_closing := Kepler.position_at(segment, time_jd + 60.0 / 86400.0).length() < Kepler.position_at(segment, time_jd - 60.0 / 86400.0).length()
+		return "Flyby of %s (%s): periapsis %s %s | altitude %s %s | Speed %.2f %s (relative to %s)" % [str(body["name"]),
+				"approaching" if open_closing else "leaving", _km_text(a * (e - 1.0) - radius), UnitFormat.length_unit(),
+				_km_text(open_position.length() - radius), UnitFormat.length_unit(), UnitFormat.speed_kms(open_speed),
+				UnitFormat.speed_kms_unit(), str(body["name"])]
 	var periapsis := a * (1.0 - e) - radius
 	var apoapsis := a * (1.0 + e) - radius
 	var position_fn := func(t: float) -> Vector2: return Kepler.position_at(segment, t)
 	var position: Vector2 = position_fn.call(time_jd)
-	var speed := TransferPlanner.velocity_kms(position_fn, time_jd).length()
+	var speed := TransferPlanner.velocity_kms(position_fn, time_jd, TransferPlanner.SHORT_WINDOW_DAYS).length()
 	var altitude := position.length() - radius
 	var speed_name := "Speed"
 	if body.get("atmosphere") is Dictionary and altitude < AeroBraking.interface_altitude_km(body["atmosphere"]):
@@ -501,7 +524,16 @@ static func abort_mission() -> void:
 	legs = kept
 	plan = {}
 	saved_plan = {}
+	route_draft = {}
 	message = "Mission aborted. The ship stays on its present %s; the rest of the plan is cancelled. Plan a new course when you want to." % ("course" if str(current["kind"]) == "transfer" else "orbit")
+	# (0.3.2, B-061 part 2) The ship flies on from its present state under the gravity of the bodies it meets (Trajectory): where
+	# that is not the course of its old leg (it is in the space of another body already, or meets one within 400 days), the
+	# legs from now on are made from that flight (a hyperbola round a planet it passes, the orbit it is captured in, the course
+	# after it leaves, or a crash).
+	var free_legs := Trajectory.free_flight_legs(time_jd)
+	if not free_legs.is_empty():
+		legs.append_array(free_legs)
+		message = "Mission aborted. The ship flies on from its present state, pulled by the bodies it passes; the rest of the plan is cancelled. Plan a new course when you want to."
 
 
 ## The body the ship is flying around or orbiting (the parent of its current leg).
@@ -541,6 +573,9 @@ static func _lost_text(outcome: String, target_name: String) -> String:
 ## periapsis of the target orbit (the end of the capture is when it would have finished the manoeuvre). -1 if the
 ## plan does not end in a loss of that kind.
 static func _loss_time() -> float:
+	var tail: Dictionary = legs[legs.size() - 1]
+	if not ship_lost and tail.has("hit_at"):
+		return float(tail["hit_at"])   # (0.3.2) the free flight of an aborted ship ends on a body
 	var running := running_plan()
 	if running.is_empty() or not running["committed"] or ship_lost:
 		return -1.0
@@ -818,7 +853,7 @@ static func planner_available(focus_id: String) -> bool:
 	var body := ship_body()
 	if body == "":
 		return str(legs[leg_index_at(time_jd)]["kind"]) in ["transfer", "aero"]   # a course change can be planned in flight (also on the legs of a capture)
-	return body == focus_id or bodies[body]["parent"] == focus_id or not plan.is_empty()
+	return body == focus_id or bodies[body]["parent"] == focus_id or not plan.is_empty() or not route_draft.is_empty()
 
 
 ## Whether the Ship design item in the menu bar can be used: always (B-052, 0.2.20), the designer can be opened at any time. Whether the
@@ -1310,6 +1345,11 @@ static func _faded(offset: Vector2, moved: Vector2) -> Vector2:
 ## there, so that leg_rel_with_offsets can blend it out. parked is the leg the ship leaves (empty during a
 ## course change in flight).
 static func transfer_leg_for_plan(a_plan: Dictionary, parked: Dictionary) -> Dictionary:
+	if a_plan.get("new_solver", false):
+		# (0.3.4) A plan of the new solver: the first leg of its flight, as it is (the burn is made on the state of the ship, so
+		# nothing has to be blended; the later legs of the flight are plan["mid_legs"]).
+		var first: Dictionary = (a_plan["flight_legs"] as Array)[0]
+		return {"parent": first["parent"], "segment": first["segment"], "t_start": a_plan["t_dep"], "label": first["label"], "kind": "transfer"}
 	var leg := {"parent": a_plan["frame"], "segment": a_plan["transfer_segment"], "t_start": a_plan["t_dep"],
 			"label": ("Orbit change around %s" if a_plan.get("orbit_change", false) else "Transfer orbit to %s") % a_plan["target_name"],
 			"kind": "transfer"}
@@ -1689,7 +1729,7 @@ const ROUTE_MAX_SPEED_KMS := 80.0   # no relative speed in the system is higher:
 ## The first body (other than the origin, the target and the bodies they orbit) whose sphere of influence the
 ## planned route passes through, as {"body", "t"}; {} if the route is clear. For plans from the parking orbit.
 static func route_conflict(a_plan: Dictionary, parked: Dictionary) -> Dictionary:
-	if a_plan.is_empty() or a_plan.get("midflight", false) or parked.is_empty():
+	if a_plan.is_empty() or a_plan.get("midflight", false) or a_plan.get("new_solver", false) or parked.is_empty():
 		return {}
 	var saved := legs
 	var transfer_leg := transfer_leg_for_plan(a_plan, parked)
@@ -1746,6 +1786,73 @@ static func _axis_turn_orbit(old_segment: Dictionary, new_segment: Dictionary, t
 	return CourseChange.state_segment(mu, p, v_old.lerp(v_new, clampf(w, 0.0, 1.0)), t_burn)
 
 
+## The orbit during a burn between two orbits of the same body of which one may be open: the position is that of the
+## burn (the same on both orbits), the velocity goes from the old one to the new one (w from 0 to 1). {} if it cannot
+## be made. 64-bit Arrays, like the rest of the new trajectory code.
+static func _burn_state_orbit(old_segment: Dictionary, new_segment: Dictionary, parent_id: String, t_burn: float, jd: float, w: float) -> Dictionary:
+	var state := _burn_state(old_segment, new_segment, parent_id, t_burn, jd, w)
+	if state.is_empty():
+		return {}
+	return Trajectory.segment_from_state(state)
+
+
+## The state (frame, t, r, v; 64-bit Arrays) of the ship at jd during a burn between two orbits of the same body: its real
+## position (on the old orbit before the burn point, on the new one after it) and the velocity of that orbit plus the part of
+## the burn's delta-v done so far (w of it). {} if it cannot be made.
+static func _burn_state(old_segment: Dictionary, new_segment: Dictionary, parent_id: String, t_burn: float, jd: float, w: float) -> Dictionary:
+	var h := 1.0 / 65536.0   # 2^-16 d = 1.3 s, an exact offset of a Julian Date (0.3.12)
+	var v_old_b := _segment_velocity(old_segment, t_burn, h)
+	var v_new_b := _segment_velocity(new_segment, t_burn, h)
+	var dv: Array = [float(v_new_b[0]) - float(v_old_b[0]), float(v_new_b[1]) - float(v_old_b[1])]
+	var k := clampf(w, 0.0, 1.0)
+	var r: Array
+	var v: Array
+	# (0.3.8) The push keeps its direction relative to the orbit (as the ship's attitude does), not in space: the burn's
+	# delta-v is turned with the direction of the ship's velocity on its orbit.
+	if jd <= t_burn:
+		r = Kepler.position_xy(old_segment, jd)
+		var vo := _segment_velocity(old_segment, jd, h)
+		var turn := atan2(float(vo[1]), float(vo[0])) - atan2(float(v_old_b[1]), float(v_old_b[0]))
+		var dv_t: Array = [dv[0] * cos(turn) - dv[1] * sin(turn), dv[0] * sin(turn) + dv[1] * cos(turn)]
+		v = [float(vo[0]) + dv_t[0] * k, float(vo[1]) + dv_t[1] * k]
+	else:
+		r = Kepler.position_xy(new_segment, jd)
+		var vn := _segment_velocity(new_segment, jd, h)
+		var turn_n := atan2(float(vn[1]), float(vn[0])) - atan2(float(v_new_b[1]), float(v_new_b[0]))
+		var dv_n: Array = [dv[0] * cos(turn_n) - dv[1] * sin(turn_n), dv[0] * sin(turn_n) + dv[1] * cos(turn_n)]
+		v = [float(vn[0]) - dv_n[0] * (1.0 - k), float(vn[1]) - dv_n[1] * (1.0 - k)]
+	if absf(float(v[0])) + absf(float(v[1])) < 1.0e-9:
+		return {}
+	return {"frame": parent_id, "t": jd, "r": r, "v": v}
+
+
+## (0.3.9) While a burn between a closed and an open orbit of the same body is going on (the new solver's escape and arrival
+## hyperbolas), the state of the ship now, with the part of the burn done so far; {} at any other time. The new course (orange
+## line) is flown from this state, a few times a second, instead of the green orbit being morphed.
+static func burn_state_at(jd: float) -> Dictionary:
+	for i in range(1, legs.size()):
+		var leg: Dictionary = legs[i]
+		var span := float(leg.get("morph_days", 0.0))
+		if span <= 0.0:
+			continue
+		var t0 := float(leg["t_start"]) - 0.5 * span
+		if jd < t0 or jd > t0 + span:
+			continue
+		var before: Dictionary = legs[i - 1]
+		if str(before["parent"]) != str(leg["parent"]):
+			continue
+		if not (Kepler.is_hyperbolic(before["segment"]) or Kepler.is_hyperbolic(leg["segment"])):
+			continue
+		return _burn_state(before["segment"], leg["segment"], str(leg["parent"]), float(leg["t_start"]), jd, (jd - t0) / span)
+	return {}
+
+
+static func _segment_velocity(segment: Dictionary, jd: float, h: float) -> Array:
+	var a: Array = Kepler.position_xy(segment, jd - h)
+	var b: Array = Kepler.position_xy(segment, jd + h)
+	return [(float(b[0]) - float(a[0])) / (2.0 * h * 86400.0), (float(b[1]) - float(a[1])) / (2.0 * h * 86400.0)]
+
+
 static func morph_at(jd: float) -> Dictionary:
 	for i in range(1, legs.size()):
 		var leg: Dictionary = legs[i]
@@ -1758,6 +1865,14 @@ static func morph_at(jd: float) -> Dictionary:
 		var before: Dictionary = legs[i - 1]
 		var new_segment: Dictionary = leg["segment"]
 		var old_segment: Dictionary = before["segment"]
+		if str(before["parent"]) == str(leg["parent"]) and (Kepler.is_hyperbolic(old_segment) or Kepler.is_hyperbolic(new_segment)):
+			# (0.3.6) A burn between a closed orbit and an open one in the same space (the new solver's escape and arrival
+			# hyperbolas): periapsis and apoapsis cannot be blended with an open orbit's, so the ship stays at the burn
+			# point and the orbit through it with the changing velocity is shown. An open orbit is not drawn as a ring.
+			var burning := _burn_state_orbit(old_segment, new_segment, str(leg["parent"]), float(leg["t_start"]), jd, (jd - t0) / span)
+			if burning.is_empty():
+				continue
+			return {"parent": str(leg["parent"]), "segment": burning}
 		if str(before["parent"]) != str(leg["parent"]):
 			if leg["kind"] == "transfer":
 				continue   # leaving for another body: the route is drawn instead

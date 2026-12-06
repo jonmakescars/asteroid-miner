@@ -66,8 +66,12 @@ static func mirror_transfer(transfer: Dictionary) -> Dictionary:
 
 
 ## Velocity (km/s) of something following pos_fn, from a numerical derivative.
-static func velocity_kms(pos_fn: Callable, jd: float) -> Vector2:
-	var h := 0.01  # days
+## (0.3.19) h is the half window in days. The default suits planets; for a ship in a low orbit pass SHORT_WINDOW_DAYS,
+## because a window of 0.01 d is a large part of a 90 minute orbit and the chord then understates the speed.
+const SHORT_WINDOW_DAYS := 0.000244140625  # 2^-12 d (21 s), exact in binary so jd +/- h loses no precision
+
+
+static func velocity_kms(pos_fn: Callable, jd: float, h: float = 0.01) -> Vector2:
 	var ahead: Vector2 = pos_fn.call(jd + h)
 	var behind: Vector2 = pos_fn.call(jd - h)
 	return (ahead - behind) / (2.0 * h * SECONDS_PER_DAY)
