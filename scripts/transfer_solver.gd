@@ -28,6 +28,10 @@ const SIB_TOF_MAX_DAYS := 330.0
 const FLIGHT_MARGIN_SIB_DAYS := 40.0
 const ESCAPE_FLIGHT_DAYS := 12.0   # stage 1 of a planet transfer: the ship is flown this long after the burn (out of the planet's sphere of influence)
 const AIM_TOLERANCE_KM := 20.0
+## (0.3.28) The result of the last propulsive plan (the reference plan of the aerobraking planner), for a warm start of the plan with aerobraking that
+## follows it: {"key", "t_dep", "tof_days", "burn_state", "dv"} (TransferSolver.plan), or {"key", "tof_days", "dv"[, "burn_state"]} (FlightPlanner).
+static var _warm: Dictionary = {}
+
 const MOON_AIM_TOLERANCE_KM := 300.0   # (0.3.26) the flight passes the place of the moon (plus the aim offset) within this; the final solve (stage 2) does the rest
 const MOON_AIM_ACCEPT_KM := 3000.0     # (0.3.27) ... or, when the steps stall, within this (stage 2 closed 6000 km in five steps in the 0.3.26 test)
 const MOON_PLANET_CLEARANCE_KM := 500.0   # (0.3.27) the flight to the moon may not pass the planet closer than this above its surface
@@ -752,23 +756,35 @@ static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String
 		return {"error": "The ship is not on a closed orbit: a transfer cannot be planned from here yet."}
 	var ctx := {"origin": origin_id, "frame": frame, "target": target_id, "up": up, "sibling": sibling, "mu_o": mu_o, "mu_f": mu_f, "mu_t": mu_t,
 			"rp_t": rp_t, "sgn": sgn, "t0": t_start, "r": r0, "v": v0, "period": period}
-	var window := SIB_WINDOW_DAYS if sibling else 1.2 * period / DAY_S
-	var n_dep := SIB_DEP_SAMPLES if sibling else DEP_SAMPLES
-	var n_tof := SIB_TOF_SAMPLES if sibling else TOF_SAMPLES
-	var tof_min := SIB_TOF_MIN_DAYS if sibling else TOF_MIN_DAYS
-	var tof_max := SIB_TOF_MAX_DAYS if sibling else TOF_MAX_DAYS
-	var best := _search(ctx, t_start, t_start + window, n_dep, tof_min, tof_max, n_tof)
-	_log("grid: %s" % str(best))
-	if best.is_empty():
-		_log("No transfer to %s was found." % str(bodies[target_id]["name"]))
-		return {"error": "No transfer to %s was found." % str(bodies[target_id]["name"])}
-	var dep_step := window / float(n_dep)
-	var tof_step := (tof_max - tof_min) / float(n_tof)
-	var finer := _search(ctx, maxf(t_start, float(best["t_dep"]) - dep_step), float(best["t_dep"]) + dep_step, REFINE_DEP_SAMPLES,
-			maxf(0.5 * tof_min, float(best["tof_days"]) - tof_step), float(best["tof_days"]) + tof_step, REFINE_TOF_SAMPLES)
-	if not finer.is_empty() and float(finer["total"]) < float(best["total"]):
-		best = finer
-	_log("refined grid: %s" % str(best))
+	# (0.3.28) The plan with aerobraking (aero_aim_rp > 0) that follows the propulsive plan of the same departure state starts from its result:
+	# the same departure and flight time, the burn already aimed. Only the arrival periapsis changes. If that does not work out, the plan is
+	# made again from scratch.
+	var warm_key := "%s>%s@%.6f|%.3f|%.5f" % [origin_id, target_id, t_start, Trajectory._len(r0), Trajectory._len(v0)]
+	var warm := {}
+	if aero_aim_rp > 0.0 and not up and str(_warm.get("key", "")) == warm_key:
+		warm = _warm
+	var best := {}
+	if not warm.is_empty():
+		best = {"t_dep": float(warm["t_dep"]), "tof_days": float(warm["tof_days"]), "total": 0.0}
+		_log("warm start from the propulsive plan: departure t=%.4f, flight %.2f days" % [float(best["t_dep"]), float(best["tof_days"])])
+	else:
+		var window := SIB_WINDOW_DAYS if sibling else 1.2 * period / DAY_S
+		var n_dep := SIB_DEP_SAMPLES if sibling else DEP_SAMPLES
+		var n_tof := SIB_TOF_SAMPLES if sibling else TOF_SAMPLES
+		var tof_min := SIB_TOF_MIN_DAYS if sibling else TOF_MIN_DAYS
+		var tof_max := SIB_TOF_MAX_DAYS if sibling else TOF_MAX_DAYS
+		best = _search(ctx, t_start, t_start + window, n_dep, tof_min, tof_max, n_tof)
+		_log("grid: %s" % str(best))
+		if best.is_empty():
+			_log("No transfer to %s was found." % str(bodies[target_id]["name"]))
+			return {"error": "No transfer to %s was found." % str(bodies[target_id]["name"])}
+		var dep_step := window / float(n_dep)
+		var tof_step := (tof_max - tof_min) / float(n_tof)
+		var finer := _search(ctx, maxf(t_start, float(best["t_dep"]) - dep_step), float(best["t_dep"]) + dep_step, REFINE_DEP_SAMPLES,
+				maxf(0.5 * tof_min, float(best["tof_days"]) - tof_step), float(best["tof_days"]) + tof_step, REFINE_TOF_SAMPLES)
+		if not finer.is_empty() and float(finer["total"]) < float(best["total"]):
+			best = finer
+		_log("refined grid: %s" % str(best))
 	var t_dep := float(best["t_dep"])
 	var tof_days := float(best["tof_days"])
 	var t_arr := t_dep + tof_days
@@ -810,17 +826,21 @@ static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String
 			_log("No transfer to %s was found." % str(bodies[target_id]["name"]))
 			return {"error": "No transfer to %s was found." % str(bodies[target_id]["name"])}
 		if sibling:
-			var escape := escape_burn(origin_id, s_dep, Trajectory._sub(sol[0], v_origin))
-			if escape.is_empty():
-				_log("No way out of the orbit round %s towards %s was found." % [str(bodies[origin_id]["name"]), str(bodies[target_id]["name"])])
-				return {"error": "No way out of the orbit round %s towards %s was found." % [str(bodies[origin_id]["name"]), str(bodies[target_id]["name"])]}
-			var rv_b := Trajectory.propagate(rv_dep[0], rv_dep[1], mu_o, (float(escape["t"]) - t_dep) * DAY_S)
-			burn_state = {"frame": origin_id, "t": float(escape["t"]), "r": rv_b[0], "v": rv_b[1]}
-			dv_guess = escape["dv"]
+			if warm.is_empty():
+				var escape := escape_burn(origin_id, s_dep, Trajectory._sub(sol[0], v_origin))
+				if escape.is_empty():
+					_log("No way out of the orbit round %s towards %s was found." % [str(bodies[origin_id]["name"]), str(bodies[target_id]["name"])])
+					return {"error": "No way out of the orbit round %s towards %s was found." % [str(bodies[origin_id]["name"]), str(bodies[target_id]["name"])]}
+				var rv_b := Trajectory.propagate(rv_dep[0], rv_dep[1], mu_o, (float(escape["t"]) - t_dep) * DAY_S)
+				burn_state = {"frame": origin_id, "t": float(escape["t"]), "r": rv_b[0], "v": rv_b[1]}
+				dv_guess = escape["dv"]
 			goal = Trajectory._add(rt, aim)
 		else:
 			burn_state = s_dep
 			dv_guess = Trajectory._sub(sol[0], rv_dep[1])
+	if not warm.is_empty():
+		burn_state = warm["burn_state"]
+		dv_guess = warm["dv"]
 	_log("first burn guess %.4f km/s at t=%.4f" % [Trajectory._len(dv_guess), float(burn_state["t"])])
 	var end_jd := t_arr + (FLIGHT_MARGIN_UP_DAYS if up else (FLIGHT_MARGIN_SIB_DAYS if sibling else FLIGHT_MARGIN_DOWN_DAYS))
 	var solved := {}
@@ -828,6 +848,8 @@ static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String
 	if sibling:
 		var sib := _solve_sibling(burn_state, dv_guess, goal, frame, target_id, rp_t, t_arr, end_jd, side)
 		if sib.has("error"):
+			if not warm.is_empty():
+				return _plan_again_cold(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 			return sib
 		solved = sib["solved"]
 		correction = sib["correction"]
@@ -835,12 +857,23 @@ static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String
 		_deadline_ms = 0
 		solved = _newton(burn_state, dv_guess, target_id, rp_t, end_jd)
 		_log("stage 2 %s" % ("failed" if solved.is_empty() else "done"))
+	if solved.is_empty() and not warm.is_empty():
+		return _plan_again_cold(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 	if solved.is_empty():
 		_log("The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"]))
 		return {"error": "The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"])}
 	var ctx_out := {"origin": origin_id, "target": target_id, "frame": frame, "up": up, "sibling": sibling, "orbit": orbit,
 			"rp_t": rp_t, "ra_t": ra_t, "sgn": sgn, "origin_dir": Kepler.direction(orbit_segment), "mu_t": mu_t}
+	if aero_aim_rp <= 0.0 and not up:
+		_warm = {"key": warm_key, "t_dep": t_dep, "tof_days": tof_days, "burn_state": burn_state, "dv": solved["dv"]}
 	return _assemble(ctx_out, burn_state, solved, correction)
+
+
+## (0.3.28) The warm start did not work out: the plan again from scratch (the cache is cleared, so plan() takes the whole way).
+static func _plan_again_cold(origin_id: String, orbit_segment: Dictionary, target_id: String, t_start: float, orbit: Dictionary, rp_t: float, ra_t: float) -> Dictionary:
+	_log("the warm start did not work out, planning again from scratch")
+	_warm = {}
+	return plan(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 
 
 ## (0.3.19) Planet to planet, from the burn state: stage 1 (the path in the space of the Sun passes the aim point) and then the invisible

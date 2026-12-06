@@ -291,24 +291,38 @@ static func _plan_in_sun(state: Dictionary, target_id: String, orbit: Dictionary
 	var t0 := float(state["t"])
 	var r1: Array = state["r"]
 	var v1: Array = state["v"]
-	var candidates := _tof_candidates("sun", r1, v1, "sun", 0.0, 0.0, [0.0, 0.0], target_id, t0, SUN_TOF_MIN_DAYS, SUN_TOF_MAX_DAYS, rp_t)
+	# (0.3.28) The plan with aerobraking that follows the propulsive plan from the same state starts from its flight time and burn.
+	var warm_key := "sun|%s|%.6f|%.3f|%.5f" % [target_id, t0, Trajectory._len(r1), Trajectory._len(v1)]
+	var warm := {}
+	if TransferSolver.aero_aim_rp > 0.0 and str(TransferSolver._warm.get("key", "")) == warm_key:
+		warm = TransferSolver._warm
+	var candidates: Array = []
+	if warm.is_empty():
+		candidates = _tof_candidates("sun", r1, v1, "sun", 0.0, 0.0, [0.0, 0.0], target_id, t0, SUN_TOF_MIN_DAYS, SUN_TOF_MAX_DAYS, rp_t)
+	else:
+		candidates = [float(warm["tof_days"])]
+		TransferSolver._log("warm start from the propulsive plan: flight time %.1f days" % float(warm["tof_days"]))
 	if candidates.is_empty():
 		return {"error": "No course to %s was found from here." % str(GameState.bodies[target_id]["name"])}
 	for tof: float in candidates:
 		TransferSolver._log("in the space of the Sun: flight time %.1f days" % tof)
-		var arc := _aimed_arc("sun", r1, target_id, t0, tof, rp_t, side)
-		if arc.is_empty():
-			continue
 		var t_arr := t0 + tof
 		var end_jd := t_arr + (MOON_END_MARGIN_DAYS if target_id == "moon" else END_MARGIN_DAYS)
-		var dv0: Array = Trajectory._sub(arc[0], v1)
-		if target_id == "moon":
-			# (0.3.26) the straight arc to the Moon's place misses it once Earth's pull is counted: aim the real flight at the Moon first
-			var aimed := TransferSolver._aim_at_moon(state, dv0, target_id, rp_t, side, t_arr)
-			if aimed.is_empty():
-				TransferSolver._log("this flight time could not be aimed at the Moon, trying the next one")
+		var dv0: Array = []
+		if not warm.is_empty():
+			dv0 = warm["dv"]
+		else:
+			var arc := _aimed_arc("sun", r1, target_id, t0, tof, rp_t, side)
+			if arc.is_empty():
 				continue
-			dv0 = aimed
+			dv0 = Trajectory._sub(arc[0], v1)
+			if target_id == "moon":
+				# (0.3.26) the straight arc to the Moon's place misses it once Earth's pull is counted: aim the real flight at the Moon first
+				var aimed := TransferSolver._aim_at_moon(state, dv0, target_id, rp_t, side, t_arr)
+				if aimed.is_empty():
+					TransferSolver._log("this flight time could not be aimed at the Moon, trying the next one")
+					continue
+				dv0 = aimed
 		var solved := TransferSolver._newton(state, dv0, target_id, rp_t, end_jd)
 		if solved.is_empty():
 			# Newton can stall at its noise floor: the Lambert estimate is kept when it is already close enough.
@@ -324,7 +338,13 @@ static func _plan_in_sun(state: Dictionary, target_id: String, orbit: Dictionary
 				"sgn": sgn, "origin_dir": 1, "mu_t": Trajectory.gm_of(target_id)}
 		var assembled := TransferSolver._assemble(ctx, state, solved, {})
 		if not assembled.has("error"):
+			if TransferSolver.aero_aim_rp <= 0.0:
+				TransferSolver._warm = {"key": warm_key, "tof_days": tof, "dv": solved["dv"]}
 			return assembled
+	if not warm.is_empty():
+		TransferSolver._log("the warm start did not work out, planning again from scratch")
+		TransferSolver._warm = {}
+		return _plan_in_sun(state, target_id, orbit, rp_t, ra_t, sgn, side)
 	return {"error": "No course to %s was found from here (no flight with the periapsis asked for)." % str(GameState.bodies[target_id]["name"])}
 
 
@@ -350,7 +370,17 @@ static func _plan_from_space_of(state: Dictionary, target_id: String, orbit: Dic
 	var v1: Array = Trajectory._add(vb, state["v"])
 	var rn_o := Trajectory._len(state["r"])
 	var speed_o := Trajectory._len(state["v"])
-	var candidates := _tof_candidates("sun", r1, v1, origin, rn_o, speed_o, vb, target_id, t0, SIB_TOF_MIN_DAYS, SIB_TOF_MAX_DAYS, rp_t)
+	# (0.3.28) The plan with aerobraking that follows the propulsive plan from the same state starts from its flight time and burn.
+	var warm_key := "sib|%s|%s|%.6f|%.3f|%.5f" % [origin, target_id, t0, rn_o, speed_o]
+	var warm := {}
+	if TransferSolver.aero_aim_rp > 0.0 and str(TransferSolver._warm.get("key", "")) == warm_key:
+		warm = TransferSolver._warm
+	var candidates: Array = []
+	if warm.is_empty():
+		candidates = _tof_candidates("sun", r1, v1, origin, rn_o, speed_o, vb, target_id, t0, SIB_TOF_MIN_DAYS, SIB_TOF_MAX_DAYS, rp_t)
+	else:
+		candidates = [float(warm["tof_days"])]
+		TransferSolver._log("warm start from the propulsive plan: flight time %.1f days" % float(warm["tof_days"]))
 	if candidates.is_empty():
 		return {"error": "No course to %s was found from here." % str(GameState.bodies[target_id]["name"])}
 	var mu_o := Trajectory.gm_of(origin)
@@ -363,19 +393,26 @@ static func _plan_from_space_of(state: Dictionary, target_id: String, orbit: Dic
 		if arc.is_empty():
 			continue
 		var t_arr := t0 + tof
-		var vinf_wanted: Array = Trajectory._sub(arc[0], vb)
-		if origin == "moon":
-			vinf_wanted = _moon_vinf(Trajectory._sub(arc[0], Trajectory.vel_xy("sun", "earth", t0)), t0)   # (0.3.20)
-		var escape := {}
-		if not vinf_wanted.is_empty():
-			escape = TransferSolver.escape_burn(origin, state, vinf_wanted)
-		if escape.is_empty():
-			last_error = "No way out of the space of %s towards %s was found from here." % [str(GameState.bodies[origin]["name"]), str(GameState.bodies[target_id]["name"])]
-			continue
-		var rv := Trajectory.propagate(state["r"], state["v"], mu_o, (float(escape["t"]) - t0) * TransferSolver.DAY_S)
-		var burn_state := {"frame": origin, "t": float(escape["t"]), "r": rv[0], "v": rv[1]}
+		var burn_state := {}
+		var dv_start: Array = []
+		if not warm.is_empty():
+			burn_state = warm["burn_state"]
+			dv_start = warm["dv"]
+		else:
+			var vinf_wanted: Array = Trajectory._sub(arc[0], vb)
+			if origin == "moon":
+				vinf_wanted = _moon_vinf(Trajectory._sub(arc[0], Trajectory.vel_xy("sun", "earth", t0)), t0)   # (0.3.20)
+			var escape := {}
+			if not vinf_wanted.is_empty():
+				escape = TransferSolver.escape_burn(origin, state, vinf_wanted)
+			if escape.is_empty():
+				last_error = "No way out of the space of %s towards %s was found from here." % [str(GameState.bodies[origin]["name"]), str(GameState.bodies[target_id]["name"])]
+				continue
+			var rv := Trajectory.propagate(state["r"], state["v"], mu_o, (float(escape["t"]) - t0) * TransferSolver.DAY_S)
+			burn_state = {"frame": origin, "t": float(escape["t"]), "r": rv[0], "v": rv[1]}
+			dv_start = escape["dv"]
 		var end_jd := t_arr + (MOON_END_MARGIN_DAYS if target_id == "moon" else TransferSolver.FLIGHT_MARGIN_SIB_DAYS)
-		var sib := TransferSolver._solve_sibling(burn_state, escape["dv"], arc[2], "sun", target_id, rp_t, t_arr, end_jd, side)
+		var sib := TransferSolver._solve_sibling(burn_state, dv_start, arc[2], "sun", target_id, rp_t, t_arr, end_jd, side)
 		if sib.has("error"):
 			last_error = str(sib["error"])
 			continue
@@ -389,8 +426,14 @@ static func _plan_from_space_of(state: Dictionary, target_id: String, orbit: Dic
 				"sgn": sgn, "origin_dir": origin_dir, "mu_t": Trajectory.gm_of(target_id)}
 		var assembled := TransferSolver._assemble(ctx, burn_state, solved, sib["correction"])
 		if not assembled.has("error"):
+			if TransferSolver.aero_aim_rp <= 0.0:
+				TransferSolver._warm = {"key": warm_key, "tof_days": tof, "burn_state": burn_state, "dv": solved["dv"]}
 			return assembled
 		last_error = str(assembled["error"])
+	if not warm.is_empty():
+		TransferSolver._log("the warm start did not work out, planning again from scratch")
+		TransferSolver._warm = {}
+		return _plan_from_space_of(state, target_id, orbit, rp_t, ra_t, sgn, side)
 	return {"error": last_error}
 
 
