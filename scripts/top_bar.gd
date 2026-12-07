@@ -138,11 +138,6 @@ func set_design_visible(value: bool) -> void:
 		design_button.visible = value
 
 
-func set_view_text(text: String) -> void:
-	if view_button != null:
-		view_button.text = text
-
-
 ## Keeps the screen buttons in the first row when both groups fit in it, and moves them to the line below when not.
 ## The decision only depends on the widths of the groups, so it does not flicker.
 func _fit_row() -> void:

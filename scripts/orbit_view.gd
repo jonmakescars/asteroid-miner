@@ -158,6 +158,7 @@ var keep_button: Button
 var warning_label: Label
 var launch_dialog: ConfirmationDialog
 var abort_mission_button: Button
+var aero_auto_button: Button   # (0.3.42) greyed out with the rest of the aerobraking controls when aerobraking does not apply
 var abort_dialog: ConfirmationDialog
 var lost_overlay: ShipLostOverlay
 var skip_button: Button
@@ -226,7 +227,7 @@ func _build_ui() -> void:
 	abort_mission_button = _add_button(row, "Abort mission", func() -> void: abort_dialog.popup_centered(Vector2i(int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0)), 0)))
 	abort_dialog = ConfirmationDialog.new()
 	abort_dialog.title = "Abort the mission?"
-	abort_dialog.dialog_text = "The ship stays on its present orbit or course. The rest of the plan (the arrival and the capture burn, or the burns still to come) is cancelled and costs no propellant. You can plan a new course afterwards."
+	abort_dialog.dialog_text = "The ship flies the plan as planned (also the aerobraking passes) up to its next burn. That burn and the ones after it are cancelled and cost no propellant; from there the ship flies on in free fall. You can plan a new course afterwards."
 	abort_dialog.ok_button_text = "Abort mission"
 	abort_dialog.cancel_button_text = "Keep going"
 	abort_dialog.dialog_autowrap = true
@@ -253,6 +254,11 @@ func _build_ui() -> void:
 				_on_calculate()
 			else:
 				_set_draft_aero("off", _passes_value(), -1.0)
+			return
+		if _aero_unavailable_open():
+			if pressed:
+				message = "Aerobraking does not apply to this orbit change: it can only lower the orbit."
+			_sync_aero()
 			return
 		if _new_plan_open():
 			_replan_with_aero("force_auto" if pressed else "off", _passes_value(), -1.0)   # (0.3.21) works out the route again
@@ -308,7 +314,7 @@ func _build_ui() -> void:
 		if not syncing_aero:
 			_apply_aero(aero_check.button_pressed, _passes_value(), value / UnitFormat.length_factor(), true))
 	aero_row.add_child(altitude_spin)
-	_add_button(aero_row, "Auto", _on_aero_auto)
+	aero_auto_button = _add_button(aero_row, "Auto", _on_aero_auto)
 	orbit_row = bar.add_row()
 	orbit_title = Label.new()
 	orbit_title.text = "Target orbit:"
@@ -736,9 +742,9 @@ func _fill_destinations(keep_id: String) -> void:
 	target_picker.clear()
 	destination_ids = []
 	if GameState.ship_body() != "":
-		destination_ids = MissionPlanner.destinations(GameState.ship_body())
+		destination_ids = FlightPlanner.destinations(GameState.ship_body())
 	else:
-		destination_ids = CourseChange.destinations()
+		destination_ids = FlightPlanner.inflight_destinations()
 	var here := GameState.ship_body() if GameState.ship_body() != "" else GameState.ship_frame()
 	for id in destination_ids:
 		target_picker.add_item(("Orbit around " if id == here else "To ") + str(bodies[id]["name"]))
@@ -773,7 +779,7 @@ func _on_target_changed() -> void:
 ## (0.3.18) The target orbit of the planner while the route is not calculated: the orbit chosen for this destination (or the default one;
 ## when the destination is the body the ship is at, the orbit the ship is on now), with the altitudes put in order.
 func _draft_orbit(target_id: String) -> Dictionary:
-	var orbit := MissionPlanner.default_target_orbit(target_id)
+	var orbit := FlightPlanner.default_target_orbit(target_id)
 	var parked := GameState.parked_leg()
 	if not parked.is_empty() and str(parked["parent"]) == target_id:
 		var segment: Dictionary = parked["segment"]
@@ -924,18 +930,6 @@ func _delay_cost_text(ideal_dv: float, shifted: Dictionary) -> String:
 	return " The delay costs %.0f %s of extra delta v." % [UnitFormat.speed_ms(extra * 1000.0), UnitFormat.speed_ms_unit()]
 
 
-## (B-056) One line for the plan text: when the course correction is made and why.
-func _burn_time_note(timing: Dictionary, target_id: String) -> String:
-	var target_name := str(bodies[target_id]["name"])
-	match str(timing["kind"]):
-		"apoapsis":
-			return "Course change burn: in %s, at the apoapsis relative to %s (the ship is rising away from it; the farthest point is the most efficient place for the burn)." % [
-					_span_text(float(timing["t"]) - time_jd), target_name]
-		"none":
-			return "Course change burn: as soon as possible (the ship is rising away from %s, but its present course has no farthest point before it ends)." % target_name
-	return "Course change burn: as soon as possible (the ship is falling towards %s)." % target_name
-
-
 func _on_plan() -> void:
 	if not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]):
 		_cancel_plan()
@@ -995,7 +989,7 @@ func _open_course_blocks(target_id: String) -> bool:
 
 ## (0.3.19) True when the course change to this destination is planned by FlightPlanner (from the state of the ship in flight).
 func _flight_planner_ok(target_id: String) -> bool:
-	return UserSettings.flag("new_transfers") and GameState.ship_in_transit() and target_id != "" \
+	return GameState.ship_in_transit() and target_id != "" \
 			and FlightPlanner.handles(target_id, time_jd + MIN_LAUNCH_DELAY_DAYS)
 
 
@@ -1070,18 +1064,18 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		var course_work := func() -> Dictionary:
 			var rough_dv := FlightPlanner.rough_burn_kms(target_id, time_jd + MIN_LAUNCH_DELAY_DAYS + GameState.half_turn_days()) if new_planner else -1.0
 			var make_course := func(start: float, _fixed: float, _quick: bool) -> Dictionary:
-				if new_planner:
+				if not new_planner:
+					return {"error": "A course to %s cannot be planned from where the ship is." % str(bodies[target_id]["name"])}
+				if FlightPlanner.rendezvous_ok(target_id):   # (0.3.33) Phobos and Deimos in flight: the course to Mars and the phasing
+					var rendezvous := FlightPlanner.plan_rendezvous_inflight(target_id, start, GameState.target_orbits.get(target_id, {}))
+					if not rendezvous.has("fallback"):
+						return rendezvous
+				else:
 					var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
 						return FlightPlanner.plan(target_id, start, GameState.target_orbits.get(target_id, {})))
 					if not fresh.has("fallback"):
 						return fresh
-				# (0.2.26, B-056) The burn is at once when the ship falls towards the target, and at the apoapsis relative to it
-				# when it rises away (even if that is days away).
-				var timing := {"t": start, "kind": "now"} if target_id == GameState.ship_frame() else CourseChange.burn_time(target_id, start)
-				var course := CourseChange.make_plan(target_id, float(timing["t"]), GameState.target_orbits.get(target_id, {}))
-				if not course.has("error") and not course.has("burn_note"):   # (0.3.3: an orbit change round this body has its own note)
-					course["burn_note"] = _burn_time_note(timing, target_id)
-				return course
+				return {"error": "A course to %s cannot be planned from where the ship is." % str(bodies[target_id]["name"])}
 			return _plan_with_delay(make_course, rough_dv)
 		if new_planner and PLAN_IN_THREAD and AeroBraking.reserve_kms <= 0.0 and _start_plan_thread(course_work, aero_was_off, on_done):
 			return
@@ -1099,20 +1093,9 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		GameState.saved_plan = plan
 	if GameState.saved_plan.is_empty():
 		legs = [parked]
-	var from_parked := FlightPlanner.parked_ok(str(parked["parent"]), target_id)   # (0.3.29) Mars to the Moon, the Moon to Mars: FlightPlanner.plan_parked
 	var work := func() -> Dictionary:
-		var make_parked := func(start: float, fixed: float, quick: bool) -> Dictionary:
-			if FlightPlanner.parked_here_ok(str(parked["parent"]), target_id):   # (0.3.30) an orbit change at the body the ship is parked at
-				var here := FlightPlanner.plan_parked_here(target_id, parked["segment"], start, GameState.target_orbits.get(target_id, {}))
-				if not here.has("error"):
-					return here
-			if from_parked:
-				var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
-					return FlightPlanner.plan_parked(target_id, start, GameState.target_orbits.get(target_id, {})))
-				if not fresh.has("fallback"):
-					return fresh
-			return MissionPlanner.make_plan(str(parked["parent"]), parked["segment"], target_id,
-					start, GameState.target_orbits.get(target_id, {}), fixed, quick)
+		var make_parked := func(start: float, _fixed: float, _quick: bool) -> Dictionary:
+			return FlightPlanner.plan_from_parking(str(parked["parent"]), parked["segment"], target_id, start, GameState.target_orbits.get(target_id, {}))
 		return _plan_with_delay(make_parked)
 	if _plan_in_thread(parked, target_id) and _start_plan_thread(work, aero_was_off, on_done):
 		return
@@ -1124,7 +1107,7 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 ## (0.3.17) The transfers of the new solver (planet to planet, Earth and Moon) are calculated on another thread; everything else (the old
 ## planners, which write to shared variables such as AeroBraking.reserve_kms) stays on the main thread.
 func _plan_in_thread(parked: Dictionary, target_id: String) -> bool:
-	if not PLAN_IN_THREAD or not UserSettings.flag("new_transfers") or AeroBraking.reserve_kms > 0.0:
+	if not PLAN_IN_THREAD or AeroBraking.reserve_kms > 0.0:
 		return false
 	var origin_id := str(parked["parent"])
 	return FlightPlanner.rendezvous_ok(target_id) or FlightPlanner.parked_here_ok(origin_id, target_id) or (origin_id != target_id and (TransferSolver.supported(origin_id, target_id) or FlightPlanner.parked_ok(origin_id, target_id)))
@@ -1198,7 +1181,7 @@ func _apply_plan_result(result: Dictionary, aero_was_off: bool) -> void:
 			AeroBraking.reserve_kms = float(plan.get("via_reserve_kms", 0.0))
 			AeroBraking.apply(plan, false, int(plan["aero"]["n"]), float(plan["aero"]["h_km"]))
 			AeroBraking.reserve_kms = 0.0
-			MissionPlanner.update_follow_up(plan)
+			FlightPlanner.update_follow_up(plan)
 		_sync_aero()
 		_sync_orbit_control()
 
@@ -1254,7 +1237,7 @@ func _mission_zero() -> float:
 
 ## The body whose orbit the orbit control shows: the destination, which on the way to a moon is the moon (the plan itself ends at its planet).
 func _control_body_id() -> String:
-	return str(plan.get("via_moon_id", plan["target_id"]))
+	return str(plan.get("via_moon_id", plan.get("rendezvous_id", plan["target_id"])))   # (0.3.33: a direct rendezvous plan is controlled as the moon)
 
 
 ## Launches; if the plan will end badly (crash, burn-up, too slow, escape) the player must confirm first.
@@ -1326,6 +1309,7 @@ func _do_launch() -> void:
 	var transfer_leg := GameState.transfer_leg_for_plan(plan, GameState.parked_leg())
 	GameState.set_morph_times(plan, transfer_leg)
 	plan["committed"] = true
+	GameState.abort_pending_t = -1.0   # (0.3.37: a new launch replaces an abort that was waiting for its burn)
 	plan["t_zero"] = _mission_zero()   # (the mission time counts from the departure of the first plan, kept in a course change)
 	if plan.get("midflight", false):
 		# A course change: the flight so far stays, the old plan's later legs are replaced. No launch cost.
@@ -1392,6 +1376,9 @@ func _on_refuel() -> void:
 ## Copies the plan's aerobraking settings to the controls.
 func _sync_aero() -> void:
 	syncing_aero = true
+	var unavailable := _aero_unavailable_open()
+	aero_check.disabled = unavailable   # (0.3.42) the words "Aerobrake" and "Auto" are greyed out where aerobraking does not apply
+	aero_auto_button.disabled = unavailable
 	var aero: Dictionary = plan.get("aero", {})
 	if _draft_aero_open():
 		# (0.3.22) Before the first calculation: the controls hold the settings Calculate Route will use (nothing set = the planner decides).
@@ -1433,6 +1420,15 @@ func _sync_aero() -> void:
 		altitude_plus.disabled = not enabled
 		passes_label.modulate = Color(1, 1, 1, 1.0 if enabled else 0.4)
 		altitude_label.modulate = passes_label.modulate
+	elif _aero_unavailable_open():
+		aero_check.set_pressed_no_signal(false)
+		passes_edit.editable = false
+		altitude_slider.editable = false
+		altitude_spin.editable = false
+		altitude_minus.disabled = true
+		altitude_plus.disabled = true
+		passes_label.modulate = Color(1, 1, 1, 0.4)
+		altitude_label.modulate = passes_label.modulate
 	syncing_aero = false
 
 
@@ -1453,16 +1449,33 @@ func _passes_shown() -> int:
 	return int(_draft_aero().get("n", 1))
 
 
+## (0.3.41) A calculated, not yet launched new orbit round the body the ship is at, a body with an atmosphere and a ship with a heat shield, where
+## aerobraking cannot apply (a higher or equal orbit): the aerobraking controls stay on the screen, switched off and greyed out.
+func _aero_unavailable_open() -> bool:
+	if plan.is_empty() or bool(plan["committed"]) or bool(plan.get("aero", {}).get("available", false)):
+		return false
+	if not bool(plan.get("orbit_change", false)):
+		return false
+	return str(plan.get("target_id", "")) == GameState.ship_body() and bodies[str(plan["target_id"])].get("atmosphere") is Dictionary
+
+
 ## (0.3.22) The planner is open but the route is not calculated yet and the destination has an atmosphere (and the ship a heat shield):
 ## the aerobraking controls are shown from the start; what is set there is used by Calculate Route (route_draft["aero"]).
 func _draft_aero_open() -> bool:
-	if not plan.is_empty() or route_draft.is_empty() or GameState.ship_shield_cm <= 0.0:
+	if not plan.is_empty() or route_draft.is_empty():
 		return false
 	return bodies[str(route_draft["target_id"])].get("atmosphere") is Dictionary
 
 
 func _draft_aero() -> Dictionary:
-	return route_draft.get("aero", {"mode": "force_auto", "n": 1, "h_km": -1.0})   # (0.3.23) by default aerobraking is on (the planner's suggestion)
+	# (0.3.23) by default aerobraking is on (the planner's suggestion); (0.3.40) not for a new orbit at the body the ship is at
+	var here: bool = not route_draft.is_empty() and str(route_draft.get("target_id", "")) == GameState.ship_body()
+	var default_mode := "force_auto"
+	if GameState.ship_shield_cm <= 0.0:
+		default_mode = "off"   # (0.3.42) a ship without a heat shield: aerobraking is off until the player switches it on (and is warned)
+	elif here:
+		default_mode = "auto"
+	return route_draft.get("aero", {"mode": default_mode, "n": 1, "h_km": -1.0})
 
 
 func _set_draft_aero(mode: String, passes: int, altitude_km: float) -> void:
@@ -1502,6 +1515,9 @@ func _apply_aero(enabled: bool, passes: int, altitude_km: float, recenter := fal
 		return
 	if plan.is_empty() or plan["committed"]:
 		return
+	if _aero_unavailable_open():
+		_sync_aero()
+		return
 	AeroBraking.reserve_kms = float(plan.get("via_reserve_kms", 0.0))
 	AeroBraking.apply(plan, enabled, passes, clampf(altitude_km, float(plan["aero"]["h_min_km"]), float(plan["aero"]["h_max_km"])), recenter)
 	AeroBraking.reserve_kms = 0.0
@@ -1513,7 +1529,7 @@ func _apply_aero(enabled: bool, passes: int, altitude_km: float, recenter := fal
 		plan["aero_stale"] = stale
 		if stale:
 			message = "The course is not aimed at this periapsis yet: press Calculate Route. The aerobraking numbers below are already updated."
-	MissionPlanner.update_follow_up(plan)   # (stage 2 of a route via a planet starts from the orbit this leaves the ship in)
+	FlightPlanner.update_follow_up(plan)   # (stage 2 of a route via a planet starts from the orbit this leaves the ship in)
 	_sync_aero()
 
 
@@ -1586,20 +1602,8 @@ func _route_dv_total() -> float:
 	return total
 
 
-func _body_rel(id: String, jd: float) -> Vector2:
-	return GameState.body_rel(id, jd)
-
-
-func _body_abs(id: String, jd: float) -> Vector2:
-	return GameState.body_abs(id, jd)
-
-
 func _leg_index_at(jd: float) -> int:
 	return GameState.leg_index_at(jd)
-
-
-func _ship_abs(jd: float) -> Vector2:
-	return GameState.ship_abs(jd)
 
 
 func _frame_id() -> String:
@@ -1718,7 +1722,7 @@ func _update_ui() -> void:
 	planner_row.visible = GameState.planner_available(frame_id)
 	ops_row.visible = true
 	aero_row.visible = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
-			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open())   # (0.3.22) also before the first calculation
+			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
 	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
 	shield_button.visible = at_yard and GameState.shield_used_mj_m2 > 0.0
 	shield_button.disabled = GameState.shield_replace_problem() != ""
@@ -1825,7 +1829,9 @@ func _aero_lines() -> PackedStringArray:
 			var damage := GameState.aerobraking_damage(float(aero["heat"]), float(aero["peak_g"]))
 			var damage_text := " Expected damage: health %.0f%% -> %.0f%%." % [GameState.ship_health * 100.0,
 					maxf(GameState.ship_health - damage, 0.0) * 100.0]
-			if float(aero["shield_after"]) <= 0.0 or float(aero["heat"]) > float(aero["shield_before"]) * AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm):
+			if AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm) <= 0.0:
+				lines.append(WARNING_MARK + "Warning: the ship has no heat shield. Aerobraking heats the bare hull and damages the ship; it is destroyed at 100% damage." + damage_text)
+			elif float(aero["shield_after"]) <= 0.0 or float(aero["heat"]) > float(aero["shield_before"]) * AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm):
 				lines.append("Warning: the heat shield will be used up and the ship will be damaged." + damage_text)
 			elif float(aero["peak_g"]) > AeroBraking.G_LIMIT:
 				lines.append("Warning: the deceleration is above the limit and the ship will be damaged." + damage_text)
@@ -2432,22 +2438,6 @@ func _request_sprite(node_key: String, sprite_key: String, screen_position: Vect
 			earlier["alpha"] = alpha
 			return
 	sprite_requests[node_key] = {"sprite": sprite_key, "pos": screen_position, "scale": sprite_scale, "sun": sun_dir, "alpha": alpha, "lit": lit, "rank": scene_rank, "night_of": night_of, "tint": tint, "rot": rotation_rad, "additive": tint != Color.WHITE}
-
-
-## How far the view is zoomed in within the context of the body the camera is on: 0 = zoomed out as far as that
-## body's view goes (further out, the view of its parent takes over), 1 = zoomed in as far as possible (counted on the
-## logarithm of the scale). The sky follows the panning of the map by this fraction.
-func _context_zoom_fraction() -> float:
-	if cam_body == "" or cam_scale <= 0.0:
-		return 0.0
-	var lowest: float
-	if bodies[cam_body]["parent"] == null:
-		lowest = MIN_SUN_FIT * _fit_scale("sun")
-	else:
-		lowest = SNAP_OUT * _fit_scale(cam_body)
-	if lowest <= 0.0 or lowest >= MAX_PX_PER_KM:
-		return 0.0
-	return clampf(log(cam_scale / lowest) / log(MAX_PX_PER_KM / lowest), 0.0, 1.0)
 
 
 ## The star background: the Milky Way and the stars as two additive layers behind everything, each scaled by its own

@@ -44,6 +44,8 @@ const PERI_END_MARGIN_DAYS := 3.0             # for an aim burn on the way in: t
 
 ## True when the ship's state at jd is one this planner can plan from, for this destination.
 static func handles(target_id: String, jd: float) -> bool:
+	if rendezvous_ok(target_id):
+		return handles(str(GameState.bodies[target_id]["parent"]), jd)   # (0.3.33) Phobos and Deimos: the course to the planet, then the rendezvous
 	if not TARGETS.has(target_id):
 		return false
 	var state := Trajectory.ship_state(jd)
@@ -87,7 +89,7 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 		return {"fallback": true}
 	var bodies := GameState.bodies
 	var target: Dictionary = bodies[target_id]
-	var orbit := MissionPlanner.default_target_orbit(target_id)
+	var orbit := default_target_orbit(target_id)
 	orbit.merge(target_orbit, true)
 	var pair := OrbitControl.normalise(float(orbit["rp_alt_km"]), float(orbit["ra_alt_km"]), "rp")
 	orbit["rp_alt_km"] = pair.x
@@ -141,7 +143,7 @@ static func rough_burn_kms(target_id: String, t_burn: float) -> float:
 	if case_for(str(state["frame"]), target_id) != "sun":
 		return -1.0
 	var target: Dictionary = GameState.bodies[target_id]
-	var orbit := MissionPlanner.default_target_orbit(target_id)
+	var orbit := default_target_orbit(target_id)
 	orbit.merge(GameState.target_orbits.get(target_id, {}), true)
 	var rp_t := float(target["radius_km"]) + float(orbit["rp_alt_km"])
 	var t0 := float(state["t"])
@@ -151,6 +153,116 @@ static func rough_burn_kms(target_id: String, t_burn: float) -> float:
 		if not arc.is_empty():
 			return Trajectory._len(Trajectory._sub(arc[0], state["v"]))
 	return -1.0
+
+
+# ---------------------------------------------------------------- the entry points of the game (0.3.35: the old planners are gone)
+## The default target orbit of a body: circular, at the body's default altitude (as altitudes above the surface).
+static func default_target_orbit(target_id: String) -> Dictionary:
+	var altitude := float(GameState.bodies[target_id]["default_orbit_altitude_km"])
+	return {"rp_alt_km": altitude, "ra_alt_km": altitude + OrbitControl.EPS, "offset_deg": 0.0,
+			"dir": GameState.natural_orbit_dir(target_id)}
+
+
+## The destinations offered at a body: the bodies in its own sphere of influence (its moons, and
+## if it is a moon, its planet and the planet's other moons), plus the other planets and dwarf
+## planets that orbit the Sun.
+static func destinations(origin_id: String) -> Array:
+	var bodies := GameState.bodies
+	var children := GameState.children
+	var result: Array = [origin_id]   # a new orbit around the body the ship is at
+	for id in children[origin_id]:
+		result.append(id)
+	var origin_parent: Variant = bodies[origin_id]["parent"]
+	if origin_parent != null and origin_parent != "sun":
+		result.append(origin_parent)
+		for id in children[origin_parent]:
+			if id != origin_id:
+				result.append(id)
+	for id in children["sun"]:
+		if id != origin_id and not result.has(id):
+			result.append(id)
+	# The moons of the other planets (on the way to them the ship aerobrakes at the planet, see _plan_via_planet).
+	for planet in children["sun"]:
+		if str(planet) == origin_id or str(planet) == str(origin_parent):
+			continue
+		for id in children[planet]:
+			if id != origin_id and not result.has(id):
+				result.append(id)
+	return result
+
+
+## The bodies a ship in flight can be sent to: those that orbit the body it is flying around, a new orbit round that body, and every body the
+## in-flight planner can plan a course to from the space the ship is in (a ship that has just left Earth can be sent to Mars), with Phobos
+## and Deimos wherever Mars can be reached.
+static func inflight_destinations() -> Array:
+	var leg: Dictionary = GameState.legs[GameState.leg_index_at(GameState.time_jd)]
+	if not str(leg["kind"]) in ["transfer", "aero"]:
+		return []
+	var frame := str(leg["parent"])
+	var result: Array = (GameState.children[frame] as Array).duplicate()
+	if frame != "sun":
+		result.append(frame)   # a new orbit around the body the ship is flying to
+	var ship_frame := str(Trajectory.ship_state(GameState.time_jd)["frame"])
+	for id in TARGETS:
+		if not result.has(id) and case_for(ship_frame, id) != "":
+			result.append(id)
+	for moon_id in RENDEZVOUS_MOONS:
+		if not result.has(moon_id) and case_for(ship_frame, "mars") != "":
+			result.append(moon_id)
+	return result
+
+
+## The plan of a ship in a parking orbit (the segment round origin_id), not before t_start, to target_id with the target orbit (the stored one
+## of the target; the default where nothing is set). {"error": text} where the pair is not planned. (0.3.35: replaces MissionPlanner.make_plan.)
+static func plan_from_parking(origin_id: String, segment: Dictionary, target_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
+	if parked_here_ok(origin_id, target_id):
+		return plan_parked_here(target_id, segment, t_start, target_orbit)   # an orbit change at the body the ship is parked at
+	if rendezvous_ok(target_id):
+		var route := plan_rendezvous_route(origin_id, segment, target_id, t_start, target_orbit)
+		return {"error": "No route to %s from here is planned yet." % str(GameState.bodies[target_id]["name"])} if route.has("fallback") else route
+	if TransferSolver.supported(origin_id, target_id):
+		var target: Dictionary = GameState.bodies[target_id]
+		var orbit := default_target_orbit(target_id)
+		orbit.merge(target_orbit, true)
+		orbit["dir"] = -1 if int(orbit.get("dir", 1)) < 0 else 1
+		var pair := OrbitControl.normalise(float(orbit["rp_alt_km"]), float(orbit["ra_alt_km"]), "rp")
+		orbit["rp_alt_km"] = pair.x
+		orbit["ra_alt_km"] = pair.y
+		var rp_t := float(target["radius_km"]) + pair.x
+		var ra_t := float(target["radius_km"]) + pair.y
+		# (0.3.21) With aerobraking the arrival is aimed at the periapsis of the passes (AeroBraking.plan_with_aero asks for it).
+		return AeroBraking.plan_with_aero(target_id, func(aim_rp: float, _reference_dv: float) -> Dictionary:
+			TransferSolver.aero_orbit_rp = rp_t
+			return TransferSolver.plan(origin_id, segment, target_id, t_start, orbit, aim_rp if aim_rp > 0.0 else rp_t, ra_t))
+	if parked_ok(origin_id, target_id):
+		var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
+			return plan_parked(target_id, t_start, target_orbit))
+		if not fresh.has("fallback"):
+			return fresh
+	return {"error": "No route from %s to %s is planned yet." % [str(GameState.bodies[origin_id]["name"]), str(GameState.bodies[target_id]["name"])]}
+
+
+## Stage 2 of a route to Phobos or Deimos (the phasing): made again whenever stage 1 changes (the aerobraking settings change the orbit it
+## ends in and the time the ship is there). It is stored in plan["follow_up"] and launched by GameState at the end of stage 1; via_moon_dv is its
+## cost, via_wait_days the time the ship waits, via_total_days the time from the departure to the end of stage 2.
+static func update_follow_up(plan: Dictionary) -> void:
+	if not plan.has("via_moon_id"):
+		return
+	plan.erase("follow_up")
+	plan.erase("follow_up_error")
+	var captures: Array = plan.get("capture_legs", [])
+	if captures.is_empty() or str(plan.get("outcome", "ok")) != "ok" or str(captures[captures.size() - 1]["kind"]) != "orbit":
+		return
+	var parked: Dictionary = captures[captures.size() - 1]
+	var t_free := float(parked["t_start"])
+	var follow := plan_rendezvous(str(plan["target_id"]), str(plan["via_moon_id"]), parked["segment"], t_free)
+	if follow.has("error"):
+		plan["follow_up_error"] = str(follow["error"])
+		return
+	plan["follow_up"] = follow
+	plan["via_moon_dv"] = float(follow["dv_departure"]) + float(follow["dv_arrival"])
+	plan["via_wait_days"] = float(follow["t_dep"]) - t_free
+	plan["via_total_days"] = GameState._plan_finish_time(follow) - float(plan["t_dep"])
 
 
 # ---------------------------------------------------------------- Phobos and Deimos: a rendezvous (0.3.32)
@@ -169,7 +281,7 @@ const PHASE_RESERVE_SHARE := 1.1      # the propellant kept back for stage 2 dur
 ## into a faster (lower) or slower (higher) orbit that is flown N times, and a burn back into the circular orbit at the same point at the
 ## time the moon is there. At a Lagrange point the station keeping is free (not implemented yet: the ship drifts away from the point).
 static func rendezvous_ok(moon_id: String) -> bool:
-	return UserSettings.flag("new_transfers") and RENDEZVOUS_MOONS.has(moon_id)
+	return RENDEZVOUS_MOONS.has(moon_id)
 
 
 static func _phase_min_periapsis(host: Dictionary) -> float:
@@ -301,16 +413,17 @@ static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionar
 	return plan
 
 
+## (0.3.33) The set-up of a rendezvous: the orbit round the planet that stage 1 ends in and the reserve for stage 2.
 ## The whole route to a rendezvous with Phobos or Deimos from a parking orbit (any origin the new planner knows, and an orbit round Mars):
 ## stage 1 (this plan) ends in the circular rendezvous orbit round the host, stage 2 is plan["follow_up"] (made by
 ## MissionPlanner.update_follow_up). Returns a plan, {"error": text} or {"fallback": true}.
-static func plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
+static func _rendezvous_setup(moon_id: String, target_orbit: Dictionary) -> Dictionary:
 	var bodies := GameState.bodies
 	var moon: Dictionary = bodies[moon_id]
 	var host_id := str(moon["parent"])
 	var host: Dictionary = bodies[host_id]
 	var radius := float(host["radius_km"])
-	var moon_orbit := MissionPlanner.default_target_orbit(moon_id)
+	var moon_orbit := default_target_orbit(moon_id)
 	moon_orbit.merge(target_orbit, true)
 	var pair := OrbitControl.normalise(float(moon_orbit["rp_alt_km"]), float(moon_orbit["ra_alt_km"]), "rp")
 	moon_orbit["rp_alt_km"] = pair.x
@@ -323,7 +436,33 @@ static func plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_i
 	var host_orbit := {"rp_alt_km": r_s - radius, "ra_alt_km": r_s - radius + OrbitControl.EPS, "offset_deg": 0.0, "dir": GameState.natural_orbit_dir(host_id)}
 	var reserve := rendezvous_reserve_kms(host, moon, r_s)
 	TransferSolver._log("rendezvous with %s: orbit round %s at %.0f km, reserve for the phasing %.0f m/s" % [moon_id, host_id, r_s, reserve * 1000.0])
-	AeroBraking.reserve_kms = reserve
+	return {"host_id": host_id, "moon_orbit": moon_orbit, "r_s": r_s, "host_orbit": host_orbit, "reserve": reserve}
+
+
+static func _add_via_fields(stage1: Dictionary, moon_id: String, setup: Dictionary) -> void:
+	stage1["via_reserve_kms"] = float(setup["reserve"])
+	stage1["via_moon_id"] = moon_id
+	stage1["via_moon_name"] = GameState.bodies[moon_id]["name"]
+	stage1["via_moon_orbit"] = setup["moon_orbit"]
+	stage1["via_moon_dv"] = -1.0
+	stage1["via_wait_days"] = 0.0
+	update_follow_up(stage1)
+
+
+static func plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
+	var setup := _rendezvous_setup(moon_id, target_orbit)
+	if setup.has("error"):
+		return setup
+	var host_id := str(setup["host_id"])
+	var r_s := float(setup["r_s"])
+	var host_orbit: Dictionary = setup["host_orbit"]
+	if origin_id == host_id:
+		# (0.3.33) A ship in a circular orbit round the planet: one transfer, timed so that it arrives at the moon's place (no phasing stage).
+		var direct := plan_rendezvous_direct(host_id, moon_id, segment, t_start, r_s, setup["moon_orbit"])
+		if not direct.has("error"):
+			return direct
+		TransferSolver._log("direct rendezvous not possible (%s): transfer and phasing" % str(direct["error"]))
+	AeroBraking.reserve_kms = float(setup["reserve"])
 	var stage1: Dictionary = {"fallback": true}
 	if origin_id == host_id:
 		stage1 = plan_parked_here(host_id, segment, t_start, host_orbit)
@@ -339,14 +478,144 @@ static func plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_i
 	AeroBraking.reserve_kms = 0.0
 	if stage1.has("error") or stage1.has("fallback"):
 		return stage1
-	stage1["via_reserve_kms"] = reserve
-	stage1["via_moon_id"] = moon_id
-	stage1["via_moon_name"] = moon["name"]
-	stage1["via_moon_orbit"] = moon_orbit
-	stage1["via_moon_dv"] = -1.0
-	stage1["via_wait_days"] = 0.0
-	MissionPlanner.update_follow_up(stage1)
+	_add_via_fields(stage1, moon_id, setup)
 	return stage1
+
+
+## (0.3.33) The course to Phobos or Deimos for a ship IN FLIGHT: stage 1 is the new course to the planet into the circular rendezvous orbit
+## (FlightPlanner.plan with that orbit, aerobraking where it applies), stage 2 the phasing, as for a ship in a parking orbit.
+static func plan_rendezvous_inflight(moon_id: String, t_burn: float, target_orbit: Dictionary) -> Dictionary:
+	var setup := _rendezvous_setup(moon_id, target_orbit)
+	if setup.has("error"):
+		return setup
+	var host_id := str(setup["host_id"])
+	var host_orbit: Dictionary = setup["host_orbit"]
+	AeroBraking.reserve_kms = float(setup["reserve"])
+	var stage1 := AeroBraking.plan_with_aero(host_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
+		return plan(host_id, t_burn, host_orbit))
+	AeroBraking.reserve_kms = 0.0
+	if stage1.has("error") or stage1.has("fallback"):
+		return stage1
+	_add_via_fields(stage1, moon_id, setup)
+	return stage1
+
+
+## (0.3.33) A ship in a circular orbit round the planet (radius r0, direction of the moon) goes to the circular rendezvous orbit (radius r_s)
+## on one transfer ellipse (Hohmann): the burn time is searched so that the half revolution ends where the moon is (the ship at the
+## burn point plus half a turn); the second burn circularises there. The search runs over about the synodic period of the ship and the
+## moon (at most 40 revolutions of the ship). Returns an orbit change of the game's format (with `rendezvous_id`) or {"error": text}.
+static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Dictionary, t_start: float, r_s: float, moon_orbit: Dictionary) -> Dictionary:
+	var host: Dictionary = GameState.bodies[host_id]
+	var moon: Dictionary = GameState.bodies[moon_id]
+	var gm := float(host["gm_km3_s2"])
+	var radius := float(host["radius_km"])
+	var r0 := float(segment["semi_major_axis_km"])
+	var e := float(segment["eccentricity"])
+	if not OrbitControl.is_circular(r0 * (1.0 - e), r0 * (1.0 + e)):
+		return {"error": "the orbit is not circular"}
+	var way := Kepler.direction(segment)
+	var moon_segment: Dictionary = (moon["orbit_segments"] as Array)[0]
+	if way != (1 if float(moon_segment["mean_motion_deg_per_day"]) > 0.0 else -1):
+		return {"error": "the ship runs against the moon"}
+	if absf(r0 - r_s) < 1.0:
+		return {"error": "the ship is already in the rendezvous orbit"}
+	var a_h := 0.5 * (r0 + r_s)
+	var half_days := PI * sqrt(a_h * a_h * a_h / gm) / Trajectory.DAY_S
+	var n_ship := deg_to_rad(absf(float(segment["mean_motion_deg_per_day"])))
+	var n_moon := deg_to_rad(absf(float(moon_segment["mean_motion_deg_per_day"])))
+	var rate := absf(n_ship - n_moon)
+	var horizon := 40.0 * TAU / n_ship
+	if rate > 1.0e-9:
+		horizon = minf(horizon, 1.1 * TAU / rate)
+	var t_first := t_start + GameState.half_turn_days() + 120.0 / Trajectory.DAY_S
+	var samples := 720
+	var step := horizon / float(samples)
+	var found := -1.0
+	var f_prev := 0.0
+	var t_prev := t_first
+	for k in samples + 1:
+		var t := t_first + step * float(k)
+		var f := _direct_gap(segment, moon_id, way, half_days, t)
+		if k > 0 and absf(f) + absf(f_prev) < PI and (f_prev <= 0.0) != (f <= 0.0):
+			var lo := t_prev
+			var hi := t
+			var f_lo := f_prev
+			for _i in 40:
+				var mid := 0.5 * (lo + hi)
+				var f_mid := _direct_gap(segment, moon_id, way, half_days, mid)
+				if (f_lo <= 0.0) == (f_mid <= 0.0):
+					lo = mid
+					f_lo = f_mid
+				else:
+					hi = mid
+			found = 0.5 * (lo + hi)
+			break
+		f_prev = f
+		t_prev = t
+	if found < 0.0:
+		return {"error": "no time was found at which the transfer meets the moon"}
+	var t1 := found
+	var t2 := t1 + half_days
+	var theta1 := Kepler.position_at(segment, t1).angle()
+	var up := r_s > r0
+	var v_c0 := sqrt(gm / r0)
+	var v_c1 := sqrt(gm / r_s)
+	var v_t0 := sqrt(gm * (2.0 / r0 - 1.0 / a_h))
+	var v_t1 := sqrt(gm * (2.0 / r_s - 1.0 / a_h))
+	var dv1 := absf(v_t0 - v_c0)
+	var dv2 := absf(v_c1 - v_t1)
+	var rp_m := minf(r0, r_s)
+	var ra_m := maxf(r0, r_s)
+	var axis_deg := rad_to_deg(theta1) + (0.0 if up else 180.0)   # (up: the burn is at the periapsis of the transfer ellipse, down: at its apoapsis)
+	var middle := AeroBraking._ellipse(gm, rp_m, ra_m, t1, axis_deg, 0.0 if up else 180.0, way)
+	var theta2 := theta1 + float(way) * PI
+	var orbit := {"rp_alt_km": r_s - radius, "ra_alt_km": r_s - radius + OrbitControl.EPS, "offset_deg": 0.0, "dir": way}
+	var plan := {
+		"origin_id": host_id,
+		"target_id": host_id,
+		"target_name": moon["name"],
+		"frame": host_id,
+		"t_dep": t1,
+		"t_arr": t2,
+		"flight_days": half_days,
+		"dv_departure": dv1,
+		"dv_arrival": dv2,
+		"transfer_segment": middle,
+		"committed": false,
+		"departure_done": false,
+		"arrival_seen": false,
+		"target_orbit": orbit,
+		"rp_t": r_s,
+		"ra_t": r_s + OrbitControl.EPS,
+		"offset_deg": 0.0,
+		"aimable": false,
+		"dv_circularize": 0.0,
+		"arrival_energy": -gm / (2.0 * a_h),
+		"capture_phase_deg": rad_to_deg(theta2),
+		"capture_anomaly": 0.0,
+		"gm_target": gm,
+		"dv_capture": dv2,
+		"orbit_change": true,
+		"orbit_dir": way,
+		"origin_dir": way,
+		"rendezvous_id": moon_id,
+		"via_moon_orbit": moon_orbit,   # (the orbit control shows the moon's orbit: its altitude is the offset of the rendezvous point)
+		"burn_note": "Rendezvous with %s on one transfer: burn in %s (%.0f m/s), arrival %s later at the moon's place, second burn %.0f m/s into the circular orbit %s." % [
+				str(moon["name"]), OrbitSolver._span_text(t1 - GameState.time_jd), dv1 * 1000.0, OrbitSolver._span_text(half_days), dv2 * 1000.0,
+				"above" if up else "below"],
+	}
+	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	AeroBraking._use_propulsive_capture(plan)
+	(plan["capture_legs"] as Array)[0]["t_start"] = t2
+	return plan
+
+
+## The angle (radians, -PI to PI) by which the moon is ahead of the point where a ship that burns at t ends its half revolution (t + half_days),
+## in the direction of travel: zero when the transfer meets the moon.
+static func _direct_gap(segment: Dictionary, moon_id: String, way: int, half_days: float, t: float) -> float:
+	var theta_end := Kepler.position_at(segment, t).angle() + float(way) * PI
+	var theta_moon := GameState.body_rel(moon_id, t + half_days).angle()
+	return wrapf(float(way) * (theta_moon - theta_end), -PI, PI)
 
 
 # ---------------------------------------------------------------- from a parking orbit (0.3.29)
@@ -386,8 +655,6 @@ static func departure_window_days(origin_id: String, target_id: String) -> float
 ## True for the routes from a parking orbit that this planner makes (not the pairs TransferSolver.plan makes itself): from a planet to the
 ## Moon (Mars to Moon) and from the Moon to the other planet (Moon to Mars). The ship waits in its orbit for the launch window.
 static func parked_ok(origin_id: String, target_id: String) -> bool:
-	if not UserSettings.flag("new_transfers"):
-		return false   # (0.3.32: the propellant kept back for stage 2 of a route to Phobos or Deimos no longer switches the new planner off)
 	if TransferSolver.supported(origin_id, target_id):
 		return false
 	var kind := case_for(origin_id, target_id)
@@ -397,7 +664,7 @@ static func parked_ok(origin_id: String, target_id: String) -> bool:
 ## (0.3.30) True for an orbit change round the body the ship is parked at (the target is the body itself): planned from the state of the
 ## ship by OrbitSolver, in place of MissionPlanner._plan_orbit_change.
 static func parked_here_ok(origin_id: String, target_id: String) -> bool:
-	return origin_id == target_id and UserSettings.flag("new_transfers")
+	return origin_id == target_id
 
 
 ## (0.3.30) The orbit change at the body the ship is parked at, not before t_start: the target orbit is the stored one (the present orbit
@@ -450,6 +717,12 @@ static func plan_parked_here(body_id: String, segment: Dictionary, t_start: floa
 				keep[key] = plan[key].duplicate(true) if plan[key] is Dictionary else plan[key]
 			plan["orbit_variants"] = {"propulsive": keep, "aero": AeroBraking.orbit_aero_variant(inputs, h_mid), "aero_inputs": inputs}
 			AeroBraking.setup_plan(plan)
+			# (0.3.39) A new orbit at the body the ship is already at: aerobraking is not suggested by itself (only when the ship comes
+			# from elsewhere); the mode "auto" leaves it off, and the player can switch it on.
+			var aero_plan: Dictionary = plan["aero"]
+			if str(AeroBraking.request.get("mode", "auto")) in ["auto", "off"] and bool(aero_plan["available"]) and bool(aero_plan["enabled"]):
+				AeroBraking.apply(plan, false, int(aero_plan["n"]), float(aero_plan["h_km"]), true)
+				plan["aero"]["message"] = "Aerobraking is off for a new orbit round the body the ship is at. You can switch it on."
 	return plan
 
 
@@ -496,7 +769,7 @@ static func plan_parked(target_id: String, t_start: float, target_orbit: Diction
 	if not TARGETS.has(target_id) or not parked_ok(origin, target_id):
 		return {"fallback": true}
 	var target: Dictionary = GameState.bodies[target_id]
-	var orbit := MissionPlanner.default_target_orbit(target_id)
+	var orbit := default_target_orbit(target_id)
 	orbit.merge(target_orbit, true)
 	var rp_t := float(target["radius_km"]) + float(orbit["rp_alt_km"])
 	var tofs: Array = []

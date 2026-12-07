@@ -22,6 +22,7 @@ static var _last_approach_diag := ""
 const APPROACH_MAX_MISS_KM := 1.0e6
 const ROUTE_FADE_LENGTHS := 6.0  # the jump at escape / insertion fades out over this many times its size
 const DEFAULT_SHIELD_CM := 15.0
+const HULL_HEAT_MJ_M2 := 15.0   # (0.3.42) the heat the bare hull of a ship takes before it is destroyed: that of 1 cm of heat shield (AeroBraking.SHIELD_MJ_PER_M2_CM)
 const AERO_WARP_INDEX := 1   # time flow drops to this (1 min/s) when the ship reaches the upper atmosphere
 const WARP_STEPS := [1.0 / 86400.0, 1.0 / 1440.0, 1.0 / 24.0, 1.0, 10.0, 100.0, 1000.0]  # game days per real second
 const WARP_LABELS := ["real time", "1 min/s", "1 h/s", "1 day/s", "10 days/s", "100 days/s", "1000 days/s"]
@@ -63,6 +64,7 @@ static var route_draft: Dictionary = {}   # (0.3.18) the planner is open, the ro
 ## The target orbit the player chose for each destination body: {rp_alt_km, ra_alt_km, offset_deg}.
 static var target_orbits: Dictionary = {}
 static var message := ""
+static var abort_pending_t := -1.0   # (0.3.37) an abort waits for the next burn: the time the ship leaves its plan (-1: none)
 static var ship_lost := false   # true once the ship has been lost: the screen draws no ship and no course
 static var lost_event: Dictionary = {}   # {text, burn}: set when the ship is lost; the screen shows it and clears it
 static var ship_name := "Ship"
@@ -162,6 +164,7 @@ static func reset_mission() -> void:
 	ship_health = 1.0
 	lost_event = {}
 	ship_lost = false
+	abort_pending_t = -1.0
 	budget_eur = start_budget_eur
 	facilities = {}
 	for entry in start_facilities:
@@ -204,16 +207,6 @@ static func has_hard_surface(body_id: String) -> bool:
 ## Gravity at the surface of a body (m/s2).
 static func surface_gravity_ms2(body_id: String) -> float:
 	return ShipCalc.surface_gravity_ms2(float(bodies[body_id]["gm_km3_s2"]), float(bodies[body_id]["radius_km"]))
-
-
-## Whether the ship can lift off from the surface of a body: its first stage must give a thrust-to-weight ratio of at least
-## ShipCalc.LIFTOFF_MIN_TWR there, at the ship's mass with the propellant it has now. (Nothing in the game departs from a
-## surface yet; the mission planner will use this when it does.)
-static func can_lift_off(body_id: String) -> bool:
-	if not has_hard_surface(body_id):
-		return false
-	var mass := dry_mass_kg() + maxf(ship_fuel_kg, 0.0)
-	return ShipCalc.liftoff_twr(ship_thrust_kn, mass, surface_gravity_ms2(body_id)) >= ShipCalc.LIFTOFF_MIN_TWR
 
 
 ## The mass of the ship without propellant: the empty ship plus the cargo it carries. This is the mass the
@@ -349,10 +342,14 @@ static func advance(delta: float) -> void:
 				warp_index = 0 if stop_to_real else AERO_WARP_INDEX
 				step = delta * float(WARP_STEPS[warp_index])
 		var lost_at := _loss_time()
-		if lost_at > 0.0 and time_jd + step >= lost_at:
+		if abort_pending_t > 0.0 and time_jd + step >= abort_pending_t and (lost_at < 0.0 or abort_pending_t <= lost_at):
+			time_jd = maxf(time_jd, abort_pending_t)   # stop exactly where the cancelled burn would start
+		elif lost_at > 0.0 and time_jd + step >= lost_at:
 			time_jd = maxf(time_jd, lost_at)   # stop exactly where the ship blows up
 		else:
 			time_jd += step
+	if abort_pending_t > 0.0 and time_jd >= abort_pending_t:
+		_finish_abort()
 	update_ship_context(time_jd)
 	_decay_orbit()
 	var running := running_plan()
@@ -494,7 +491,7 @@ static func running_plan() -> Dictionary:
 ## Whether the rest of the running mission can be aborted (0.2.24): the departure burn is done and the plan has not ended, and the
 ## ship is not in the middle of a burn or an aerobraking pass.
 static func can_abort_mission() -> bool:
-	if ship_lost:
+	if ship_lost or abort_pending_t > 0.0:
 		return false
 	var running := running_plan()
 	if running.is_empty() or not bool(running.get("committed", false)) or not bool(running.get("departure_done", false)):
@@ -504,36 +501,59 @@ static func can_abort_mission() -> bool:
 	for window: Dictionary in manoeuvre_windows():
 		if time_jd >= float(window["t0"]) - float(window["lead"]) and time_jd <= float(window["t1"]):
 			return false
-	return true
+	return _next_burn_start() > 0.0   # (with no burn left in the plan there is nothing to cancel)
 
 
-## Aborts the rest of the running mission (0.2.24): the later legs (the rest of a transfer's capture, the next burns of an orbit change)
-## and the plan are dropped, and the ship stays on the orbit or course it is on now. The propellant used so far stays used; the
-## burns that were still to come cost nothing. The course of the leg no longer bends into the capture orbit.
+## (0.3.37) When the ship starts turning for the next BURN of the running plan (not an aerobraking pass; the invisible corrections
+## of the solver have no window and are not burns), or -1.
+static func _next_burn_start() -> float:
+	var best := -1.0
+	for window: Dictionary in manoeuvre_windows():
+		if bool(window.get("is_pass", false)):
+			continue
+		var start := float(window["t0"]) - float(window["lead"])
+		if start > time_jd and (best < 0.0 or start < best):
+			best = start
+	return best
+
+
+## Aborts the rest of the running mission (0.2.24, changed in 0.3.37 after Jon's test): the plan is flown as planned (the aerobraking
+## passes, the invisible corrections) up to the START OF ITS NEXT BURN; the burn and everything after it are cancelled, and from
+## there the ship flies on in free fall (`_finish_abort`). Cancelling at once and flying on from the present state lost the
+## aerobraking of the plan (the ship dived too deep and blew up).
 static func abort_mission() -> void:
 	var running := running_plan()
 	if running.is_empty():
 		return
+	var burn_start := _next_burn_start()
+	if burn_start < 0.0:
+		return
 	_burn_fuel_gradually(running)
-	var index := leg_index_at(time_jd)
-	var kept: Array = legs.slice(0, index + 1)
-	var current: Dictionary = (kept[index] as Dictionary).duplicate()
-	for key in ["to_hyp", "to_mirror", "to_body", "to_ref", "to_offset"]:
-		current.erase(key)   # (the approach to the capture orbit does not happen)
-	kept[index] = current
-	legs = kept
+	var index := leg_index_at(burn_start)
+	legs = legs.slice(0, index + 1)   # (the burn and the later legs of the plan are gone; the plan itself stays until the burn)
+	abort_pending_t = burn_start
+	message = "Abort accepted. The ship flies the plan as planned (also the aerobraking) up to its next burn, which is cancelled; from there it flies on in free fall."
+
+
+## Completes an abort at the start of the cancelled burn (0.3.37): the plan ends, the ship flies on from its state at that time under
+## the gravity of the bodies it meets (Trajectory; a hyperbola round a planet it passes, the orbit it is captured in, the course
+## after it leaves, or a crash).
+static func _finish_abort() -> void:
+	var t := abort_pending_t
+	abort_pending_t = -1.0
+	var running := running_plan()
+	if not running.is_empty():
+		_burn_fuel_gradually(running)
+	# (the state as the map shows it, before the plan is dropped: see Trajectory.ship_state_shown)
+	var free_legs := Trajectory.free_flight_legs(t, true)
 	plan = {}
 	saved_plan = {}
 	route_draft = {}
-	message = "Mission aborted. The ship stays on its present %s; the rest of the plan is cancelled. Plan a new course when you want to." % ("course" if str(current["kind"]) == "transfer" else "orbit")
-	# (0.3.2, B-061 part 2) The ship flies on from its present state under the gravity of the bodies it meets (Trajectory): where
-	# that is not the course of its old leg (it is in the space of another body already, or meets one within 400 days), the
-	# legs from now on are made from that flight (a hyperbola round a planet it passes, the orbit it is captured in, the course
-	# after it leaves, or a crash).
-	var free_legs := Trajectory.free_flight_legs(time_jd)
+	message = "Mission aborted. The ship stays on its present course; the cancelled burn does not happen. Plan a new course when you want to."
 	if not free_legs.is_empty():
+		legs = legs.slice(0, leg_index_at(t) + 1)
 		legs.append_array(free_legs)
-		message = "Mission aborted. The ship flies on from its present state, pulled by the bodies it passes; the rest of the plan is cancelled. Plan a new course when you want to."
+		message = "Mission aborted. The ship flies on from its state at the cancelled burn, pulled by the bodies it passes. Plan a new course when you want to."
 
 
 ## The body the ship is flying around or orbiting (the parent of its current leg).
@@ -714,7 +734,9 @@ static func aerobraking_damage(heat: float, peak_g: float) -> float:
 	var left := shield_left_mj_m2()
 	var excess_heat := 0.0
 	if heat > left:
-		excess_heat = 1.0 if left <= 0.0 else heat / left - 1.0
+		# (0.3.42) With no shield left the hull takes the heat: a load of HULL_HEAT_MJ_M2 or more destroys the ship, a smaller one damages it in
+		# proportion (a few light passes high up are survivable). Before, any heat destroyed it.
+		excess_heat = minf(heat / HULL_HEAT_MJ_M2, 1.0) if left <= 0.0 else heat / left - 1.0
 	var excess_g := maxf(peak_g / AeroBraking.G_LIMIT - 1.0, 0.0)
 	return excess_heat + excess_g
 
@@ -847,13 +869,9 @@ static func ship_in_transit() -> bool:
 	return legs[leg_index_at(time_jd)]["kind"] != "orbit"
 
 
-## The mission planner is offered in a system that contains a ship that can launch: the ship is in
-## orbit around the body in view, or a plan is waiting.
-static func planner_available(focus_id: String) -> bool:
-	var body := ship_body()
-	if body == "":
-		return str(legs[leg_index_at(time_jd)]["kind"]) in ["transfer", "aero"]   # a course change can be planned in flight (also on the legs of a capture)
-	return body == focus_id or bodies[body]["parent"] == focus_id or not plan.is_empty() or not route_draft.is_empty()
+## The mission planner is always offered (0.3.36): parked at any body, whatever the map is looking at, and in flight on every kind of leg.
+static func planner_available(_focus_id: String) -> bool:
+	return true
 
 
 ## Whether the Ship design item in the menu bar can be used: always (B-052, 0.2.20), the designer can be opened at any time. Whether the
@@ -1075,22 +1093,6 @@ static func _body_rel_xy(id: String, jd: float) -> Array:
 ## a + factor * b for [x, y] pairs of 64-bit floats.
 static func _add_xy(a: Array, b: Array, factor: float) -> Array:
 	return [float(a[0]) + factor * float(b[0]), float(a[1]) + factor * float(b[1])]
-
-
-## The natural direction of the periapsis (degrees, in the frame of the target body's parent) of a capture at
-## the target: the ship comes in along its real path and passes the target on the side where it sweeps round it
-## counter-clockwise, the direction of the body's rotation. The angle between the incoming direction and the
-## periapsis follows from the hyperbola with periapsis radius rp and the energy of the arrival (km2/s2).
-## segment is the transfer orbit (in the frame of the target's parent), t_arr the arrival time.
-## direction -1: the ship passes on the other side and sweeps round the target clockwise (the mirror image).
-static func natural_capture_axis_deg(segment: Dictionary, target_id: String, t_arr: float, rp: float, gm: float, energy: float, direction := 1) -> float:
-	var h := 0.1   # days
-	var before := _transfer_rel_target_xy(segment, target_id, t_arr - h)
-	var after := _transfer_rel_target_xy(segment, target_id, t_arr + h)
-	var incoming := atan2(float(after[1]) - float(before[1]), float(after[0]) - float(before[0]))
-	var e := 1.0 + rp * 2.0 * energy / gm
-	var slope := sqrt(maxf(e * e - 1.0, 0.0))
-	return rad_to_deg(incoming - float(direction) * atan2(slope, 1.0))
 
 
 ## Position of the transfer orbit relative to the target body as 64-bit floats [x, y].
@@ -1525,14 +1527,6 @@ static func set_morph_times(a_plan: Dictionary, transfer_leg: Dictionary) -> voi
 			capture_leg["morph_days"] = burn_days(turn_dv if capture_leg.get("axis_turn", false) else maxf(total - turn_dv, 0.0))
 
 
-## While a burn or an aerobraking pass changes the orbit, the orbit to show: periapsis, apoapsis and axis move
-## linearly from the old orbit to the new one. Returns {"parent", "segment"} (a copy of the new segment with
-## the shown shape), or {} when no change is going on.
-static func _morph_visible(i: int) -> bool:
-	# Leaving for another body is not morphed: the route is drawn instead.
-	return float(legs[i].get("morph_days", 0.0)) > 0.0 and not (str(legs[i - 1]["parent"]) != str(legs[i]["parent"]) and legs[i]["kind"] == "transfer")
-
-
 ## The start of the next morph (before jd_end), or -1.
 static func _next_morph_window(jd_end: float) -> Dictionary:
 	var best := {}
@@ -1783,7 +1777,7 @@ static func _axis_turn_orbit(old_segment: Dictionary, new_segment: Dictionary, t
 	var p := Kepler.position_at(new_segment, t_burn)
 	var v_old := (Kepler.position_at(old_segment, t_burn + h) - Kepler.position_at(old_segment, t_burn - h)) / (2.0 * h * 86400.0)
 	var v_new := (Kepler.position_at(new_segment, t_burn + h) - Kepler.position_at(new_segment, t_burn - h)) / (2.0 * h * 86400.0)
-	return CourseChange.state_segment(mu, p, v_old.lerp(v_new, clampf(w, 0.0, 1.0)), t_burn)
+	return state_segment(mu, p, v_old.lerp(v_new, clampf(w, 0.0, 1.0)), t_burn)
 
 
 ## The orbit during a burn between two orbits of the same body of which one may be open: the position is that of the
@@ -2039,3 +2033,41 @@ static func _next_context_entry(jd_end: float) -> float:
 static func ship_abs(jd: float) -> Vector2:
 	var leg: Dictionary = legs[leg_index_at(jd)]
 	return body_abs(str(leg["parent"]), jd) + Kepler.position_at(leg["segment"], jd)
+
+
+## Orbit segment (same format as the body data) of the ellipse through position r with velocity v at epoch_jd,
+## or {} if it is not an ellipse. A clockwise ellipse (r.cross(v) below zero) is the mirror image of a counter-clockwise one:
+## it is worked out for the mirrored state and then mirrored back (the axis and the mean anomaly change sign, and so does the
+## mean motion, which is how a clockwise segment is stored; see Kepler.direction).
+static func state_segment(mu: float, r: Vector2, v: Vector2, epoch_jd: float) -> Dictionary:
+	if r.cross(v) < 0.0:
+		var mirrored := state_segment(mu, Vector2(r.x, -r.y), Vector2(v.x, -v.y), epoch_jd)
+		if mirrored.is_empty():
+			return {}
+		mirrored["argument_of_periapsis_deg"] = -float(mirrored["argument_of_periapsis_deg"])
+		mirrored["mean_anomaly_deg"] = -float(mirrored["mean_anomaly_deg"])
+		mirrored["mean_motion_deg_per_day"] = -float(mirrored["mean_motion_deg_per_day"])
+		return mirrored
+	var rm := r.length()
+	var vm2 := v.length_squared()
+	var energy := 0.5 * vm2 - mu / rm
+	if energy >= 0.0 or r.cross(v) <= 0.0:
+		return {}
+	var a := -mu / (2.0 * energy)
+	var ecc_vector := (r * (vm2 - mu / rm) - v * r.dot(v)) / mu
+	var e := ecc_vector.length()
+	if e >= 0.999:
+		return {}
+	var omega := ecc_vector.angle() if e > 1.0e-9 else r.angle()
+	var nu := wrapf(r.angle() - omega, -PI, PI)
+	var ecc_anomaly := 2.0 * atan2(sqrt(1.0 - e) * sin(0.5 * nu), sqrt(1.0 + e) * cos(0.5 * nu))
+	var mean_anomaly := ecc_anomaly - e * sin(ecc_anomaly)
+	return {
+		"epoch_jd": epoch_jd,
+		"semi_major_axis_km": a,
+		"eccentricity": e,
+		"longitude_of_ascending_node_deg": 0.0,
+		"argument_of_periapsis_deg": rad_to_deg(omega),
+		"mean_anomaly_deg": rad_to_deg(mean_anomaly),
+		"mean_motion_deg_per_day": TransferPlanner.mean_motion_deg_per_day(mu, a),
+	}

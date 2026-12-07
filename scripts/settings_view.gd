@@ -78,7 +78,6 @@ func _ready() -> void:
 			"Phones and tablets only.")
 	_add_choice(rows, "frame_cap", "Frame rate limit", [[30.0, "30 fps"], [60.0, "60 fps"]])
 	_add_check(rows, "show_frame_rate", "Show frame rate", "Adds a line with the current frames per second to the text at the top of the orbit map.")
-	_add_check(rows, "new_transfers", "New solver for Earth, Moon and Mars (test)", "Versions 0.3.4 and 0.3.5: transfers between Earth and the Moon and between Earth and Mars are planned from the state of the ship with the new solver. Switch it off to plan them with the old planner (which can aerobrake at Earth and Mars).")
 	_add_check(rows, "show_new_course", "Show the new course (test)", "Version 0.3.1: draws the course of the new trajectory calculation as a thin orange line next to the old lines, for comparison. It changes nothing in the game.")
 	_add_check(rows, "camera_blocks_center", "Front Camera Blocks Center of Screen",
 			"Keeps a gap of at least 80 pixels between the time buttons (left) and the screen buttons (right) at the top, where the front camera of some phones sits. Off: the gap can shrink to nothing. Takes effect when the map or another screen is opened again.")

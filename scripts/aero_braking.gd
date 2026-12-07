@@ -389,11 +389,12 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 	_use_propulsive_capture(plan)
 	if not (target.get("atmosphere") is Dictionary):
 		return
-	if GameState.ship_shield_cm <= 0.0:
-		aero["message"] = "No heat shield: aerobraking is not possible."
-		return
+	# (0.3.42) A ship without a heat shield can still aerobrake (an emergency to save propellant): it is off by default and the plan warns
+	# about the damage. Nothing is suggested (the shield left is 0), so the capture is propulsive until the player switches it on.
 	var atmosphere: Dictionary = target["atmosphere"]
 	var area := GameState.ship_shield_area_m2
+	if area <= 0.0:
+		area = area_for_mass(GameState.ship_mass_after_departure(0.0))   # (the frontal area of a ship that has no shield design)
 	# The numbers of the aerobraking variant (an orbit change has its own departure and arrival for it), else the plan's own.
 	var work := plan
 	if plan.has("orbit_variants"):
@@ -431,6 +432,8 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		aero["h_km"] = maxf(find_altitude(ctx, 1, SEARCH_DT), float(aero["h_min_km"]))
 		center_band(aero, float(aero["h_km"]))
 		aero["message"] = "The shield cannot take the heat of aerobraking with the safe margin the planner keeps (%.0f%% of the remaining shield in reserve), so the capture is propulsive. You can still switch aerobraking on." % ((1.0 - HEAT_MARGIN) * 100.0)
+		if GameState.ship_shield_cm <= 0.0:
+			aero["message"] = "The ship has no heat shield, so the capture is propulsive. You can still switch aerobraking on in an emergency: the ship will be damaged, and the plan shows how much (a few light passes high in the atmosphere damage it least)."
 		aero["off_reason"] = aero["message"]
 		return
 	var propulsive_dv := float(plan["dv_capture"]) + axis_turn_dv(plan)   # (the propulsive capture; the plan itself may be a fly-by without it)

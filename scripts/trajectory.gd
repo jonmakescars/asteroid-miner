@@ -307,6 +307,28 @@ static func ship_state(jd: float) -> Dictionary:
 	return settle(state)
 
 
+## The state of the ship as the map SHOWS it (0.3.36): a transfer leg is bent into the hyperbola round the body it leaves or reaches
+## (from_hyp, to_hyp, the offsets), and ship_state gives only the bare course of the leg. Inside the sphere of influence of such a
+## body the shown position and its velocity (a central difference over one minute) are the state. Elsewhere ship_state.
+static func ship_state_shown(jd: float) -> Dictionary:
+	var leg: Dictionary = GameState.legs[GameState.leg_index_at(jd)]
+	if str(leg["kind"]) == "transfer":
+		for key in ["to_body", "from_body"]:
+			var body := str(leg.get(key, ""))
+			if body == "" or not GameState.bodies.has(body):
+				continue
+			var soi := soi_of(body)
+			var here: Vector2 = GameState.ship_rel(body, jd)
+			if is_inf(soi) or soi <= 0.0 or here.length() >= soi:
+				continue
+			var h := 1.0 / 1440.0
+			var a: Vector2 = GameState.ship_rel(body, jd - h)
+			var b: Vector2 = GameState.ship_rel(body, jd + h)
+			var k := 1.0 / (2.0 * h * DAY_S)
+			return {"frame": body, "t": jd, "r": [here.x, here.y], "v": [(b.x - a.x) * k, (b.y - a.y) * k]}
+	return ship_state(jd)
+
+
 ## Moves a state into the space of the child body whose sphere of influence it lies inside (repeatedly), or out of the space
 ## of its own frame body when it lies outside that sphere.
 static func settle(state: Dictionary) -> Dictionary:
@@ -535,10 +557,11 @@ static func segment_from_state(state: Dictionary) -> Dictionary:
 
 ## The legs of a ship that flies on from its present state with no more burns, as the game keeps them (GameState.legs): one
 ## leg for each stretch in the space of one body. Returns [] when the old leg of the ship already is that course (it stays in
-## the space it is in and meets no other body within FLIGHT_DAYS), so nothing needs to change.
-static func free_flight_legs(jd: float) -> Array:
+## the space it is in and meets no other body within FLIGHT_DAYS), so nothing needs to change. With force the legs are always made
+## from the present state (0.3.36: an abort, where the old leg's course is bent into the capture and is not the course flown).
+static func free_flight_legs(jd: float, force: bool = false) -> Array:
 	var old_parent := str(GameState.legs[GameState.leg_index_at(jd)]["parent"])
-	var start := ship_state(jd)
+	var start := ship_state_shown(jd) if force else ship_state(jd)
 	var job := Job.new(start, jd + FLIGHT_DAYS)
 	var guard := 0
 	while not job.finished and guard < 4000:
@@ -546,7 +569,7 @@ static func free_flight_legs(jd: float) -> Array:
 		guard += 1
 	if job.segments.is_empty():
 		return []
-	if str(start["frame"]) == old_parent and job.events.is_empty():
+	if not force and str(start["frame"]) == old_parent and job.events.is_empty():
 		return []
 	var out: Array = []
 	for segment: Dictionary in job.segments:
