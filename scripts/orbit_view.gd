@@ -1099,10 +1099,21 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		GameState.saved_plan = plan
 	if GameState.saved_plan.is_empty():
 		legs = [parked]
+	var from_parked := FlightPlanner.parked_ok(str(parked["parent"]), target_id)   # (0.3.29) Mars to the Moon, the Moon to Mars: FlightPlanner.plan_parked
 	var work := func() -> Dictionary:
-		return _plan_with_delay(func(start: float, fixed: float, quick: bool) -> Dictionary:
+		var make_parked := func(start: float, fixed: float, quick: bool) -> Dictionary:
+			if FlightPlanner.parked_here_ok(str(parked["parent"]), target_id):   # (0.3.30) an orbit change at the body the ship is parked at
+				var here := FlightPlanner.plan_parked_here(target_id, parked["segment"], start, GameState.target_orbits.get(target_id, {}))
+				if not here.has("error"):
+					return here
+			if from_parked:
+				var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
+					return FlightPlanner.plan_parked(target_id, start, GameState.target_orbits.get(target_id, {})))
+				if not fresh.has("fallback"):
+					return fresh
 			return MissionPlanner.make_plan(str(parked["parent"]), parked["segment"], target_id,
-					start, GameState.target_orbits.get(target_id, {}), fixed, quick))
+					start, GameState.target_orbits.get(target_id, {}), fixed, quick)
+		return _plan_with_delay(make_parked)
 	if _plan_in_thread(parked, target_id) and _start_plan_thread(work, aero_was_off, on_done):
 		return
 	_apply_plan_result(work.call(), aero_was_off)
@@ -1116,7 +1127,7 @@ func _plan_in_thread(parked: Dictionary, target_id: String) -> bool:
 	if not PLAN_IN_THREAD or not UserSettings.flag("new_transfers") or AeroBraking.reserve_kms > 0.0:
 		return false
 	var origin_id := str(parked["parent"])
-	return origin_id != target_id and TransferSolver.supported(origin_id, target_id)
+	return FlightPlanner.rendezvous_ok(target_id) or FlightPlanner.parked_here_ok(origin_id, target_id) or (origin_id != target_id and (TransferSolver.supported(origin_id, target_id) or FlightPlanner.parked_ok(origin_id, target_id)))
 
 
 ## (0.3.17) Starts the calculation on a thread: the game time stops, an overlay with a rotating arc and "Calculating Course." takes the
@@ -1750,6 +1761,11 @@ func _via_moon_line() -> String:
 			GameState.thousands(UnitFormat.length(float(plan["rp_t"]) - host_radius)),
 			GameState.thousands(UnitFormat.length(float(plan["ra_t"]) - host_radius)), UnitFormat.length_unit()]
 	var follow: Dictionary = plan.get("follow_up", {})
+	if not follow.is_empty() and follow.has("rendezvous_id"):
+		return text + ". Stage 2 (starts by itself): phasing to meet %s, first burn %s (in %s, %.2f %s), second burn %s (%.2f %s). Whole route: %.2f %s." % [
+				moon_name, GameState.date_text(float(follow["t_dep"])), _span_text(float(follow["t_dep"]) - time_jd),
+				UnitFormat.speed_kms(float(follow["dv_departure"])), unit, GameState.date_text(float(follow["t_arr"])),
+				UnitFormat.speed_kms(float(follow["dv_arrival"])), unit, UnitFormat.speed_kms(_route_dv_total()), unit]
 	if not follow.is_empty():
 		return text + ". Stage 2 (starts by itself): %s to %s, departure %s (in %s), burn %.2f %s, arrival %s, capture %.2f %s into your orbit round %s. Whole route: %.2f %s." % [
 				plan["target_name"], moon_name, GameState.date_text(float(follow["t_dep"])), _span_text(float(follow["t_dep"]) - time_jd),

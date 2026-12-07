@@ -326,6 +326,11 @@ static func make_plan(origin_id: String, orbit_segment: Dictionary, target_id: S
 ## there (the usual planet-to-moon plan).
 static func _plan_via_planet(origin_id: String, orbit_segment: Dictionary, moon_id: String, t_start: float,
 		target_orbit: Dictionary, fixed_departure: float, quick: bool) -> Dictionary:
+	if FlightPlanner.rendezvous_ok(moon_id):
+		# (0.3.32) Phobos and Deimos: a rendezvous planned by the new planner (stage 1 into a circular orbit round the planet, stage 2 the phasing)
+		var route := FlightPlanner.plan_rendezvous_route(origin_id, orbit_segment, moon_id, t_start, target_orbit)
+		if not route.has("fallback"):
+			return route
 	var bodies := GameState.bodies
 	var moon: Dictionary = bodies[moon_id]
 	var host_id := str(moon["parent"])
@@ -391,7 +396,11 @@ static func update_follow_up(plan: Dictionary) -> void:
 		return
 	var parked: Dictionary = captures[captures.size() - 1]
 	var t_free := float(parked["t_start"])
-	var follow := make_plan(str(plan["target_id"]), parked["segment"], str(plan["via_moon_id"]), t_free, plan["via_moon_orbit"], -1.0, false)
+	var follow: Dictionary
+	if FlightPlanner.rendezvous_ok(str(plan["via_moon_id"])):
+		follow = FlightPlanner.plan_rendezvous(str(plan["target_id"]), str(plan["via_moon_id"]), parked["segment"], t_free)   # (0.3.32) the phasing of a rendezvous
+	else:
+		follow = make_plan(str(plan["target_id"]), parked["segment"], str(plan["via_moon_id"]), t_free, plan["via_moon_orbit"], -1.0, false)
 	if follow.has("error"):
 		plan["follow_up_error"] = str(follow["error"])
 		return
