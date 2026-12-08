@@ -994,7 +994,6 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 		"rp_t": rp_t,
 		"ra_t": ra_t,
 		"offset_deg": float(orbit.get("offset_deg", 0.0)),
-		"aimable": false,
 		"dv_circularize": 0.0,
 		"arrival_energy": energy,
 		"capture_phase_deg": float(final_segment["argument_of_periapsis_deg"]),

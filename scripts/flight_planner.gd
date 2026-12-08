@@ -107,6 +107,33 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 		TransferSolver.aero_aim_rp = -1.0   # (an orbit change round the body the ship is at has no aerobraking in the new planner yet)
 	TransferSolver._log("in-flight plan to %s from the state in the space of %s at t=%.4f: r %.1f km, v %.5f km/s; target orbit rp %.1f km, ra %.1f km" % [
 			target_id, frame, t_burn, Trajectory._len(state["r"]), Trajectory._len(state["v"]), rp_t, ra_t])
+	var result := _dispatch_course(kind, state, target_id, orbit, aim_rp, rp_t, ra_t, sgn, side)
+	# (0.3.45) The capture at the periapsis leaves a large turn of the axis (the case of a clockwise orbit round a planet the ship comes to from
+	# the other side): the course aimed at the apoapsis of the target orbit is planned too, and the cheaper of the two is kept.
+	if kind != "here" and TransferSolver.aero_aim_rp <= 0.0 and _worth_apoapsis_capture(result):
+		TransferSolver.capture_at_apoapsis = true
+		var alternative := _dispatch_course(kind, state, target_id, orbit, ra_t, rp_t, ra_t, sgn, side)
+		TransferSolver.capture_at_apoapsis = false
+		if alternative.has("error") or alternative.has("fallback") or not bool(alternative.get("new_solver", false)):
+			print("[FlightPlanner] the capture at the apoapsis could not be planned: ", str(alternative.get("error", "no plan")))
+		else:
+			if _alternative_wins(result, alternative):
+				result = alternative
+	if result.has("error") or result.has("fallback"):
+		return result
+	if parked:
+		return result   # (0.3.29) a plan from a parking orbit: the burn note and the legs are those of the transfer, not of a course change
+	result["midflight"] = true
+	if not result.has("burn_note") or not bool(result.get("orbit_change", false)):
+		result["burn_note"] = "Course change: burn in %s, arrival (periapsis at %s) %s, flight %s." % [
+				OrbitSolver._span_text(float(result["t_dep"]) - GameState.time_jd), str(target["name"]),
+				GameState.date_text(float(result["t_arr"])), OrbitSolver._span_text(float(result["t_arr"]) - float(result["t_dep"]))]
+	return result
+
+
+## (0.3.45) The plan of the case kind (see case_for) with the arrival aimed at the radius aim_rp (rp_t, the periapsis of the target orbit, or
+## the radius of the aerobraking passes, or with TransferSolver.capture_at_apoapsis its apoapsis).
+static func _dispatch_course(kind: String, state: Dictionary, target_id: String, orbit: Dictionary, aim_rp: float, rp_t: float, ra_t: float, sgn: float, side: float) -> Dictionary:
 	var result := {}
 	match kind:
 		"here":
@@ -120,15 +147,6 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 			result = _plan_up(state, target_id, orbit, aim_rp, ra_t, sgn)
 		_:
 			result = _plan_from_space_of(state, target_id, orbit, aim_rp, ra_t, sgn, side)   # sibling and moon_out
-	if result.has("error") or result.has("fallback"):
-		return result
-	if parked:
-		return result   # (0.3.29) a plan from a parking orbit: the burn note and the legs are those of the transfer, not of a course change
-	result["midflight"] = true
-	if not result.has("burn_note") or not bool(result.get("orbit_change", false)):
-		result["burn_note"] = "Course change: burn in %s, arrival (periapsis at %s) %s, flight %s." % [
-				OrbitSolver._span_text(float(result["t_dep"]) - GameState.time_jd), str(target["name"]),
-				GameState.date_text(float(result["t_arr"])), OrbitSolver._span_text(float(result["t_arr"]) - float(result["t_dep"]))]
 	return result
 
 
@@ -247,16 +265,42 @@ static func plan_from_parking(origin_id: String, segment: Dictionary, target_id:
 		TransferSolver.capture_at_apoapsis = false
 		if alternative.has("error") or alternative.has("fallback") or not bool(alternative.get("new_solver", false)):
 			return primary
-		var total_primary := float(primary["dv_departure"]) + float(primary["dv_arrival"])
-		var total_alternative := float(alternative["dv_departure"]) + float(alternative["dv_arrival"])
-		print("[FlightPlanner] capture at the periapsis %.0f m/s, at the apoapsis %.0f m/s" % [total_primary * 1000.0, total_alternative * 1000.0])
-		return alternative if total_alternative < total_primary - 0.001 else primary
+		return alternative if _alternative_wins(primary, alternative) else primary
 	if parked_ok(origin_id, target_id):
 		var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
 			return plan_parked(target_id, t_start, target_orbit))
 		if not fresh.has("fallback"):
 			return fresh
 	return {"error": "No route from %s to %s is planned yet." % [str(GameState.bodies[origin_id]["name"]), str(GameState.bodies[target_id]["name"])]}
+
+
+## (0.3.47) True where the plan aimed at the apoapsis (alternative) is the better one. Two plans are a tie when their total delta v
+## (departure plus arrival) differs by less than the smaller of TIE_DV (km/s) and TIE_FRACTION of the dearer plan. In a tie the plan with the
+## smaller turn of the axis (the burn that rotates the ellipse, AeroBraking.axis_turn_dv) wins (Jon: that is the more natural plan); if the turns
+## are equal too, the plan that arrives earlier wins. Outside a tie the cheaper plan wins. Prints both totals and what decided.
+const TIE_DV := 0.1
+const TIE_FRACTION := 0.02
+static func _alternative_wins(primary: Dictionary, alternative: Dictionary) -> bool:
+	var total_primary := float(primary["dv_departure"]) + float(primary["dv_arrival"])
+	var total_alternative := float(alternative["dv_departure"]) + float(alternative["dv_arrival"])
+	var margin := minf(TIE_DV, TIE_FRACTION * maxf(total_primary, total_alternative))
+	var wins := false
+	var why := ""
+	if absf(total_alternative - total_primary) >= margin:
+		wins = total_alternative < total_primary
+		why = "less delta v"
+	else:
+		var turn_primary := AeroBraking.axis_turn_dv(primary)
+		var turn_alternative := AeroBraking.axis_turn_dv(alternative)
+		if absf(turn_alternative - turn_primary) > 0.001:
+			wins = turn_alternative < turn_primary
+			why = "a tie in delta v (within %.0f m/s), the smaller turn of the axis (%.0f m/s against %.0f m/s)" % [margin * 1000.0, minf(turn_alternative, turn_primary) * 1000.0, maxf(turn_alternative, turn_primary) * 1000.0]
+		else:
+			wins = float(alternative.get("t_arr", 0.0)) < float(primary.get("t_arr", 0.0)) - 0.01
+			why = "a tie in delta v and in the turn of the axis, the earlier arrival"
+	print("[FlightPlanner] capture at the periapsis %.0f m/s, at the apoapsis %.0f m/s: %s (%s)" % [
+			total_primary * 1000.0, total_alternative * 1000.0, "apoapsis" if wins else "periapsis", why])
+	return wins
 
 
 ## (0.3.45) True where a plan of the new solver ends in a propulsive capture at the periapsis of a non-circular target orbit that still needs a
@@ -421,7 +465,6 @@ static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionar
 		"rp_t": a,
 		"ra_t": a + OrbitControl.EPS,
 		"offset_deg": 0.0,
-		"aimable": false,
 		"dv_circularize": 0.0,
 		"arrival_energy": -gm / (2.0 * a_ph),
 		"capture_phase_deg": rad_to_deg(theta_s),   # (a circular orbit has no axis: the ship is at this angle when the burn is over)
@@ -617,7 +660,6 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 		"rp_t": r_s,
 		"ra_t": r_s + OrbitControl.EPS,
 		"offset_deg": 0.0,
-		"aimable": false,
 		"dv_circularize": 0.0,
 		"arrival_energy": -gm / (2.0 * a_h),
 		"capture_phase_deg": rad_to_deg(theta2),
@@ -1066,7 +1108,7 @@ static func _plan_in_sun(state: Dictionary, target_id: String, orbit: Dictionary
 				"sgn": sgn, "origin_dir": 1, "mu_t": Trajectory.gm_of(target_id)}
 		var assembled := TransferSolver._assemble(ctx, state, solved, {})
 		if not assembled.has("error"):
-			if TransferSolver.aero_aim_rp <= 0.0:
+			if TransferSolver.aero_aim_rp <= 0.0 and not TransferSolver.capture_at_apoapsis:
 				TransferSolver._warm = {"key": warm_key, "tof_days": tof, "dv": solved["dv"]}
 			return assembled
 	if not warm.is_empty():
@@ -1154,7 +1196,7 @@ static func _plan_from_space_of(state: Dictionary, target_id: String, orbit: Dic
 				"sgn": sgn, "origin_dir": origin_dir, "mu_t": Trajectory.gm_of(target_id)}
 		var assembled := TransferSolver._assemble(ctx, burn_state, solved, sib["correction"])
 		if not assembled.has("error"):
-			if TransferSolver.aero_aim_rp <= 0.0:
+			if TransferSolver.aero_aim_rp <= 0.0 and not TransferSolver.capture_at_apoapsis:
 				TransferSolver._warm = {"key": warm_key, "tof_days": tof, "burn_state": burn_state, "dv": solved["dv"]}
 			return assembled
 		last_error = str(assembled["error"])

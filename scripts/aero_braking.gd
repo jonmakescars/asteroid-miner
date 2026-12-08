@@ -14,7 +14,6 @@ extends RefCounted
 
 const SHIP_DENSITY_KG_M3 := 300.0        # average density, to get a ship's size from its mass
 const DRAG_COEFFICIENT := 1.5
-const AIM_RANGE_DEG := 20.0              # how far the arrival aim point can turn the periapsis for free (a little ahead or behind)
 const SHIELD_KG_PER_M2_CM := 3.0         # shield mass per m2 of area and cm of thickness
 const SHIELD_MJ_PER_M2_CM := 15.0        # heat load a shield can take per cm of thickness
 const G_LIMIT := 10.0                    # peak deceleration limit for cargo-only ships (g)
@@ -573,18 +572,13 @@ static func _axis_gap_deg(plan: Dictionary) -> float:
 	return wrapf(_axis_deg(plan) - float(plan["capture_phase_deg"]), -180.0, 180.0)
 
 
-## The direction of the periapsis of the orbit the ship arrives on (and of the aerobraking passes). When the
-## arrival can be aimed (arriving from outside the sphere of influence) the aim point is shifted a little ahead or
-## behind, which turns the periapsis by up to AIM_RANGE_DEG towards the axis of the target orbit at no cost. A
-## transfer to the central body cannot be aimed: it arrives where it arrives.
+## The direction of the periapsis of the orbit the ship arrives on (and of the aerobraking passes): the axis the arrival ends on
+## (0.3.48: the free aiming of the axis that the old planner had is gone; every plan arrives on its own axis, and the rest is the axis turn).
 static func _arrival_axis(plan: Dictionary) -> float:
-	var phase := float(plan["capture_phase_deg"])
-	if not bool(plan["aimable"]):
-		return phase
-	return phase + clampf(_axis_gap_deg(plan), -AIM_RANGE_DEG, AIM_RANGE_DEG)
+	return float(plan["capture_phase_deg"])
 
 
-## What is left of the angle between the arrival orbit and the target orbit after aiming (degrees, 0 to 180).
+## What is left of the angle between the arrival orbit and the target orbit after the arrival (degrees, 0 to 180).
 static func axis_turn_deg(plan: Dictionary) -> float:
 	return absf(wrapf(_axis_deg(plan) - _arrival_axis(plan), -180.0, 180.0))
 

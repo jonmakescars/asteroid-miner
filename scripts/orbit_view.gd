@@ -1730,7 +1730,7 @@ func _direction_line() -> String:
 		return "Orbit direction: turning the ship round to run %s costs extra delta-v at the apoapsis, where the ship is slowest (included in the burns)." % ("clockwise" if way < 0 else "counter-clockwise")
 	if plan.get("reverse_capture", false):
 		return "Orbit direction: clockwise. The ship climbs to the apoapsis and is turned round there, as part of the capture burn (included). Aerobraking is still possible."
-	if way < 0 and not bool(plan.get("aimable", true)) and str(plan.get("frame", "")) != str(plan["origin_id"]):
+	if way < 0 and str(plan.get("frame", "")) != str(plan["origin_id"]):
 		return "Orbit direction: clockwise. The ship leaves %s the other way round, so the turn-round is part of the departure burn, at the apoapsis of the transfer (included). The capture is a normal one." % GameState.bodies[plan["origin_id"]]["name"]
 	if way != GameState.natural_orbit_dir(str(plan["target_id"])):
 		return "Orbit direction: %s, against the rotation of %s. The ship passes %s on the other side; the cost of the arrival is the same." % [
@@ -2252,6 +2252,16 @@ func _draw_local_route(frame_id: String, centre: Vector2, px_per_km: float) -> v
 				draw_polyline(_route_points(transfer_leg, frame_id, float(plan["t_arr"]), -1.0, radius_km, centre, px_per_km), route_colour, _lw(1.5), true)
 	var captures: Array = plan.get("capture_legs", [])
 	var follow: Dictionary = plan.get("follow_up", {})   # (0.2.18) stage 2 of a route via a planet: its transfer and its orbits are drawn too
+	# (0.3.49) After "Abort mission" the plan stays until the cancelled burn: what comes from that burn on is not flown any more, so its
+	# orbits (the capture orbit, stage 2) are not drawn (they stayed on the map until the ship had passed the moon).
+	var abort_t := GameState.abort_pending_t
+	if abort_t > 0.0:
+		var kept: Array = []
+		for capture_leg in captures:
+			if float(capture_leg.get("t_start", 0.0)) < abort_t - 1e-6:
+				kept.append(capture_leg)
+		captures = kept
+		follow = {}
 	if not follow.is_empty():
 		var follow_segment: Dictionary = follow.get("transfer_segment", {})
 		if str(follow["frame"]) == frame_id and not follow_segment.is_empty() and float(follow_segment.get("semi_major_axis_km", -1.0)) > 0.0:

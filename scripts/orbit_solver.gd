@@ -381,7 +381,6 @@ static func plan_from_state(state: Dictionary, orbit: Dictionary, rp_t: float, r
 		"rp_t": rp_t,
 		"ra_t": ra_t,
 		"offset_deg": float(orbit["offset_deg"]),
-		"aimable": false,
 		"dv_circularize": 0.0,
 		"arrival_energy": -mu / (2.0 * middle_a),
 		"capture_phase_deg": float(final_segment["argument_of_periapsis_deg"]),   # the axis the burns lead to (a turn to the target axis is left over)
