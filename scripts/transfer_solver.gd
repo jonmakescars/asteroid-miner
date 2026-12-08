@@ -69,6 +69,11 @@ static var _t_begin_ms := 0
 static var aero_aim_rp := -1.0
 static var aero_orbit_rp := 0.0
 static var aero_ref_dv := 0.0
+## (0.3.45) true: the arrival is aimed at the apoapsis of the target orbit (the radius given to plan() is ra_t, aero_orbit_rp the periapsis radius of
+## the orbit) and the capture burn at that point is tangential, so the periapsis of the orbit ends up on the far side of the body. FlightPlanner
+## tries it when the capture at the periapsis needs a large turn of the axis (for example a clockwise orbit round a body the ship approaches
+## the other way round), and keeps the cheaper plan. Set and reset by the caller.
+static var capture_at_apoapsis := false
 
 ## (0.3.11) The reason the last measurement or Newton solve gave up (for the log when stage 1 fails).
 ## (0.3.14) The time (Time.get_ticks_msec) after which _solve2 gives up, or 0 for no limit.
@@ -864,7 +869,7 @@ static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String
 		return {"error": "The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"])}
 	var ctx_out := {"origin": origin_id, "target": target_id, "frame": frame, "up": up, "sibling": sibling, "orbit": orbit,
 			"rp_t": rp_t, "ra_t": ra_t, "sgn": sgn, "origin_dir": Kepler.direction(orbit_segment), "mu_t": mu_t}
-	if aero_aim_rp <= 0.0 and not up:
+	if aero_aim_rp <= 0.0 and not up and not capture_at_apoapsis:
 		_warm = {"key": warm_key, "t_dep": t_dep, "tof_days": tof_days, "burn_state": burn_state, "dv": solved["dv"]}
 	return _assemble(ctx_out, burn_state, solved, correction)
 
@@ -925,7 +930,8 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 	var sibling: bool = ctx["sibling"]
 	var orbit: Dictionary = ctx["orbit"]
 	var aero_pass := aero_aim_rp > 0.0   # (0.3.21) the flight ends at the periapsis of the aerobraking passes, not at the target orbit
-	var rp_t: float = aero_orbit_rp if aero_pass else float(ctx["rp_t"])
+	var apo_capture := capture_at_apoapsis and not aero_pass   # (0.3.45) the flight ends at the apoapsis of the target orbit
+	var rp_t: float = aero_orbit_rp if (aero_pass or apo_capture) else float(ctx["rp_t"])
 	var ra_t: float = ctx["ra_t"]
 	var sgn: float = ctx["sgn"]
 	var mu_t: float = ctx["mu_t"]
@@ -964,8 +970,9 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 		dv_capture = Trajectory._len(capture["dv"])
 		final_segment = Trajectory.segment_from_state({"frame": target_id, "t": t_capture, "r": r_p, "v": capture["v_new"]})
 	var energy := float(Trajectory.elements(r_p, v_p, mu_t)["energy"])
-	var burn_text := "Transfer: departure burn %s, arrival (periapsis at %s) %s, flight %s." % [
-			GameState.date_text(t_burn), str(bodies[target_id]["name"]), GameState.date_text(t_capture), OrbitSolver._span_text(t_capture - t_burn)]
+	var burn_text := "Transfer: departure burn %s, arrival (%s at %s) %s, flight %s." % [
+			GameState.date_text(t_burn), "capture at the apoapsis of the orbit" if apo_capture else "periapsis", str(bodies[target_id]["name"]),
+			GameState.date_text(t_capture), OrbitSolver._span_text(t_capture - t_burn)]
 	var result := {
 		"origin_id": origin_id,
 		"target_id": target_id,
@@ -997,6 +1004,7 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 		"orbit_dir": int(sgn),
 		"origin_dir": int(ctx["origin_dir"]),
 		"reverse_capture": false,
+		"capture_at_apoapsis": apo_capture,
 		"aim_miss_km": 0.0,
 		"burn_note": burn_text,
 		"course_correction_ms": 0.0 if correction.is_empty() else 1000.0 * Trajectory._len(correction["dv"]),

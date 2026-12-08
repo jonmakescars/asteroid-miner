@@ -855,79 +855,9 @@ func _plan_with_delay(make_plan: Callable, rough_dv_kms: float = -1.0) -> Dictio
 			break
 		delay = needed
 		result = make_plan.call(time_jd + delay, -1.0, false)
-	return _postpone_for_route(make_plan, result)
-
-
-const ROUTE_SHIFT_STEP_DAYS := 1.0    # a launch that leaves the best window is tried this many days earlier or later ...
-const ROUTE_SHIFT_MAX_DAYS := 30.0    # ... up to this far, before the launch is postponed to a later window
-const ROUTE_SHIFT_DV_MARGIN := 1.05   # a shifted launch may cost this much more than the planned one (if the tanks hold it)
-
-
-## If the route would pass through the sphere of influence of a body on the way (not the origin, the target or what
-## they orbit): first the departure moves a few days earlier or later (the nearest time that clears the body), as long
-## as the ship can still get there with the propellant it has. If that does not work, the launch is postponed to a
-## later window until the way is clear. (Slingshots will be done on purpose later.)
-func _postpone_for_route(make_plan: Callable, result: Dictionary) -> Dictionary:
-	if result.has("error") or GameState.ship_in_transit():
-		return result
-	var parked := GameState.parked_leg()
-	var conflict := GameState.route_conflict(result, parked)
-	if conflict.is_empty():
-		return result
-	var body_name := str(GameState.bodies[str(conflict["body"])]["name"])
-	var original_departure := float(result["t_dep"])
-	var turn := GameState.half_turn_days()
-	var ideal_dv := float(result["dv_departure"]) + float(result["dv_arrival"])   # (the plan at the best window, before any shift)
-	# (0.2.27, B-063) The cost of the delay is compared like with like: the same solver (a fixed departure) at the original time, not the
-	# window search, which does not give exactly the same delta v for the same time.
-	var ideal_fixed: Dictionary = make_plan.call(original_departure, original_departure, false)
-	if not ideal_fixed.has("error"):
-		ideal_dv = minf(ideal_dv, float(ideal_fixed["dv_departure"]) + float(ideal_fixed["dv_arrival"]))
-	var limit := maxf(GameState.dv_left_kms(), ideal_dv * ROUTE_SHIFT_DV_MARGIN)
-	var steps := int(ROUTE_SHIFT_MAX_DAYS / ROUTE_SHIFT_STEP_DAYS)
-	for k in range(1, steps + 1):
-		for direction in [1.0, -1.0]:
-			var t := original_departure + float(direction) * float(k) * ROUTE_SHIFT_STEP_DAYS
-			var quick: Dictionary = make_plan.call(t, t, true)
-			if quick.has("error") or absf(float(quick["t_dep"]) - t) > 1.0e-6:
-				continue
-			if t < time_jd + MIN_LAUNCH_DELAY_DAYS + turn + 0.5 * GameState.burn_days(float(quick["dv_departure"])):
-				continue   # too soon: the ship needs time to turn and for the burn
-			if float(quick["dv_departure"]) + float(quick["dv_arrival"]) > limit:
-				continue
-			if not GameState.route_conflict(quick, parked).is_empty():
-				continue
-			var shifted: Dictionary = make_plan.call(t, t, false)
-			if shifted.has("error") or not GameState.route_conflict(shifted, parked).is_empty():
-				continue
-			shifted["route_note"] = "Optimal launch window not possible. Launch moved %+.1f days until %s is out of the way.%s" % [
-					t - original_departure, body_name, _delay_cost_text(ideal_dv, shifted)]
-			return shifted
-	var step := 1.0
-	for _attempt in 25:
-		var later: Dictionary = make_plan.call(float(result["t_dep"]) + step, -1.0, false)
-		if later.has("error"):
-			break
-		result = later
-		conflict = GameState.route_conflict(result, parked)
-		if conflict.is_empty():
-			break
-		step *= 1.4
-	if conflict.is_empty():
-		result["route_note"] = "Launch postponed by %.1f days: the route would pass through the sphere of influence of %s.%s" % [
-				float(result["t_dep"]) - original_departure, body_name, _delay_cost_text(ideal_dv, result)]
-	else:
-		result["route_note"] = "Warning: the route passes through the sphere of influence of %s." % str(GameState.bodies[str(conflict["body"])]["name"])
 	return result
 
 
-## (B-058) The extra delta v a later or shifted launch costs, against the plan at the best window; the burns line shows the
-## delta v of the plan that is actually flown.
-func _delay_cost_text(ideal_dv: float, shifted: Dictionary) -> String:
-	var extra := float(shifted["dv_departure"]) + float(shifted["dv_arrival"]) - ideal_dv
-	if extra < 0.0005:
-		return ""   # (0.2.27, B-063, decided by Jon) no extra cost: no message about the delta v
-	return " The delay costs %.0f %s of extra delta v." % [UnitFormat.speed_ms(extra * 1000.0), UnitFormat.speed_ms_unit()]
 
 
 func _on_plan() -> void:
@@ -1380,7 +1310,16 @@ func _sync_aero() -> void:
 	aero_check.disabled = unavailable   # (0.3.42) the words "Aerobrake" and "Auto" are greyed out where aerobraking does not apply
 	aero_auto_button.disabled = unavailable
 	var aero: Dictionary = plan.get("aero", {})
-	if _draft_aero_open():
+	if unavailable:
+		aero_check.set_pressed_no_signal(false)
+		passes_edit.editable = false
+		altitude_slider.editable = false
+		altitude_spin.editable = false
+		altitude_minus.disabled = true
+		altitude_plus.disabled = true
+		passes_label.modulate = Color(1, 1, 1, 0.4)
+		altitude_label.modulate = passes_label.modulate
+	elif _draft_aero_open():
 		# (0.3.22) Before the first calculation: the controls hold the settings Calculate Route will use (nothing set = the planner decides).
 		var draft := _draft_aero()
 		var atmosphere: Dictionary = bodies[str(route_draft["target_id"])]["atmosphere"]
@@ -1389,8 +1328,8 @@ func _sync_aero() -> void:
 		var h := clampf(float(draft["h_km"]) if float(draft["h_km"]) >= 0.0 else h_min, h_min, h_max)
 		aero_check.set_pressed_no_signal(str(draft["mode"]) in ["manual", "force_auto"])
 		passes_edit.text = str(int(draft["n"]))
-		altitude_slider.min_value = maxf(h_min, h - AeroBraking.BAND_KM)
-		altitude_slider.max_value = maxf(minf(h_max, h + AeroBraking.BAND_KM), altitude_slider.min_value + 0.1)
+		altitude_slider.min_value = 0.0   # (0.3.43) the slider always runs from 0 to the limit of the atmosphere
+		altitude_slider.max_value = h_max
 		altitude_slider.set_value_no_signal(h)
 		altitude_spin.min_value = h_min * UnitFormat.length_factor()
 		altitude_spin.max_value = h_max * UnitFormat.length_factor()
@@ -1406,8 +1345,8 @@ func _sync_aero() -> void:
 		var enabled: bool = aero["enabled"]
 		aero_check.set_pressed_no_signal(enabled)
 		passes_edit.text = str(int(aero["n"]))
-		altitude_slider.min_value = float(aero["band_lo"])
-		altitude_slider.max_value = maxf(float(aero["band_hi"]), float(aero["band_lo"]) + 0.1)
+		altitude_slider.min_value = 0.0   # (0.3.43) the slider always runs from 0 to the limit of the atmosphere
+		altitude_slider.max_value = float(aero["h_max_km"])
 		altitude_slider.set_value_no_signal(float(aero["h_km"]))
 		altitude_spin.min_value = float(aero["h_min_km"]) * UnitFormat.length_factor()
 		altitude_spin.max_value = float(aero["h_max_km"]) * UnitFormat.length_factor()
@@ -1419,15 +1358,6 @@ func _sync_aero() -> void:
 		altitude_minus.disabled = not enabled
 		altitude_plus.disabled = not enabled
 		passes_label.modulate = Color(1, 1, 1, 1.0 if enabled else 0.4)
-		altitude_label.modulate = passes_label.modulate
-	elif _aero_unavailable_open():
-		aero_check.set_pressed_no_signal(false)
-		passes_edit.editable = false
-		altitude_slider.editable = false
-		altitude_spin.editable = false
-		altitude_minus.disabled = true
-		altitude_plus.disabled = true
-		passes_label.modulate = Color(1, 1, 1, 0.4)
 		altitude_label.modulate = passes_label.modulate
 	syncing_aero = false
 
@@ -1452,7 +1382,16 @@ func _passes_shown() -> int:
 ## (0.3.41) A calculated, not yet launched new orbit round the body the ship is at, a body with an atmosphere and a ship with a heat shield, where
 ## aerobraking cannot apply (a higher or equal orbit): the aerobraking controls stay on the screen, switched off and greyed out.
 func _aero_unavailable_open() -> bool:
-	if plan.is_empty() or bool(plan["committed"]) or bool(plan.get("aero", {}).get("available", false)):
+	if plan.is_empty():
+		# (0.3.43) Before the first calculation: a quick check of the orbit the planner starts with (no calculation).
+		if route_draft.is_empty() or str(route_draft.get("target_id", "")) != GameState.ship_body():
+			return false
+		var parked := GameState.parked_leg()
+		var target_id := str(route_draft["target_id"])
+		if parked.is_empty() or not (bodies[target_id].get("atmosphere") is Dictionary):
+			return false
+		return not FlightPlanner.parked_aero_possible(target_id, parked["segment"], route_draft["orbit"])
+	if bool(plan["committed"]) or bool(plan.get("aero", {}).get("available", false)):
 		return false
 	if not bool(plan.get("orbit_change", false)):
 		return false
@@ -2311,8 +2250,6 @@ func _draw_local_route(frame_id: String, centre: Vector2, px_per_km: float) -> v
 				draw_polyline(_route_points(transfer_leg, frame_id, float(plan["t_dep"]), 1.0, radius_km, centre, px_per_km), route_colour, _lw(1.5), true)
 			if str(transfer_leg.get("to_body", "")) == frame_id:
 				draw_polyline(_route_points(transfer_leg, frame_id, float(plan["t_arr"]), -1.0, radius_km, centre, px_per_km), route_colour, _lw(1.5), true)
-				if (transfer_leg.get("to_hyp", {}) as Dictionary).has("delta_out"):   # a fly-by: the way out round the body
-					draw_polyline(_route_points(transfer_leg, frame_id, float(plan["t_arr"]), 1.0, radius_km, centre, px_per_km, float(plan["t_arr"]) + 60.0), route_colour, _lw(1.5), true)
 	var captures: Array = plan.get("capture_legs", [])
 	var follow: Dictionary = plan.get("follow_up", {})   # (0.2.18) stage 2 of a route via a planet: its transfer and its orbits are drawn too
 	if not follow.is_empty():

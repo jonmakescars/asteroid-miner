@@ -16,10 +16,8 @@ const DEFAULT_SHIP_THRUST_KN := 1000.0
 const TINY_SOI_RADII := 5.0         # a sphere of influence smaller than this many body radii counts as none (Phobos, Deimos)
 const CONTEXT_HYSTERESIS := 1.05   # the ship leaves a context at this multiple of its radius (and enters it at 1.0)
 const VIEW_FILL := 0.9          # share of the half screen width that the widest orbit of a view fills
-static var _last_approach_diag := ""
 
 ## Greatest distance (km) by which a transfer may miss the centre of its target for the curved approach to be drawn.
-const APPROACH_MAX_MISS_KM := 1.0e6
 const ROUTE_FADE_LENGTHS := 6.0  # the jump at escape / insertion fades out over this many times its size
 const DEFAULT_SHIELD_CM := 15.0
 const HULL_HEAT_MJ_M2 := 15.0   # (0.3.42) the heat the bare hull of a ship takes before it is destroyed: that of 1 cm of heat shield (AeroBraking.SHIELD_MJ_PER_M2_CM)
@@ -1095,13 +1093,6 @@ static func _add_xy(a: Array, b: Array, factor: float) -> Array:
 	return [float(a[0]) + factor * float(b[0]), float(a[1]) + factor * float(b[1])]
 
 
-## Position of the transfer orbit relative to the target body as 64-bit floats [x, y].
-static func _transfer_rel_target_xy(segment: Dictionary, target_id: String, jd: float) -> Array:
-	var ship_xy: Array = Kepler.position_xy(segment, jd)
-	var body_xy: Array = _body_rel_xy(target_id, jd)
-	return [float(ship_xy[0]) - float(body_xy[0]), float(ship_xy[1]) - float(body_xy[1])]
-
-
 ## The body and the bodies it orbits, from the body up to the root.
 static func _ancestors(id: String) -> Array:
 	var chain: Array = []
@@ -1168,104 +1159,21 @@ static func _leg_rel(leg: Dictionary, frame_id: String, jd: float) -> Vector2:
 	return Vector2(float(total[0]), float(total[1]))
 
 
+## The position of a transfer leg relative to a body, with the jump at its start and end blended out (the orbit changes of a ship
+## parked at a body: from_offset / to_offset, see transfer_leg_for_plan). (0.3.44) The hyperbolas and moon escapes of the old planner
+## are gone: the legs of the solvers start and end on the state of the ship.
 static func leg_rel_with_offsets(leg: Dictionary, frame_id: String, jd: float) -> Vector2:
 	var base := _leg_rel(leg, frame_id, jd)
 	if leg["kind"] != "transfer":
 		return base
 	var total := base
-	if leg.has("planet_hyp") and frame_id == str(leg["planet_id"]):
-		return _planet_course(leg, jd)   # leaving a moon: in the view of its planet the course is the escape orbit of the planet
-	if str(leg.get("from_body", "")) == frame_id:
-		if leg.has("from_hyp"):
-			var from_hyp: Dictionary = leg["from_hyp"]
-			var from_base := base
-			if leg.has("planet_hyp"):
-				from_base = _moon_far_course(leg, jd)   # leaving a moon: the far course is the escape orbit of the planet, seen from the moon
-			total = _blend_hyperbola(from_hyp, from_base, (jd - float(from_hyp["t0"])) * 86400.0)
-		else:
-			total += _faded(leg["from_offset"], base - (leg["from_ref"] as Vector2))
-	if leg.has("anc_offsets") and (leg["anc_offsets"] as Dictionary).has(frame_id):
-		# Leaving from a moon in a view of the planet (or the Sun): the ship starts at the moon, not at the planet.
-		var anc: Dictionary = leg["anc_offsets"][frame_id]
-		total += _faded(anc["offset"], base - (anc["ref"] as Vector2))
-	if str(leg.get("to_body", "")) == frame_id:
-		if leg.has("to_hyp"):
-			# In the view of the target only the local course is shown (the hyperbola round the body, a straight
-			# line far away); it is not blended with the transfer's own course, which aims at the body's centre and
-			# comes in from another direction when the target orbit has an axis offset (B-018).
-			var to_hyp: Dictionary = leg["to_hyp"]
-			total = _hyperbola_pos(to_hyp, (jd - float(to_hyp["t0"])) * 86400.0)
-		else:
-			total += _faded(leg["to_offset"], base - (leg["to_ref"] as Vector2))
+	if str(leg.get("from_body", "")) == frame_id and leg.has("from_offset"):
+		total += _faded(leg["from_offset"], base - (leg["from_ref"] as Vector2))
+	if str(leg.get("to_body", "")) == frame_id and leg.has("to_offset"):
+		total += _faded(leg["to_offset"], base - (leg["to_ref"] as Vector2))
 		if leg.has("to_mirror"):   # B-015: mirrored about the capture axis so that the approach sweeps counter-clockwise
 			total = _mirrored(leg, total)
 	return total
-
-
-## Leaving a moon for a planet (B-035, B-008): the course round the moon's planet, relative to the planet: the escape
-## hyperbola that passes through the moon's place with the ship's velocity at the moment of the burn, which far away becomes
-## the transfer's own path (it starts at the planet's centre).
-static func _planet_course(leg: Dictionary, jd: float) -> Vector2:
-	var hyp: Dictionary = leg["planet_hyp"]
-	return _blend_hyperbola(hyp, _leg_rel(leg, str(leg["planet_id"]), jd), (jd - float(hyp["t0"])) * 86400.0)
-
-
-## The same course relative to the moon the ship leaves.
-static func _moon_far_course(leg: Dictionary, jd: float) -> Vector2:
-	return _planet_course(leg, jd) - body_rel(str(leg["from_body"]), jd)
-
-
-## A hyperbolic escape orbit round a body (gravity mu) that passes through the point (relative to the body) with the
-## given velocity direction, with the speed at infinity v_inf; the periapsis time is worked out from t_dep (B-030).
-## direction: 1 if the ship runs counter-clockwise round the body, -1 if clockwise (the hyperbola is the mirror image).
-static func _escape_hyperbola(mu: float, point: Vector2, velocity: Vector2, v_inf: float, t_dep: float, direction := 1) -> Dictionary:
-	var radius := point.length()
-	var v_h2 := v_inf * v_inf + 2.0 * mu / radius
-	var cos_gamma := clampf(float(direction) * point.cross(velocity) / maxf(radius * velocity.length(), 1.0e-12), 0.0001, 1.0)
-	var ang_mom := radius * sqrt(v_h2) * cos_gamma
-	var p_semi := ang_mom * ang_mom / mu
-	var e_h := sqrt(1.0 + v_inf * v_inf * ang_mom * ang_mom / (mu * mu))
-	var nu := acos(clampf((p_semi / radius - 1.0) / e_h, -1.0, 1.0))
-	if velocity.dot(point) < 0.0:
-		nu = -nu   # still on the way in: the periapsis is ahead
-	var hyp := _hyperbola(mu, p_semi / (1.0 + e_h), point.angle() - float(direction) * nu, v_inf, direction)
-	var anomaly := acosh(maxf((radius / float(hyp["a"]) + 1.0) / float(hyp["e"]), 1.0))
-	var since_periapsis := (float(hyp["e"]) * sinh(anomaly) - anomaly) / float(hyp["n"])
-	hyp["t0"] = t_dep - signf(nu) * since_periapsis / 86400.0
-	return hyp
-
-
-## Gives a transfer that leaves a moon for a planet the two escape orbits of its patched-conic course (step 3b of version 0.2):
-## round the planet (planet_hyp, through the moon's place) and round the moon (from_hyp, from the ship's own orbit).
-static func _add_moon_escape_course(leg: Dictionary, a_plan: Dictionary, parked: Dictionary) -> void:
-	var escape: Dictionary = a_plan["moon_escape"]
-	var origin_id := str(a_plan["origin_id"])
-	var planet_id := str(bodies[origin_id]["parent"])
-	var t_dep := float(a_plan["t_dep"])
-	var moon_point := body_rel(origin_id, t_dep)
-	var dt := minf(1.0, 0.25 * float(a_plan["flight_days"]))
-	var planet_hyp := _escape_hyperbola(float(bodies[planet_id]["gm_km3_s2"]), moon_point,
-			Vector2(float(escape["vx"]), float(escape["vy"])), float(escape["v_inf_planet_kms"]), t_dep)
-	var far_step := _leg_rel(leg, planet_id, t_dep + dt) - _leg_rel(leg, planet_id, t_dep + 0.5 * dt)
-	planet_hyp["delta"] = _asymptote_angle(planet_hyp, false) - far_step.angle()
-	planet_hyp["shift"] = _asymptote_shift(planet_hyp, false)
-	planet_hyp["scale"] = moon_point.length()   # (the course has to be the hyperbola as far out as the moon's orbit)
-	leg["planet_id"] = planet_id
-	leg["planet_hyp"] = planet_hyp
-	# Round the moon: from the ship's place in its orbit, tangentially, with the speed at infinity relative to the moon.
-	var parked_segment: Dictionary = parked["segment"]
-	var departure_point: Vector2 = Kepler.position_at(parked_segment, t_dep)
-	var h_day := 0.001
-	var orbit_velocity := (Kepler.position_at(parked_segment, t_dep + h_day) - Kepler.position_at(parked_segment, t_dep - h_day)) \
-			/ (2.0 * h_day * 86400.0)
-	var moon_hyp := _escape_hyperbola(float(bodies[origin_id]["gm_km3_s2"]), departure_point, orbit_velocity,
-			float(escape["v_inf_moon_kms"]), t_dep, Kepler.direction(parked_segment))
-	var step_a := _moon_far_course(leg, t_dep + 0.025)
-	var step_b := _moon_far_course(leg, t_dep + 0.05)
-	moon_hyp["delta"] = _asymptote_angle(moon_hyp, false) - (step_b - step_a).angle()
-	moon_hyp["shift"] = _asymptote_shift(moon_hyp, false)
-	moon_hyp["scale"] = float(parked_segment["semi_major_axis_km"]) * (1.0 + float(parked_segment["eccentricity"]))
-	leg["from_hyp"] = moon_hyp
 
 
 ## The approach course of a leg in the view of its target, mirrored about the capture axis when the leg has to_mirror (B-015).
@@ -1274,61 +1182,6 @@ static func _mirrored(leg: Dictionary, position: Vector2) -> Vector2:
 		return position
 	var axis := float(leg["to_mirror"])
 	return (position.rotated(-axis) * Vector2(1.0, -1.0)).rotated(axis)
-
-
-## A hyperbolic escape or approach around a body: periapsis radius rp at the angle phi (the point where the
-## ship leaves / enters its orbit, so the path joins that orbit tangentially), speed at infinity v_inf (km/s).
-## direction: 1 for a ship that sweeps round the body counter-clockwise, -1 for one that sweeps clockwise (the mirror
-## image about the axis through the periapsis).
-static func _hyperbola(mu: float, rp: float, phi: float, v_inf: float, direction := 1) -> Dictionary:
-	var v2 := v_inf * v_inf
-	var a_abs := mu / v2
-	return {"e": 1.0 + rp * v2 / mu, "a": a_abs, "n": sqrt(mu / pow(a_abs, 3.0)), "rp": rp, "phi": phi, "dir": float(direction)}
-
-
-## Position on the hyperbola the given number of seconds after (positive) or before (negative) the periapsis.
-static func _hyperbola_pos(h: Dictionary, seconds: float) -> Vector2:
-	var e := float(h["e"])
-	var a_abs := float(h["a"])
-	var m := float(h["n"]) * seconds
-	var anomaly := asinh(m / e)
-	for _i in 40:
-		anomaly -= (e * sinh(anomaly) - anomaly - m) / (e * cosh(anomaly) - 1.0)
-	return Vector2(a_abs * (e - cosh(anomaly)), float(h.get("dir", 1.0)) * a_abs * sqrt(e * e - 1.0) * sinh(anomaly)).rotated(float(h["phi"]))
-
-
-## Direction (angle) the ship travels along the far arm of the hyperbola.
-static func _asymptote_angle(h: Dictionary, incoming: bool) -> float:
-	var slope := sqrt(float(h["e"]) * float(h["e"]) - 1.0) * float(h.get("dir", 1.0))
-	return Vector2(1.0 if incoming else -1.0, slope).angle() + float(h["phi"])
-
-
-## The sideways distance of the far arm of the hyperbola from a line through the body with the same direction
-## (the impact parameter, as a vector): the far path is the transfer's own path moved by this much.
-static func _asymptote_shift(h: Dictionary, incoming: bool) -> Vector2:
-	var e := float(h["e"])
-	var a_abs := float(h["a"])
-	var anomaly := -12.0 if incoming else 12.0
-	var far := Vector2(a_abs * (e - cosh(anomaly)), float(h.get("dir", 1.0)) * a_abs * sqrt(e * e - 1.0) * sinh(anomaly)).rotated(float(h["phi"]))
-	var travel := Vector2.from_angle(_asymptote_angle(h, incoming))
-	var outward := -travel if incoming else travel
-	return far - outward * far.dot(outward)
-
-
-## Near the body the path follows the hyperbola; far away the transfer's own path, turned by h["delta"] so
-## that it comes in (goes out) along the same direction as the hyperbola, and moved sideways by h["shift"] so
-## that it also lies on the same line (the path does not aim at the body's centre but passes it at the
-## impact parameter and swings round it).
-static func _blend_hyperbola(h: Dictionary, base: Vector2, seconds: float) -> Vector2:
-	var hyperbola := _hyperbola_pos(h, seconds)
-	var rp := maxf(float(h["rp"]), float(h.get("scale", 0.0)))   # (the size of the parking orbit, if it is bigger than the periapsis)
-	var outer := clampf(6.0 * float(h["a"]), 12.0 * rp, 1.0e8)
-	var weight := clampf(1.0 - (hyperbola.length() - 3.0 * rp) / (outer - 3.0 * rp), 0.0, 1.0)
-	weight = weight * weight * (3.0 - 2.0 * weight)
-	var far: Vector2 = base.rotated(float(h["delta"])) + (h.get("shift", Vector2.ZERO) as Vector2)
-	if seconds > 0.0 and h.has("delta_out"):   # a fly-by: the way out is turned by the swing round the body
-		far = base.rotated(float(h["delta_out"])) + (h["shift_out"] as Vector2)
-	return hyperbola * weight + far * (1.0 - weight)
 
 
 ## offset * a factor that is 1 at the point of the jump and falls to 0 once the path has moved a few times
@@ -1355,122 +1208,18 @@ static func transfer_leg_for_plan(a_plan: Dictionary, parked: Dictionary) -> Dic
 	var leg := {"parent": a_plan["frame"], "segment": a_plan["transfer_segment"], "t_start": a_plan["t_dep"],
 			"label": ("Orbit change around %s" if a_plan.get("orbit_change", false) else "Transfer orbit to %s") % a_plan["target_name"],
 			"kind": "transfer"}
-	if a_plan.get("midflight", false) and a_plan.has("mid_offsets"):
-		# A course change in flight: the ship may be somewhere else than the raw path says (for example near the moon it
-		# has just left, while the raw transfer starts at the planet's centre): start at the real place and fade it out.
-		var mid_anc := {}
-		for body_id in (a_plan["mid_offsets"] as Dictionary).keys():
-			mid_anc[str(body_id)] = {"offset": a_plan["mid_offsets"][body_id],
-					"ref": _leg_rel(leg, str(body_id), float(a_plan["t_dep"]))}
-		leg["anc_offsets"] = mid_anc
 	if not parked.is_empty() and str(parked["parent"]) == str(a_plan["origin_id"]) and not a_plan.get("midflight", false):
 		var base := _leg_rel(leg, str(a_plan["origin_id"]), float(a_plan["t_dep"]))
 		leg["from_body"] = str(a_plan["origin_id"])
 		leg["from_ref"] = base
 		leg["from_offset"] = Kepler.position_at(parked["segment"], float(a_plan["t_dep"])) - base
-		var departure_point: Vector2 = Kepler.position_at(parked["segment"], float(a_plan["t_dep"]))
-		var departure_speed := (_leg_rel(leg, str(a_plan["origin_id"]), float(a_plan["t_dep"]) + 3600.0 / 86400.0) - base).length() / 3600.0
-		if str(a_plan["frame"]) != str(a_plan["origin_id"]) and departure_speed > 0.01 and departure_point.length() > 1.0 \
-				and base.length() < 2.0 * departure_point.length():   # the transfer must start at the body itself
-			var origin_mu := float(bodies[str(a_plan["origin_id"])]["gm_km3_s2"])
-			var way := Kepler.direction(parked["segment"])   # (1 counter-clockwise parking orbit, -1 clockwise)
-			var hyp := _hyperbola(origin_mu, departure_point.length(), departure_point.angle(), departure_speed, way)
-			hyp["t0"] = float(a_plan["t_dep"])
-			# The route leaves tangentially: in the direction the ship is flying in its orbit. That is across the radius
-			# only at an apsis; on an eccentric orbit the hyperbola is made to pass through the departure point in the
-			# direction of the orbit's velocity (same radius, speed at infinity and direction; B-030).
-			var h_day := 0.001
-			var orbit_velocity := (Kepler.position_at(parked["segment"], float(a_plan["t_dep"]) + h_day) \
-					- Kepler.position_at(parked["segment"], float(a_plan["t_dep"]) - h_day)) / (2.0 * h_day * 86400.0)
-			var radius_now := departure_point.length()
-			var cos_gamma := float(way) * departure_point.cross(orbit_velocity) / maxf(radius_now * orbit_velocity.length(), 1.0e-12)
-			if cos_gamma > 0.05 and cos_gamma < 0.98:   # an orbit that is not across the radius here (the sign: the way it runs)
-				var v_h2 := departure_speed * departure_speed + 2.0 * origin_mu / radius_now
-				var ang_mom := radius_now * sqrt(v_h2) * cos_gamma
-				var p_semi := ang_mom * ang_mom / origin_mu
-				var e_h := sqrt(1.0 + departure_speed * departure_speed * ang_mom * ang_mom / (origin_mu * origin_mu))
-				var nu := acos(clampf((p_semi / radius_now - 1.0) / e_h, -1.0, 1.0))
-				if orbit_velocity.dot(departure_point) < 0.0:
-					nu = -nu   # still on the way in: the periapsis of the hyperbola is ahead
-				hyp = _hyperbola(origin_mu, p_semi / (1.0 + e_h), departure_point.angle() - float(way) * nu, departure_speed, way)
-				var anomaly := acosh(maxf((radius_now / float(hyp["a"]) + 1.0) / float(hyp["e"]), 1.0))
-				var since_periapsis := (float(hyp["e"]) * sinh(anomaly) - anomaly) / float(hyp["n"])
-				hyp["t0"] = float(a_plan["t_dep"]) - signf(nu) * since_periapsis / 86400.0
-			var dt := minf(1.0, 0.25 * float(a_plan["flight_days"]))
-			var far_step := _leg_rel(leg, str(a_plan["origin_id"]), float(a_plan["t_dep"]) + dt) - _leg_rel(leg, str(a_plan["origin_id"]), float(a_plan["t_dep"]) + 0.5 * dt)
-			hyp["delta"] = _asymptote_angle(hyp, false) - far_step.angle()
-			hyp["shift"] = _asymptote_shift(hyp, false)
-			# The local course has to cover the whole parking orbit before it changes over to the transfer's own course:
-			# the size is the apoapsis of the parking orbit (B-027: with an eccentric orbit the change-over was inside it).
-			var parked_segment: Dictionary = parked["segment"]
-			hyp["scale"] = float(parked_segment["semi_major_axis_km"]) * (1.0 + float(parked_segment["eccentricity"]))
-			leg["from_hyp"] = hyp
-		# The transfer is calculated from the centre of the planet the origin moon orbits. In the views of the
-		# planet (and the bodies above it) the ship has to start at the moon, so the jump from the moon's place
-		# to the planet's centre is added and faded out as the ship moves away.
-		var origin_parent: Variant = bodies[str(a_plan["origin_id"])]["parent"]
-		if origin_parent != null and str(origin_parent) != str(a_plan["frame"]) and str(a_plan["frame"]) != str(a_plan["origin_id"]):
-			var anc_offsets := {}
-			var t_departure := float(a_plan["t_dep"])
-			var parked_point: Vector2 = Kepler.position_at(parked["segment"], t_departure)
-			for ancestor in _ancestors(str(a_plan["origin_id"])).slice(1):
-				var base_ancestor := _leg_rel(leg, str(ancestor), t_departure)
-				anc_offsets[str(ancestor)] = {
-					"offset": body_rel_to(str(ancestor), str(a_plan["origin_id"]), t_departure) + parked_point - base_ancestor,
-					"ref": base_ancestor,
-				}
-			leg["anc_offsets"] = anc_offsets
-			if a_plan.has("moon_escape"):
-				_add_moon_escape_course(leg, a_plan, parked)
 	var captures: Array = a_plan.get("capture_legs", [])
-	var fly_aero: Dictionary = a_plan.get("aero", {})
-	var fly_propulsive: bool = bool(a_plan.get("flyby_propulsive", false))
-	if captures.is_empty() and str(a_plan.get("outcome", "ok")) == "flyby" and (fly_aero.get("enabled", false) or fly_propulsive) \
-			and str(a_plan["frame"]) != str(a_plan["target_id"]) and float(a_plan.get("arrival_energy", -1.0)) > 0.0:
-		# A fly-by: the ship swings round the target through the upper atmosphere (periapsis at the aerobraking
-		# altitude) and flies on. The local course is a hyperbola around the target; far away it is the transfer's own path.
-		var target_id := str(a_plan["target_id"])
-		var rp_fly := float(bodies[target_id]["radius_km"]) + float(fly_aero.get("h_km", 0.0)) if not fly_propulsive else float(a_plan["rp_t"])
-		var t_pass := float(a_plan["t_arr"])
-		var dt_fly := minf(1.0, 0.25 * float(a_plan["flight_days"]))
-		leg["to_body"] = target_id
-		leg["to_ref"] = _leg_rel(leg, target_id, t_pass)
-		leg["to_offset"] = Vector2.ZERO
-		var hyp_fly := _hyperbola(float(a_plan["gm_target"]), rp_fly, 0.0, sqrt(2.0 * float(a_plan["arrival_energy"])))
-		var in_step := _leg_rel(leg, target_id, t_pass - 0.5 * dt_fly) - _leg_rel(leg, target_id, t_pass - dt_fly)
-		var out_step := _leg_rel(leg, target_id, t_pass + dt_fly) - _leg_rel(leg, target_id, t_pass + 0.5 * dt_fly)
-		var slope_fly := sqrt(float(hyp_fly["e"]) * float(hyp_fly["e"]) - 1.0)
-		hyp_fly["phi"] = in_step.angle() - Vector2(1.0, slope_fly).angle()   # the approach direction is the real one
-		hyp_fly["delta"] = _asymptote_angle(hyp_fly, true) - in_step.angle()
-		hyp_fly["shift"] = _asymptote_shift(hyp_fly, true)
-		hyp_fly["delta_out"] = _asymptote_angle(hyp_fly, false) - out_step.angle()
-		hyp_fly["shift_out"] = _asymptote_shift(hyp_fly, false)
-		hyp_fly["t0"] = t_pass
-		leg["to_hyp"] = hyp_fly
 	if not captures.is_empty() and str(captures[0]["parent"]) == str(a_plan["target_id"]):
 		var base_end := _leg_rel(leg, str(a_plan["target_id"]), float(a_plan["t_arr"]))
 		leg["to_body"] = str(a_plan["target_id"])
 		leg["to_ref"] = base_end
 		leg["to_offset"] = Kepler.position_at(captures[0]["segment"], float(captures[0]["t_start"])) - base_end
 		var capture_point: Vector2 = Kepler.position_at(captures[0]["segment"], float(captures[0]["t_start"]))
-		var energy := float(a_plan.get("arrival_energy", -1.0))
-		# (The transfer is calculated to the body, but it may miss the centre by a few thousand km: the curved
-		# approach is used unless it misses by an absurd distance. With the old limit of twice the capture radius
-		# the course went straight through Earth, and through Ceres with an axis offset.)
-		if energy > 0.0 and str(a_plan["frame"]) != str(a_plan["target_id"]) and capture_point.length() > 1.0 \
-				and base_end.length() < APPROACH_MAX_MISS_KM:
-			var capture_way := Kepler.direction(captures[0]["segment"])   # (a clockwise orbit: the approach sweeps clockwise)
-			var hyp_in := _hyperbola(float(a_plan["gm_target"]), capture_point.length(), capture_point.angle(), sqrt(2.0 * energy), capture_way)
-			var dt_in := minf(1.0, 0.25 * float(a_plan["flight_days"]))
-			var near_step := _leg_rel(leg, str(a_plan["target_id"]), float(a_plan["t_arr"]) - 0.5 * dt_in) - _leg_rel(leg, str(a_plan["target_id"]), float(a_plan["t_arr"]) - dt_in)
-			hyp_in["delta"] = _asymptote_angle(hyp_in, true) - near_step.angle()
-			hyp_in["t0"] = float(a_plan["t_arr"])
-			hyp_in["shift"] = _asymptote_shift(hyp_in, true)
-			leg["to_hyp"] = hyp_in
-		var diag := "approach to %s: miss %.0f km, capture radius %.0f km, curved approach: %s" % [a_plan["target_id"], base_end.length(), capture_point.length(), str(leg.has("to_hyp"))]
-		if diag != _last_approach_diag:   # for the Godot output: shows why a course is straight or curved
-			_last_approach_diag = diag
-			print(diag)
 		# B-015: the orbit runs counter-clockwise (the body's rotation). If the approach as drawn sweeps
 		# clockwise round the target, mirror it about the axis through the capture point.
 		var sweep := 0.0
@@ -1717,52 +1466,6 @@ static func soi_radius_km(id: String) -> float:
 	return soi if soi > float(bodies[id]["radius_km"]) else 0.0
 
 
-const ROUTE_MAX_SPEED_KMS := 80.0   # no relative speed in the system is higher: bounds how fast the ship can reach a body
-
-
-## The first body (other than the origin, the target and the bodies they orbit) whose sphere of influence the
-## planned route passes through, as {"body", "t"}; {} if the route is clear. For plans from the parking orbit.
-static func route_conflict(a_plan: Dictionary, parked: Dictionary) -> Dictionary:
-	if a_plan.is_empty() or a_plan.get("midflight", false) or a_plan.get("new_solver", false) or parked.is_empty():
-		return {}
-	var saved := legs
-	var transfer_leg := transfer_leg_for_plan(a_plan, parked)
-	legs = [parked, transfer_leg]
-	legs.append_array(a_plan.get("capture_legs", []))
-	var result := _route_conflict_between(a_plan, float(a_plan["t_dep"]), float(a_plan["t_arr"]))
-	legs = saved
-	return result
-
-
-static func _route_conflict_between(a_plan: Dictionary, t0: float, t1: float) -> Dictionary:
-	var skip := {}
-	for key in ["origin_id", "target_id"]:
-		for id in _ancestors(str(a_plan[key])):
-			skip[id] = true
-	var coarse := 0.5
-	for key in bodies.keys():
-		var id := str(key)
-		if skip.has(id) or id == str(a_plan["origin_id"]) or id == str(a_plan["target_id"]):
-			continue
-		var radius := soi_radius_km(id)
-		if radius <= 0.0 or is_inf(radius):
-			continue
-		var reach := radius + ROUTE_MAX_SPEED_KMS * coarse * 86400.0
-		var fine := maxf(0.4 * radius / ROUTE_MAX_SPEED_KMS / 86400.0, coarse / 400.0)
-		var t := t0
-		while t <= t1:
-			var distance := ship_rel(id, t).length()
-			if distance <= radius:
-				return {"body": id, "t": t}
-			if distance <= reach:
-				var u := t
-				var u_end := minf(t + coarse, t1)
-				while u <= u_end:
-					if ship_rel(id, u).length() <= radius:
-						return {"body": id, "t": u}
-					u += fine
-			t += coarse
-	return {}
 
 
 ## The orbit during the radial burn that turns the axis (w from 0 to 1): the ship stays at the point P where the
@@ -2027,12 +1730,6 @@ static func _next_context_entry(jd_end: float) -> float:
 				return high
 		previous = t
 	return -1.0
-
-
-## Position (km) of the ship relative to the Sun.
-static func ship_abs(jd: float) -> Vector2:
-	var leg: Dictionary = legs[leg_index_at(jd)]
-	return body_abs(str(leg["parent"]), jd) + Kepler.position_at(leg["segment"], jd)
 
 
 ## Orbit segment (same format as the body data) of the ellipse through position r with velocity v at epoch_jd,

@@ -125,7 +125,6 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 	if parked:
 		return result   # (0.3.29) a plan from a parking orbit: the burn note and the legs are those of the transfer, not of a course change
 	result["midflight"] = true
-	result["mid_offsets"] = {}
 	if not result.has("burn_note") or not bool(result.get("orbit_change", false)):
 		result["burn_note"] = "Course change: burn in %s, arrival (periapsis at %s) %s, flight %s." % [
 				OrbitSolver._span_text(float(result["t_dep"]) - GameState.time_jd), str(target["name"]),
@@ -231,15 +230,45 @@ static func plan_from_parking(origin_id: String, segment: Dictionary, target_id:
 		var rp_t := float(target["radius_km"]) + pair.x
 		var ra_t := float(target["radius_km"]) + pair.y
 		# (0.3.21) With aerobraking the arrival is aimed at the periapsis of the passes (AeroBraking.plan_with_aero asks for it).
-		return AeroBraking.plan_with_aero(target_id, func(aim_rp: float, _reference_dv: float) -> Dictionary:
+		var primary := AeroBraking.plan_with_aero(target_id, func(aim_rp: float, _reference_dv: float) -> Dictionary:
 			TransferSolver.aero_orbit_rp = rp_t
+			TransferSolver.capture_at_apoapsis = false
 			return TransferSolver.plan(origin_id, segment, target_id, t_start, orbit, aim_rp if aim_rp > 0.0 else rp_t, ra_t))
+		# (0.3.45) A capture at the periapsis that leaves a large turn of the axis (a clockwise orbit that the ship approaches the other way
+		# round, an axis on the far side): the plan aimed at the apoapsis of the target orbit is tried too, and the cheaper of the two is kept.
+		if not _worth_apoapsis_capture(primary):
+			return primary
+		var alternative := AeroBraking.plan_with_aero(target_id, func(aim_rp: float, _reference_dv: float) -> Dictionary:
+			TransferSolver.aero_orbit_rp = rp_t
+			TransferSolver.capture_at_apoapsis = aim_rp <= 0.0
+			var made := TransferSolver.plan(origin_id, segment, target_id, t_start, orbit, aim_rp if aim_rp > 0.0 else ra_t, ra_t)
+			TransferSolver.capture_at_apoapsis = false
+			return made)
+		TransferSolver.capture_at_apoapsis = false
+		if alternative.has("error") or alternative.has("fallback") or not bool(alternative.get("new_solver", false)):
+			return primary
+		var total_primary := float(primary["dv_departure"]) + float(primary["dv_arrival"])
+		var total_alternative := float(alternative["dv_departure"]) + float(alternative["dv_arrival"])
+		print("[FlightPlanner] capture at the periapsis %.0f m/s, at the apoapsis %.0f m/s" % [total_primary * 1000.0, total_alternative * 1000.0])
+		return alternative if total_alternative < total_primary - 0.001 else primary
 	if parked_ok(origin_id, target_id):
 		var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
 			return plan_parked(target_id, t_start, target_orbit))
 		if not fresh.has("fallback"):
 			return fresh
 	return {"error": "No route from %s to %s is planned yet." % [str(GameState.bodies[origin_id]["name"]), str(GameState.bodies[target_id]["name"])]}
+
+
+## (0.3.45) True where a plan of the new solver ends in a propulsive capture at the periapsis of a non-circular target orbit that still needs a
+## turn of the axis costing more than 10 m/s: then the capture at the apoapsis (other side of the body) may be cheaper.
+static func _worth_apoapsis_capture(plan: Dictionary) -> bool:
+	if plan.has("error") or plan.has("fallback") or not bool(plan.get("new_solver", false)) or bool(plan.get("capture_at_apoapsis", false)):
+		return false
+	if plan.has("aero") and bool((plan["aero"] as Dictionary).get("enabled", false)):
+		return false
+	if OrbitControl.is_circular(float(plan["rp_t"]), float(plan["ra_t"])):
+		return false
+	return AeroBraking.axis_turn_dv(plan) > 0.01
 
 
 ## Stage 2 of a route to Phobos or Deimos (the phasing): made again whenever stage 1 changes (the aerobraking settings change the orbit it
@@ -665,6 +694,31 @@ static func parked_ok(origin_id: String, target_id: String) -> bool:
 ## ship by OrbitSolver, in place of MissionPlanner._plan_orbit_change.
 static func parked_here_ok(origin_id: String, target_id: String) -> bool:
 	return origin_id == target_id
+
+
+## (0.3.43) Whether aerobraking can apply to a new orbit (target_orbit: rp_alt_km, ra_alt_km, dir) round the body the ship is parked at (segment):
+## the same test as in plan_parked_here (a lower apoapsis, no raising first, a periapsis that can be lowered into the atmosphere), without
+## any calculation, so the planner can grey the aerobraking controls out as soon as it opens.
+static func parked_aero_possible(body_id: String, segment: Dictionary, target_orbit: Dictionary) -> bool:
+	var body: Dictionary = GameState.bodies[body_id]
+	if not (body.get("atmosphere") is Dictionary):
+		return false
+	var radius := float(body["radius_km"])
+	var a := float(segment["semi_major_axis_km"])
+	var e := float(segment["eccentricity"])
+	var rp := a * (1.0 - e)
+	var ra := a * (1.0 + e)
+	var old_dir := Kepler.direction(segment)
+	var new_dir := -1 if int(target_orbit.get("dir", old_dir)) < 0 else 1
+	var pair := OrbitControl.normalise(float(target_orbit["rp_alt_km"]), float(target_orbit["ra_alt_km"]), "rp")
+	var rp_t := radius + pair.x
+	var ra_t := radius + pair.y
+	var raise_first := ra < rp_t or (new_dir != old_dir and ra_t > ra + 1.0)
+	if ra_t >= ra * 0.995 or raise_first:
+		return false
+	var atmosphere: Dictionary = body["atmosphere"]
+	var h_mid := 0.5 * (float(atmosphere["min_periapsis_altitude_km"]) + AeroBraking.interface_altitude_km(atmosphere) - 1.0)
+	return radius + h_mid < rp
 
 
 ## (0.3.30) The orbit change at the body the ship is parked at, not before t_start: the target orbit is the stored one (the present orbit
