@@ -31,6 +31,9 @@ const AIM_TOLERANCE_KM := 20.0
 ## (0.3.28) The result of the last propulsive plan (the reference plan of the aerobraking planner), for a warm start of the plan with aerobraking that
 ## follows it: {"key", "t_dep", "tof_days", "burn_state", "dv"} (TransferSolver.plan), or {"key", "tof_days", "dv"[, "burn_state"]} (FlightPlanner).
 static var _warm: Dictionary = {}
+static var _fallback_steps := 0   # (0.3.61) how often a plan went back to a lower slider position because the flight could not be aimed
+const FALLBACK_MAX_STEPS := 8
+const FALLBACK_STEP := 0.1
 
 const MOON_AIM_TOLERANCE_KM := 300.0   # (0.3.26) the flight passes the place of the moon (plus the aim offset) within this; the final solve (stage 2) does the rest
 const MOON_AIM_ACCEPT_KM := 3000.0     # (0.3.27) ... or, when the steps stall, within this (stage 2 closed 6000 km in five steps in the 0.3.26 test)
@@ -683,7 +686,11 @@ static func _search(ctx: Dictionary, t_from: float, t_to: float, n_dep: int, tof
 	var sgn: float = ctx["sgn"]
 	var t0 := float(ctx["t0"])
 	var best := {}
-	var best_total := INF
+	var best_score := INF
+	var lam := float(ctx.get("lambda", 0.0))   # (0.3.58) km/s per day: the time to the arrival counts as much as this in the choice
+	var options = ctx.get("collect")           # (0.3.58) when set, every (departure, flight time) pair that has a Lambert arc is added to it
+	var dv_cap := float(ctx.get("dv_cap", INF))       # (0.3.61) the refined search stays within what the ship can afford ...
+	var arr_min := float(ctx.get("arr_min", -INF))    # ... and does not arrive before the fastest option of the first grid (it ended in flights that cannot be aimed)
 	for i in n_dep + 1:
 		var t_dep := t_from + (t_to - t_from) * float(i) / float(maxi(n_dep, 1))
 		var rv_ship := Trajectory.propagate(ctx["r"], ctx["v"], mu_o, _phase_seconds((t_dep - t0) * DAY_S, float(ctx["period"])))
@@ -714,9 +721,14 @@ static func _search(ctx: Dictionary, t_from: float, t_to: float, n_dep: int, tof
 			else:
 				var va := Trajectory._len(Trajectory._sub(sol[1], Trajectory.vel_xy(frame, target, t_arr)))
 				cap = sqrt(va * va + 2.0 * mu_t / rp_t) - sqrt(mu_t / rp_t)
-			if dep + cap < best_total:
-				best_total = dep + cap
-				best = {"total": dep + cap, "t_dep": t_dep, "tof_days": tof_days}
+			if dep + cap > dv_cap or t_arr < arr_min:
+				continue
+			var score := dep + cap + lam * (t_arr - t0)
+			if options is Array:
+				(options as Array).append({"dv": dep + cap, "days": t_arr - t0, "t_dep": t_dep, "tof_days": tof_days})
+			if score < best_score:
+				best_score = score
+				best = {"total": dep + cap, "score": score, "t_dep": t_dep, "tof_days": tof_days}
 	return best
 
 
@@ -732,6 +744,11 @@ static func _leg_label(frame: String, origin: String, target: String, up: bool, 
 ## The plan for the departure from the orbit orbit_segment (round origin_id) to the orbit (rp_t, ra_t) (radii from the centre, direction
 ## orbit["dir"]) round target_id, not before t_start. Returns a plan or {"error": text}.
 static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String, t_start: float, orbit: Dictionary, rp_t: float, ra_t: float) -> Dictionary:
+	_fallback_steps = 0
+	return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
+
+
+static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id: String, t_start: float, orbit: Dictionary, rp_t: float, ra_t: float) -> Dictionary:
 	var bodies := GameState.bodies
 	_t_begin_ms = Time.get_ticks_msec()
 	_deadline_ms = 0
@@ -778,16 +795,38 @@ static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String
 		var n_tof := SIB_TOF_SAMPLES if sibling else TOF_SAMPLES
 		var tof_min := SIB_TOF_MIN_DAYS if sibling else TOF_MIN_DAYS
 		var tof_max := SIB_TOF_MAX_DAYS if sibling else TOF_MAX_DAYS
+		var pairs: Array = []
+		ctx["collect"] = pairs
 		best = _search(ctx, t_start, t_start + window, n_dep, tof_min, tof_max, n_tof)
+		ctx.erase("collect")
 		_log("grid: %s" % str(best))
 		if best.is_empty():
 			_log("No transfer to %s was found." % str(bodies[target_id]["name"]))
 			return {"error": "No transfer to %s was found." % str(bodies[target_id]["name"])}
+		# (0.3.58) The choice between time and fuel (PlanOptions): the pairs that no other pair beats on both delta v and time, the one the
+		# slider asks for (the knee of the curve until the player moves it). The refined search below then works with the same exchange rate.
+		var chosen := PlanOptions.choose(pairs, GameState.dv_left_kms() / 1.05)
+		if not chosen.is_empty():
+			var lambda_now := float(PlanOptions.last.get("lambda", 0.0))
+			ctx["lambda"] = lambda_now
+			best = {"total": float(chosen["dv"]), "score": float(chosen["dv"]) + lambda_now * float(chosen["days"]),
+					"t_dep": float(chosen["t_dep"]), "tof_days": float(chosen["tof_days"])}
+			_log("time and fuel: %s; chosen %.4f km/s, %.1f days" % [str(PlanOptions.last.get("front", [])), float(chosen["dv"]), float(chosen["days"])])
+		# (0.3.61) The refined search keeps within the options that are possible: no more delta v than the ship can use, no earlier arrival
+		# than the fastest option of the first grid.
+		var cap_dv := GameState.dv_left_kms() / 1.05
+		var fastest_days := INF
+		for pair: Dictionary in pairs:
+			if float(pair["dv"]) <= cap_dv:
+				fastest_days = minf(fastest_days, float(pair["days"]))
+		if fastest_days < INF:
+			ctx["dv_cap"] = cap_dv
+			ctx["arr_min"] = t_start + fastest_days - 1.0e-9
 		var dep_step := window / float(n_dep)
 		var tof_step := (tof_max - tof_min) / float(n_tof)
 		var finer := _search(ctx, maxf(t_start, float(best["t_dep"]) - dep_step), float(best["t_dep"]) + dep_step, REFINE_DEP_SAMPLES,
 				maxf(0.5 * tof_min, float(best["tof_days"]) - tof_step), float(best["tof_days"]) + tof_step, REFINE_TOF_SAMPLES)
-		if not finer.is_empty() and float(finer["total"]) < float(best["total"]):
+		if not finer.is_empty() and float(finer["score"]) < float(best["score"]):
 			best = finer
 		_log("refined grid: %s" % str(best))
 	var t_dep := float(best["t_dep"])
@@ -866,19 +905,32 @@ static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String
 		return _plan_again_cold(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 	if solved.is_empty():
 		_log("The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"]))
+		# (0.3.61) The position of the slider asked for a flight that cannot be aimed: the next slower option of the slider is tried.
+		var slider_used := float(PlanOptions.last.get("slider", -1.0))
+		if _fallback_steps < FALLBACK_MAX_STEPS and slider_used > 0.0:
+			_fallback_steps += 1
+			PlanOptions.slider = maxf(slider_used - FALLBACK_STEP, 0.0)
+			_log("trying the slider at %.2f instead of %.2f" % [PlanOptions.slider, slider_used])
+			var slower := _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
+			if not slower.has("error"):
+				slower["route_note"] = (str(slower.get("route_note", "")) + " The flight the slider asked for could not be aimed; this is the next slower option.").strip_edges()
+			return slower
 		return {"error": "The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"])}
 	var ctx_out := {"origin": origin_id, "target": target_id, "frame": frame, "up": up, "sibling": sibling, "orbit": orbit,
 			"rp_t": rp_t, "ra_t": ra_t, "sgn": sgn, "origin_dir": Kepler.direction(orbit_segment), "mu_t": mu_t}
 	if aero_aim_rp <= 0.0 and not up and not capture_at_apoapsis:
 		_warm = {"key": warm_key, "t_dep": t_dep, "tof_days": tof_days, "burn_state": burn_state, "dv": solved["dv"]}
-	return _assemble(ctx_out, burn_state, solved, correction)
+	var made := _assemble(ctx_out, burn_state, solved, correction)
+	if not made.has("error") and not PlanOptions.last.is_empty():
+		made["tradeoff"] = PlanOptions.last.duplicate(true)   # (0.3.58) for the slider
+	return made
 
 
 ## (0.3.28) The warm start did not work out: the plan again from scratch (the cache is cleared, so plan() takes the whole way).
 static func _plan_again_cold(origin_id: String, orbit_segment: Dictionary, target_id: String, t_start: float, orbit: Dictionary, rp_t: float, ra_t: float) -> Dictionary:
 	_log("the warm start did not work out, planning again from scratch")
 	_warm = {}
-	return plan(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
+	return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 
 
 ## (0.3.19) Planet to planet, from the burn state: stage 1 (the path in the space of the Sun passes the aim point) and then the invisible

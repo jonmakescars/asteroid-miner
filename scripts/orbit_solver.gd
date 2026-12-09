@@ -18,6 +18,7 @@ extends RefCounted
 const TIME_SAMPLES := 180      # burn times tried in one revolution
 const RADIUS_SAMPLES := 24     # radii of the other apsis of the two-burn solution
 const REFINE_SAMPLES := 24     # burn times tried again round the best one
+const TIE_KMS := 1.0e-3          # (0.3.58) a way must be cheaper than the best by more than this (1 m/s) to replace it: the earliest of equal ways stays
 const MAX_HORIZON_DAYS := 40.0
 const OPEN_HORIZON_DAYS := 2.0     # (0.3.19) on an open course the burn times are scanned this far ahead
 const EXACT_ROOT_STEPS := 40       # (0.3.45) bisection steps when a burn time is worked out exactly (a crossing, an angle, an apsis)
@@ -89,7 +90,7 @@ static func burn_to_orbit(r: Array, v_old: Array, mu: float, rp: float, ra: floa
 ## The cheapest way to the orbit (rp, ra) from the state (r0, v0 at jd0) with a burn between jd0 and jd0 + horizon_days (in steps of
 ## `samples` from jd_from to jd_to). Returns {} or {"cost", "kind" ("one burn" or "two burns"), "t1", "r1", "v1" (before burn 1),
 ## "v1_after", and for two burns "t2", "r2", "v2" (before burn 2) }.
-static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: float, sgn: float, jd_from: float, jd_to: float, samples: int, target_axis: float = NAN) -> Dictionary:
+static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: float, sgn: float, jd_from: float, jd_to: float, samples: int, target_axis: float = NAN, collect: Array = []) -> Dictionary:
 	var best := {}
 	var best_cost := INF
 	var radius := Trajectory.radius_of(frame)
@@ -104,12 +105,13 @@ static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: fl
 			continue
 		if rn1 > soi_limit:
 			break   # (0.3.19) the burn must be made inside the space of the body
+		# (0.3.58) The cheapest way for this burn time; every burn time is an option for the choice between time and fuel (collect).
+		var here := {}
+		var here_cost := INF
 		var single := burn_to_orbit(r1, v1, mu, rp, ra, sgn, target_axis)
 		if not single.is_empty():
-			var c1 := float(single["score"])
-			if c1 < best_cost:
-				best_cost = c1
-				best = {"cost": c1, "kind": "one burn", "t1": t, "r1": r1, "v1": v1, "v1_after": single["v_new"], "how": "the cheapest burn time"}
+			here_cost = float(single["score"])
+			here = {"cost": here_cost, "kind": "one burn", "t1": t, "r1": r1, "v1": v1, "v1_after": single["v_new"], "how": "the cheapest burn time"}
 		var radial := _scale(r1, 1.0 / rn1)
 		var tangent := _scale(_rot90(radial), sgn)
 		for j in RADIUS_SAMPLES + 1:
@@ -120,7 +122,7 @@ static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: fl
 			var v_i := sqrt(maxf(mu * (2.0 / rn1 - 1.0 / a_i), 0.0))
 			var v_after1 := _scale(tangent, v_i)
 			var dv1 := Trajectory._len(Trajectory._sub(v_after1, v1))
-			if dv1 >= best_cost:
+			if dv1 >= here_cost:
 				continue
 			var rb := _scale(radial, -r2)
 			var vb := _scale(_rot90(_scale(rb, 1.0 / r2)), sgn * sqrt(maxf(mu * (2.0 / r2 - 1.0 / a_i), 0.0)))
@@ -128,11 +130,17 @@ static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: fl
 			if second.is_empty():
 				continue
 			var total := dv1 + float(second["score"])
-			if total < best_cost:
-				best_cost = total
-				best = {"cost": total, "kind": "two burns", "t1": t, "r1": r1, "v1": v1, "v1_after": v_after1,
+			if total < here_cost:
+				here_cost = total
+				here = {"cost": total, "kind": "two burns", "t1": t, "r1": r1, "v1": v1, "v1_after": v_after1,
 						"t2": t + PI * sqrt(a_i * a_i * a_i / mu) / Trajectory.DAY_S, "r2": rb, "v2": vb, "v2_after": second["v_new"],
 						"how": "the cheapest burn times"}
+		if here.is_empty():
+			continue
+		collect.append(here)
+		if here_cost < best_cost - TIE_KMS:   # (the earliest of ways that cost the same within TIE_KMS stays)
+			best_cost = here_cost
+			best = here
 	return best
 
 
@@ -335,30 +343,45 @@ static func plan_from_state(state: Dictionary, orbit: Dictionary, rp_t: float, r
 	var axis_rad := NAN
 	if not OrbitControl.is_circular(rp_t, ra_t):
 		axis_rad = deg_to_rad(float(orbit.get("offset_deg", 0.0)))
-	var best := _scan(frame, state, mu, rp_t, ra_t, sgn, t_earliest, t_earliest + horizon_days, TIME_SAMPLES, axis_rad)
+	var collect: Array = []   # (0.3.58) the cheapest way for every burn time tried: the options of the choice between time and fuel
+	var best := _scan(frame, state, mu, rp_t, ra_t, sgn, t_earliest, t_earliest + horizon_days, TIME_SAMPLES, axis_rad, collect)
 	if best.is_empty():
 		return {"error": "No way to that orbit was found from here."}
 	best = _without_idle_burn(best)
 	var step := horizon_days / float(TIME_SAMPLES)
-	var refined := _scan(frame, state, mu, rp_t, ra_t, sgn, maxf(t_earliest, float(best["t1"]) - step), float(best["t1"]) + step, REFINE_SAMPLES, axis_rad)
-	if not refined.is_empty() and float(refined["cost"]) < float(best["cost"]):
+	var refined := _scan(frame, state, mu, rp_t, ra_t, sgn, maxf(t_earliest, float(best["t1"]) - step), float(best["t1"]) + step, REFINE_SAMPLES, axis_rad, collect)
+	if not refined.is_empty() and float(refined["cost"]) < float(best["cost"]) - TIE_KMS:
 		best = refined
 	# The candidates that end on the right axis, and the best of each kind (kept in the plan for the choice between time and fuel).
 	var options: Array = [{"how": str(best["how"]), "cost": float(best["cost"]), "days": _end_time(best) - t_earliest}]
 	if not is_nan(axis_rad):
 		var seen := {}
 		for cand: Dictionary in _exact_candidates(frame, state, mu, rp_t, ra_t, sgn, axis_rad, t_earliest, t_earliest + horizon_days, TIME_SAMPLES):
+			collect.append(cand)
 			var how := str(cand["how"])
 			if not seen.has(how) or float(cand["cost"]) < float((seen[how] as Dictionary)["cost"]):
 				seen[how] = cand
-			if float(cand["cost"]) < float(best["cost"]) - 1e-9:
+			if float(cand["cost"]) < float(best["cost"]) - TIE_KMS:
 				best = cand
 		for how in seen.keys():
 			var c: Dictionary = seen[how]
 			options.append({"how": str(how), "cost": float(c["cost"]), "days": _end_time(c) - t_earliest})
 	best = _without_idle_burn(best)
-	print("[OrbitSolver] orbit change, %d candidate kinds (burns plus axis turn, km/s, days): %s; chosen: %s" % [options.size(), str(options), str(best["how"])])
-	return _assemble(frame, mu, best, orbit, rp_t, ra_t, old_dir, new_dir, options, open_course)
+	# (0.3.58) The choice between time and fuel (PlanOptions): the ways that no other way beats on both, the one the slider asks for.
+	var picks: Array = []
+	for way: Dictionary in collect:
+		var plain := _without_idle_burn(way)
+		picks.append({"dv": float(plain["cost"]), "days": _end_time(plain) - t_earliest, "way": plain})
+	var chosen := PlanOptions.choose(picks, GameState.dv_left_kms() / 1.05)
+	var fuel_best := str(best["how"])
+	if not chosen.is_empty():
+		best = chosen["way"]
+	print("[OrbitSolver] orbit change, %d candidate kinds (burns plus axis turn, km/s, days): %s; chosen: %s (cheapest: %s); time and fuel: %s" % [
+			options.size(), str(options), str(best["how"]), fuel_best, str(PlanOptions.last.get("front", []))])
+	var result := _assemble(frame, mu, best, orbit, rp_t, ra_t, old_dir, new_dir, options, open_course)
+	if not PlanOptions.last.is_empty():
+		result["tradeoff"] = PlanOptions.last.duplicate(true)
+	return result
 
 
 ## (0.3.55) Gives a plan the fields of every other plan (the flight in legs): its one transfer orbit, from the burn at t_dep. The plans of an
@@ -703,8 +726,4 @@ static func _end_time(c: Dictionary) -> float:
 
 
 static func _span_text(days: float) -> String:
-	if days < 1.0 / 24.0:
-		return "%.0f min" % maxf(0.0, days * 1440.0)
-	if days < 1.0:
-		return "%.1f h" % (days * 24.0)
-	return "%.1f d" % days
+	return UnitFormat.duration(maxf(days, 0.0))   # (0.3.61) days, hours, minutes and seconds

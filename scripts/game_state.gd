@@ -1220,6 +1220,9 @@ static func plan_transfer_leg(a_plan: Dictionary) -> Dictionary:
 ## to the new one (see morph_at).
 static func set_morph_times(a_plan: Dictionary, transfer_leg: Dictionary) -> void:
 	transfer_leg["morph_days"] = burn_days(float(a_plan["dv_departure"]))
+	var orbit_change := bool(a_plan.get("orbit_change", false))   # (0.3.61) the burns of an orbit change show the real orbit through the burn point (morph_at)
+	if orbit_change:
+		transfer_leg["burn_morph"] = true
 	var aero: Dictionary = a_plan.get("aero", {})
 	var aero_used: bool = aero.get("enabled", false) and str(aero.get("outcome", "ok")) == "ok"
 	if str(a_plan.get("outcome", "ok")) == "flyby" and aero.get("enabled", false):
@@ -1230,6 +1233,8 @@ static func set_morph_times(a_plan: Dictionary, transfer_leg: Dictionary) -> voi
 	var captures: Array = a_plan.get("capture_legs", [])
 	for i in captures.size():
 		var capture_leg: Dictionary = captures[i]
+		if orbit_change:
+			capture_leg["burn_morph"] = true
 		capture_leg["is_pass"] = aero_used and i < int(aero["n"])
 		capture_leg["heat_peak"] = heat_effect_strength(float(aero.get("peak_flux", 0.0))) if capture_leg["is_pass"] else 0.0
 		if aero_used and i < int(aero["n"]):
@@ -1544,6 +1549,13 @@ static func morph_at(jd: float) -> Dictionary:
 			var wide := view_radius_km(str(leg["parent"]), jd) * 1.5
 			old_segment = AeroBraking._ellipse(1.0, rp_new, maxf(wide, rp_new * 2.0), jd, float(new_segment["argument_of_periapsis_deg"]), 0.0, Kepler.direction(new_segment))
 		var w := (jd - t0) / span
+		if leg.get("burn_morph", false) and not leg.get("axis_turn", false) and str(before["parent"]) == str(leg["parent"]):
+			# (0.3.61) A burn of an orbit change (closed to closed): the ship stays at the burn point and its velocity changes from the old one
+			# to the new one, so the orbit shown is the real orbit through that point (periapsis and apoapsis move, the burn point stays on it),
+			# not a blend of the two orbits (which turned the axis of the old orbit round to the new one).
+			var through := _burn_state_orbit(old_segment, new_segment, str(leg["parent"]), float(leg["t_start"]), jd, w)
+			if not through.is_empty():
+				return {"parent": str(leg["parent"]), "segment": through}
 		if leg.get("axis_turn", false) and str(before["parent"]) == str(leg["parent"]):
 			var turning := _axis_turn_orbit(old_segment, new_segment, float(leg["t_start"]), w)
 			if not turning.is_empty():

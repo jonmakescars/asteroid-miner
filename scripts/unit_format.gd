@@ -31,6 +31,23 @@ static func length_unit() -> String:
 	return "mi" if imperial() else "km"
 
 
+## (0.3.61) A time span (days) as days, hours, minutes and seconds, from the largest unit that is used down to seconds ("3 d 2 h 10 min 5 s",
+## "1 h 6 min 0 s", "42 min 5 s"); units larger than the first one used are left off. The same in both unit systems.
+static func duration(days: float) -> String:
+	var total := int(round(absf(days) * 86400.0))
+	var d := int(floor(total / 86400.0))
+	var h := int(floor((total - d * 86400) / 3600.0))
+	var m := int(floor((total - d * 86400 - h * 3600) / 60.0))
+	var s := total - d * 86400 - h * 3600 - m * 60
+	if d > 0:
+		return "%d d %d h %d min %d s" % [d, h, m, s]
+	if h > 0:
+		return "%d h %d min %d s" % [h, m, s]
+	if m > 0:
+		return "%d min %d s" % [m, s]
+	return "%d s" % s
+
+
 ## Speeds in km/s, or miles per second.
 static func speed_kms(kms: float) -> float:
 	return kms / KM_PER_MILE if imperial() else kms

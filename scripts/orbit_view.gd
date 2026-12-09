@@ -169,6 +169,12 @@ var aero_row: HFlowContainer
 var rescue_row: HFlowContainer   # (0.3.50) the rescue burn for a ship on an orbit that dips into the atmosphere
 var rescue_check: CheckButton
 var rescue_locked := false   # (0.3.54) the rest of the planner is greyed out and locked while the rescue burn is selected
+var tradeoff_row: HFlowContainer   # (0.3.58) the slider between the least fuel and the least time
+var tradeoff_slider: HSlider
+var tradeoff_label: Label
+var tradeoff_dragging := false
+var _slider_recalc := false   # (0.3.61) the calculation was asked for by the slider
+var plan_slider := -1.0            # the position the player set (0 least fuel, 1 least time), -1: the planner starts at the knee of the curve
 var aero_check: CheckButton
 var passes_edit: LineEdit   # (0.3.21: a text box, was a slider) the number of aerobraking passes, 1 to AeroBraking.MAX_PASSES
 var passes_label: Label
@@ -248,6 +254,25 @@ func _build_ui() -> void:
 	rescue_check.text = "Rescue burn: raise the orbit out of the atmosphere"
 	rescue_check.toggled.connect(func(_pressed: bool) -> void: _on_calculate())   # (0.3.50) works the route out again, as a rescue burn or as before
 	rescue_row.add_child(rescue_check)
+	tradeoff_row = bar.add_row()
+	var fuel_end := Label.new()
+	fuel_end.text = "Least fuel"
+	tradeoff_row.add_child(fuel_end)
+	tradeoff_slider = HSlider.new()
+	tradeoff_slider.min_value = 0.0
+	tradeoff_slider.max_value = 1.0
+	tradeoff_slider.step = 0.005
+	tradeoff_slider.custom_minimum_size = Vector2(260, 40)
+	tradeoff_slider.drag_started.connect(func() -> void: tradeoff_dragging = true)
+	tradeoff_slider.drag_ended.connect(func(_changed: bool) -> void:
+		tradeoff_dragging = false
+		_on_tradeoff_released())   # (0.3.58) the route is worked out again with the exchange rate of the new position
+	tradeoff_row.add_child(tradeoff_slider)
+	var time_end := Label.new()
+	time_end.text = "Least time"
+	tradeoff_row.add_child(time_end)
+	tradeoff_label = Label.new()
+	tradeoff_row.add_child(tradeoff_label)
 	aero_row = bar.add_row()
 	aero_check = CheckButton.new()
 	aero_check.text = "Aerobrake"
@@ -760,6 +785,7 @@ func _fill_destinations(keep_id: String) -> void:
 
 
 func _on_target_changed() -> void:
+	plan_slider = -1.0   # (0.3.58) another destination has other options: the slider starts at the knee again
 	var route_open: bool = not route_draft.is_empty() or (not plan.is_empty() and not bool(plan["committed"]))
 	if GameState.ship_in_transit() and not route_open:
 		_drop_draft(false)   # another destination was picked: the draft of the old one is no longer meant
@@ -886,6 +912,7 @@ func _open_route_draft() -> void:
 		message = "The ship is on an open course round %s (a flyby after an abort). A new course cannot be planned from it yet; wait until it has left, or reset the game." % GameState.ship_frame().capitalize()
 		return
 	rescue_check.set_pressed_no_signal(false)   # (0.3.50) a new planner starts without the rescue burn
+	plan_slider = -1.0   # (0.3.58) ... and with the slider at the knee of the curve
 	# A new orbit around the body the ship is at starts from the current orbit, not from an earlier choice.
 	if not parked.is_empty() and target_id == str(parked["parent"]):
 		GameState.target_orbits.erase(target_id)
@@ -975,6 +1002,7 @@ func _on_calculate() -> void:
 ## goes back to showing the course the ship is following.
 func _cancel_plan() -> void:
 	rescue_check.set_pressed_no_signal(false)
+	plan_slider = -1.0
 	if not plan.is_empty():
 		GameState.target_orbits.erase(str(plan["target_id"]))
 	if not route_draft.is_empty():
@@ -997,6 +1025,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 	if _plan_thread != null:
 		return   # (0.3.17) a course is being calculated; nothing can start another one
 	FlightPlanner.rescue_mode = rescue_check.button_pressed and _rescue_available()   # (0.3.50)
+	PlanOptions.slider = plan_slider   # (0.3.58) the planners choose between time and fuel with this position (-1: the knee of the curve)
+	PlanOptions.last = {}
 	var target_id := _selected_target_id()
 	if _open_course_blocks(target_id):
 		# (0.3.2) the old planners work from an ellipse; (0.3.19) the in-flight planner (FlightPlanner) also plans from a hyperbola
@@ -1117,8 +1147,13 @@ func _exit_tree() -> void:
 func _apply_plan_result(result: Dictionary, aero_was_off: bool) -> void:
 	paused = true
 	AeroBraking.request = {"mode": "auto"}   # (0.3.21) the request of the player's aerobraking settings is used up
+	var from_slider := _slider_recalc
+	_slider_recalc = false
 	if result.has("error"):
-		if not route_draft.is_empty():
+		if from_slider and route_draft.is_empty() and GameState.saved_plan.is_empty() and not plan.is_empty() and not bool(plan["committed"]):
+			# (0.3.61) No route could be made for the position of the slider: the plan on the screen stays (the planner used to close itself).
+			plan_slider = float((plan.get("tradeoff", {}) as Dictionary).get("slider", -1.0))
+		elif not route_draft.is_empty():
 			plan = {}   # (0.3.18) the planner stays open on the target orbit: change it and calculate again
 		else:
 			plan = GameState.saved_plan if not GameState.saved_plan.is_empty() else {}
@@ -1128,6 +1163,8 @@ func _apply_plan_result(result: Dictionary, aero_was_off: bool) -> void:
 		route_draft = {}
 		plan = result
 		message = str(result.get("route_note", ""))
+		if plan_slider >= 0.0 and plan.has("tradeoff"):
+			plan_slider = float((plan["tradeoff"] as Dictionary).get("slider", plan_slider))   # (0.3.61) the position that was used (a lower one if the flight could not be aimed)
 		if aero_was_off and plan["aero"]["available"]:
 			AeroBraking.reserve_kms = float(plan.get("via_reserve_kms", 0.0))
 			AeroBraking.apply(plan, false, int(plan["aero"]["n"]), float(plan["aero"]["h_km"]))
@@ -1148,6 +1185,7 @@ func _on_target_orbit_changed(rp_alt_km: float, ra_alt_km: float, offset_deg: fl
 	if route_draft.is_empty() and (plan.is_empty() or plan["committed"]):
 		return
 	GameState.target_orbits[target_id] = orbit
+	plan_slider = -1.0   # (0.3.58) another target orbit has other options
 	var kept_aero: Dictionary = route_draft.get("aero", {})
 	if kept_aero.is_empty() and not plan.is_empty() and bool(plan.get("aero", {}).get("available", false)) and not bool(plan["aero"]["enabled"]):
 		kept_aero = {"mode": "off", "n": 1, "h_km": -1.0}   # (0.3.22) aerobraking switched off stays off
@@ -1684,6 +1722,10 @@ func _update_ui() -> void:
 	aero_row.visible = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
 			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
 	rescue_row.visible = planner_row.visible and _rescue_available()
+	# (0.3.61) The slider row is there for every plan that is not launched; where there is no choice it is greyed out and locked, with the reason.
+	tradeoff_row.visible = planner_row.visible and not plan.is_empty() and not bool(plan["committed"])
+	if tradeoff_row.visible:
+		_sync_tradeoff()
 	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
 	_update_rescue_lock()
 	shield_button.visible = at_yard and GameState.shield_used_mj_m2 > 0.0
@@ -1691,6 +1733,55 @@ func _update_ui() -> void:
 	bar.set_design_visible(GameState.design_available(frame_id))
 	bar.refresh()
 	info_label.text = _info_bbcode(_info_text())
+
+
+## (0.3.58) Is there a choice between time and fuel for the plan on the screen: a plan that is not launched, with at least two options that no
+## other option beats (PlanOptions). (0.3.61) Aerobraking does not matter: it changes the cost of the capture, not the choice of the flight.
+func _tradeoff_available() -> bool:
+	return _tradeoff_reason() == ""
+
+
+## (0.3.61) Why the slider is greyed out: "" if there is a choice.
+func _tradeoff_reason() -> String:
+	if plan.is_empty() or bool(plan["committed"]):
+		return "no route"
+	if bool(plan.get("rescue", false)):
+		return "no choice for a rescue burn"
+	if not plan.has("tradeoff"):
+		return "no choice for this route yet"
+	if ((plan["tradeoff"] as Dictionary).get("front", []) as Array).size() < 2:
+		return "only one option"
+	return ""
+
+
+## (0.3.58) Shows the position of the plan on the slider, and what the plan costs: for example "1.8 km/s, 20 h". (0.3.61) Greyed out and locked,
+## with the reason, where there is no choice.
+func _sync_tradeoff() -> void:
+	var reason := _tradeoff_reason()
+	var cost_text := PlanOptions.describe(float(plan["dv_departure"]) + float(plan["dv_arrival"]), maxf(float(plan["t_arr"]) - time_jd, 0.0))
+	if reason == "":
+		var info: Dictionary = plan["tradeoff"]
+		if not tradeoff_dragging:
+			tradeoff_slider.set_value_no_signal(float(info.get("slider", 0.5)))
+		tradeoff_slider.editable = _plan_thread == null
+		tradeoff_row.modulate = Color(1, 1, 1, 1)
+		tradeoff_label.text = cost_text
+	else:
+		tradeoff_slider.set_value_no_signal(0.5)
+		tradeoff_slider.editable = false
+		tradeoff_row.modulate = Color(1, 1, 1, 0.4)
+		tradeoff_label.text = "%s (%s)" % [cost_text, reason]
+
+
+## (0.3.58) The slider was let go: the route is worked out again with the exchange rate of this position.
+func _on_tradeoff_released() -> void:
+	if _plan_thread != null:
+		return
+	plan_slider = tradeoff_slider.value
+	_slider_recalc = true   # (0.3.61) if no route can be made for this position the plan stays as it was
+	_on_calculate()
+	if _plan_thread == null:
+		_slider_recalc = false   # (the calculation was not started, or was done on the spot)
 
 
 ## (0.3.54) While the rescue burn is selected the rest of the planner is greyed out and locked: the destination, the aerobraking controls and
@@ -1720,9 +1811,7 @@ func _update_rescue_lock() -> void:
 
 
 func _span_text(days: float) -> String:
-	if absf(days) < 2.0:
-		return "%.1f h" % (days * 24.0)
-	return "%.1f days" % days
+	return UnitFormat.duration(days)   # (0.3.61) days, hours, minutes and seconds
 
 
 func _fuel_text() -> String:
@@ -2247,8 +2336,12 @@ func _draw_new_plan_flight(frame_id: String, centre: Vector2, px_per_km: float) 
 			have_previous = true
 			if t >= t_last:
 				break
-			var gap := maxf(rel.length() - 0.0, 0.05 * radius_km)
+			# (0.3.60) A leg round the body of the view has steps of 4% of its distance (the floor of 5% of the view radius made the first steps of
+			# an orbit change thousands of km long, a straight chord next to the body), and the first step is the shortest (the speed is not known yet).
+			var gap := rel.length() if str(leg["parent"]) == frame_id else maxf(rel.length(), 0.05 * radius_km)
 			var step_days_next := clampf(0.04 * gap / speed / 86400.0, 30.0 / 86400.0, 0.25)
+			if _k == 0:
+				step_days_next = 30.0 / 86400.0
 			step_days_last = step_days_next
 			t = minf(t + step_days_next, t_last)
 		if line.size() > 1:
