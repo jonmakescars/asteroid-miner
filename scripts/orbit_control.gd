@@ -141,6 +141,22 @@ func set_orbit(rp_alt_km: float, ra_alt_km: float, offset: float, way := 1) -> v
 	_syncing = false
 
 
+## (0.3.54) Greys the whole control out and locks it (the rescue burn is planned for the orbit the ship is on, not for a target orbit). Unlocking
+## puts the circular-orbit state of the axis offset back.
+func set_locked(locked: bool) -> void:
+	for child in get_children():
+		if child is Label:
+			(child as Label).modulate = Color(1, 1, 1, 0.4 if locked else 1.0)
+		elif child is SpinBox:
+			(child as SpinBox).editable = not locked
+		elif child is HSlider:
+			(child as HSlider).editable = not locked
+		elif child is CheckButton:
+			(child as CheckButton).disabled = locked
+	if not locked:
+		set_orbit(rp_alt, ra_alt, offset_deg, direction)
+
+
 ## Slider position (0 .. log10 range) for an altitude: logarithmic, so that both low orbits and far
 ## orbits are easy to set.
 func _to_slider(altitude_km: float) -> float:

@@ -27,7 +27,6 @@ const SHIP_VELOCITY_STEP_DAYS := 60.0 / 86400.0
 const RING_RADIUS_PX := 10.0
 const RING_BELOW_PX := 2.0         # a body whose true radius is smaller than this many pixels gets a ring around it
 const ORBIT_SAMPLES := 160
-const TRANSFER_PATH_POINTS := 240   # points of the planned transfer course in the view of its own body
 # Orbit lines fade in with the size of the view of their body on the screen (radius of the view in pixels, zooming
 # out) and out when the view is many times bigger than the screen (in half-screens, zooming in). 10bk: 16-60 px and 1.6-5.
 ## Atmospheric halo layers (atmo_day / atmo_twilight): turn them if the pack draws the Sun on another side than the right.
@@ -167,6 +166,9 @@ var deploy_button: Button
 var buy_button: Button
 var shield_button: Button
 var aero_row: HFlowContainer
+var rescue_row: HFlowContainer   # (0.3.50) the rescue burn for a ship on an orbit that dips into the atmosphere
+var rescue_check: CheckButton
+var rescue_locked := false   # (0.3.54) the rest of the planner is greyed out and locked while the rescue burn is selected
 var aero_check: CheckButton
 var passes_edit: LineEdit   # (0.3.21: a text box, was a slider) the number of aerobraking passes, 1 to AeroBraking.MAX_PASSES
 var passes_label: Label
@@ -241,6 +243,11 @@ func _build_ui() -> void:
 	launch_dialog.dialog_autowrap = true
 	launch_dialog.wrap_controls = true
 	add_child(launch_dialog)
+	rescue_row = bar.add_row()
+	rescue_check = CheckButton.new()
+	rescue_check.text = "Rescue burn: raise the orbit out of the atmosphere"
+	rescue_check.toggled.connect(func(_pressed: bool) -> void: _on_calculate())   # (0.3.50) works the route out again, as a rescue burn or as before
+	rescue_row.add_child(rescue_check)
 	aero_row = bar.add_row()
 	aero_check = CheckButton.new()
 	aero_check.text = "Aerobrake"
@@ -878,6 +885,7 @@ func _open_route_draft() -> void:
 	if _open_course_blocks(target_id):
 		message = "The ship is on an open course round %s (a flyby after an abort). A new course cannot be planned from it yet; wait until it has left, or reset the game." % GameState.ship_frame().capitalize()
 		return
+	rescue_check.set_pressed_no_signal(false)   # (0.3.50) a new planner starts without the rescue burn
 	# A new orbit around the body the ship is at starts from the current orbit, not from an earlier choice.
 	if not parked.is_empty() and target_id == str(parked["parent"]):
 		GameState.target_orbits.erase(target_id)
@@ -907,6 +915,17 @@ func _calculate_for_atmosphere() -> void:
 	if target_id == GameState.ship_body() or target_id == GameState.ship_frame():
 		return
 	_on_calculate()
+
+
+## (0.3.50) Is a rescue burn possible now: the planner is open for a new orbit round the body the ship is at, and the orbit the ship is on
+## dips into the atmosphere of the body (the ship decays)?
+func _rescue_available() -> bool:
+	if route_draft.is_empty() and (plan.is_empty() or bool(plan["committed"])):
+		return false
+	var state := Trajectory.ship_state(time_jd)   # (0.3.51) also in flight: on the capture orbit before the first apoapsis the leg is not an orbit leg yet
+	if _selected_target_id() != str(state["frame"]):
+		return false
+	return OrbitSolver.state_dips_into_atmosphere(state)
 
 
 ## (0.3.19) Does an open course (a hyperbola: a flyby after an abort, or the escape from a planet) stop the planner? Not when the new in-flight
@@ -955,6 +974,7 @@ func _on_calculate() -> void:
 ## Cancel: forgets the orbit chosen for this destination and closes the planner. A course change in flight
 ## goes back to showing the course the ship is following.
 func _cancel_plan() -> void:
+	rescue_check.set_pressed_no_signal(false)
 	if not plan.is_empty():
 		GameState.target_orbits.erase(str(plan["target_id"]))
 	if not route_draft.is_empty():
@@ -976,6 +996,7 @@ func _cancel_plan() -> void:
 func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 	if _plan_thread != null:
 		return   # (0.3.17) a course is being calculated; nothing can start another one
+	FlightPlanner.rescue_mode = rescue_check.button_pressed and _rescue_available()   # (0.3.50)
 	var target_id := _selected_target_id()
 	if _open_course_blocks(target_id):
 		# (0.3.2) the old planners work from an ellipse; (0.3.19) the in-flight planner (FlightPlanner) also plans from a hyperbola
@@ -1662,12 +1683,40 @@ func _update_ui() -> void:
 	ops_row.visible = true
 	aero_row.visible = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
 			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
+	rescue_row.visible = planner_row.visible and _rescue_available()
 	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
+	_update_rescue_lock()
 	shield_button.visible = at_yard and GameState.shield_used_mj_m2 > 0.0
 	shield_button.disabled = GameState.shield_replace_problem() != ""
 	bar.set_design_visible(GameState.design_available(frame_id))
 	bar.refresh()
 	info_label.text = _info_bbcode(_info_text())
+
+
+## (0.3.54) While the rescue burn is selected the rest of the planner is greyed out and locked: the destination, the aerobraking controls and
+## the target orbit. A ship in an emergency has no other mission to plan; the check box (and Cancel, Calculate Route, Launch) stay available.
+func _update_rescue_lock() -> void:
+	var locked := rescue_row.visible and rescue_check.button_pressed
+	if locked:
+		target_picker.disabled = true
+		var dim := Color(1, 1, 1, 0.4)
+		aero_check.disabled = true
+		aero_auto_button.disabled = true
+		passes_edit.editable = false
+		altitude_slider.editable = false
+		altitude_spin.editable = false
+		altitude_minus.disabled = true
+		altitude_plus.disabled = true
+		passes_label.modulate = dim
+		altitude_label.modulate = dim
+		orbit_title.modulate = dim
+		orbit_control.set_locked(true)
+	if locked != rescue_locked:
+		rescue_locked = locked
+		if not locked:
+			orbit_title.modulate = Color(1, 1, 1, 1)
+			orbit_control.set_locked(false)
+			_sync_orbit_control()   # puts the aerobraking and orbit controls back as the plan or draft has them
 
 
 func _span_text(days: float) -> String:
@@ -1846,7 +1895,9 @@ func _info_text() -> String:
 		elif planner_row.visible:
 			lines.append("Choose a destination and press Plan to find the next launch window.")
 		return "\n".join(lines)
-	if plan.get("orbit_change", false):
+	if plan.get("rescue", false):
+		lines.append("Rescue Burn: raising orbit out of the atmosphere.")
+	elif plan.get("orbit_change", false):
 		lines.append("Plan: new orbit around %s" % plan["target_name"])
 	elif plan.get("midflight", false):
 		lines.append("Plan: course change to %s" % plan["target_name"])
@@ -2107,20 +2158,6 @@ func _draw_scene(frame_id: String, centre: Vector2, px_per_km: float) -> void:
 			line.append(_to_screen(point, centre, px_per_km))
 		draw_polyline(line, _fade(Color(1, 1, 1, 0.25)), _lw(1.0), true)
 
-	# Planned transfer path, drawn when the transfer happens around the body at the centre of the view.
-	if not plan.is_empty() and plan["frame"] == frame_id and not plan.get("new_solver", false):
-		var path := PackedVector2Array()
-		# The course the ship flies (B-036): the departure and the approach are stretched into the local courses, as for
-		# the ship (GameState.leg_rel_with_offsets). The points are closer together near both ends, where the course bends.
-		var transfer_leg := GameState.plan_transfer_leg(plan)
-		var points := TRANSFER_PATH_POINTS
-		for i in points + 1:
-			var along := 0.5 - 0.5 * cos(PI * float(i) / float(points))
-			var t := float(plan["t_dep"]) + float(plan["flight_days"]) * along
-			var position_km: Vector2 = Kepler.position_at(plan["transfer_segment"], t) if transfer_leg.is_empty() \
-					else GameState.leg_rel_with_offsets(transfer_leg, frame_id, t)
-			path.append(_to_screen(position_km, centre, px_per_km))
-		draw_polyline(path, _fade(_course(0.9)), _lw(1.5), true)
 	_draw_new_plan_flight(frame_id, centre, px_per_km)
 	_draw_local_route(frame_id, centre, px_per_km)
 	_draw_route_draft(frame_id, centre, px_per_km)
@@ -2178,10 +2215,10 @@ func _draw_new_course(frame_id: String, centre: Vector2, px_per_km: float) -> vo
 		draw_polyline(line, colour, _lw(1.0), true)
 
 
-## (0.3.4) The flight of a plan of the new solver (TransferSolver): its legs, each drawn where it lies inside the view of the body at the
+## (0.3.4) The flight of a plan (since 0.3.55 every plan, also an orbit change and a rendezvous): its legs, each drawn where it lies inside the view of the body at the
 ## centre of the screen (the points are closer together where the course is near that body, so the bend of a flyby shows).
 func _draw_new_plan_flight(frame_id: String, centre: Vector2, px_per_km: float) -> void:
-	if plan.is_empty() or not plan.get("new_solver", false):
+	if plan.is_empty() or not plan.has("flight_legs"):   # (0.3.55) every plan has its flight in legs, also an orbit change and a rendezvous
 		return
 	var radius_km := GameState.view_radius_km(frame_id, time_jd) * 1.2
 	var flight: Array = plan["flight_legs"]
@@ -2198,11 +2235,12 @@ func _draw_new_plan_flight(frame_id: String, centre: Vector2, px_per_km: float) 
 		var step_days_last := 0.001
 		for _k in 900:
 			var rel := GameState.leg_rel_with_offsets(leg, frame_id, t)
-			if rel.length() <= radius_km:
+			if rel.length() <= radius_km or str(leg["parent"]) == frame_id:   # (0.3.56) a leg round the body of the view is drawn whole (an orbit change)
 				line.append(_to_screen(rel, centre, px_per_km))
-			elif line.size() > 1:
-				draw_polyline(line, colour, _lw(1.5), true)
-				line = PackedVector2Array()
+			else:
+				if line.size() > 1:
+					draw_polyline(line, colour, _lw(1.5), true)
+				line = PackedVector2Array()   # (0.3.56) also a single point: it must not be joined to the next one by a straight line
 			if have_previous:
 				speed = maxf(rel.distance_to(previous) / maxf(step_days_last * 86400.0, 1.0), 0.05)
 			previous = rel

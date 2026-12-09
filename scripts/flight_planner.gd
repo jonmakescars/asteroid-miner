@@ -16,6 +16,10 @@ extends RefCounted
 ## Anything else (the Moon in either role) returns {"fallback": true}: the old planner (CourseChange) takes over.
 ## The result is a plan in the format of the game, "midflight": true, "new_solver": true.
 
+## (0.3.50) True while the planner makes a rescue burn (the ship's orbit dips into the atmosphere): set by OrbitView before a calculation,
+## used by plan_parked_here.
+static var rescue_mode := false
+
 const FRAMES := ["earth", "mars", "ceres", "sun", "moon"]   # the spaces the ship can start from
 const TARGETS := ["earth", "mars", "ceres", "moon"]         # the bodies it can be sent to
 const PLANETS := ["earth", "mars", "ceres"]   # (0.3.31) Ceres is planned like a planet: its sphere of influence is large enough (about 77000 km)
@@ -107,6 +111,14 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 		TransferSolver.aero_aim_rp = -1.0   # (an orbit change round the body the ship is at has no aerobraking in the new planner yet)
 	TransferSolver._log("in-flight plan to %s from the state in the space of %s at t=%.4f: r %.1f km, v %.5f km/s; target orbit rp %.1f km, ra %.1f km" % [
 			target_id, frame, t_burn, Trajectory._len(state["r"]), Trajectory._len(state["v"]), rp_t, ra_t])
+	if rescue_mode and kind == "here":
+		# (0.3.51) A ship in flight on an orbit that dips into the atmosphere (the capture orbit before the first apoapsis, for example): the rescue burn.
+		var shown_orbit: Dictionary = GameState.target_orbits.get(target_id, default_target_orbit(target_id))
+		var rescue := OrbitSolver.rescue_plan_from_state(state, shown_orbit)
+		if not rescue.has("error"):
+			rescue["midflight"] = true
+			rescue["aero_skip"] = true
+		return rescue
 	var result := _dispatch_course(kind, state, target_id, orbit, aim_rp, rp_t, ra_t, sgn, side)
 	# (0.3.45) The capture at the periapsis leaves a large turn of the axis (the case of a clockwise orbit round a planet the ship comes to from
 	# the other side): the course aimed at the apoapsis of the target orbit is planned too, and the cheaper of the two is kept.
@@ -480,6 +492,7 @@ static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionar
 				revs, "" if revs == 1 else "s", OrbitSolver._span_text(t2 - t1), dv * 1000.0],
 	}
 	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	OrbitSolver.add_flight_legs(plan)
 	AeroBraking._use_propulsive_capture(plan)
 	(plan["capture_legs"] as Array)[0]["t_start"] = t2
 	return plan
@@ -676,6 +689,7 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 				"above" if up else "below"],
 	}
 	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	OrbitSolver.add_flight_legs(plan)
 	AeroBraking._use_propulsive_capture(plan)
 	(plan["capture_legs"] as Array)[0]["t_start"] = t2
 	return plan
@@ -768,6 +782,13 @@ static func parked_aero_possible(body_id: String, segment: Dictionary, target_or
 ## orbit change that waits for its burn (no "midflight"). Where the apoapsis is lowered in an atmosphere, the aerobraking variant of
 ## AeroBraking.orbit_aero_variant (a burn at the apoapsis that lowers the periapsis into the atmosphere) is added, as before.
 static func plan_parked_here(body_id: String, segment: Dictionary, t_start: float, target_orbit: Dictionary) -> Dictionary:
+	if rescue_mode:
+		# (0.3.50) A ship on a decaying orbit: one burn that lifts the periapsis out of the atmosphere (the orbit it leaves is free).
+		var shown: Dictionary = GameState.target_orbits.get(body_id, default_target_orbit(body_id))
+		var rescue := OrbitSolver.rescue_plan(body_id, segment, t_start, shown)
+		if not rescue.has("error"):
+			rescue["midflight"] = false
+		return rescue
 	var body: Dictionary = GameState.bodies[body_id]
 	var radius := float(body["radius_km"])
 	var gm := float(body["gm_km3_s2"])

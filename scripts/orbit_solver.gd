@@ -136,6 +136,26 @@ static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: fl
 	return best
 
 
+## (0.3.56) The way "circularise at an apsis, wait, burn where the circle meets the target orbit" on an orbit that is circular already starts with
+## a burn of 0 m/s: the plan then had a departure with nothing to do, and the real burn half an orbit later. A way whose first burn is smaller
+## than 1 m/s becomes a plan of its second burn alone.
+static func _without_idle_burn(way: Dictionary) -> Dictionary:
+	if str(way.get("kind", "")) != "two burns":
+		return way
+	if Trajectory._len(Trajectory._sub(way["v1_after"], way["v1"])) >= 0.001:
+		return way
+	var single := way.duplicate()
+	single["kind"] = "one burn"
+	single["t1"] = way["t2"]
+	single["r1"] = way["r2"]
+	single["v1"] = way["v2"]
+	single["v1_after"] = way["v2_after"]
+	for key in ["t2", "r2", "v2", "v2_after"]:
+		single.erase(key)
+	single["how"] = str(way["how"]) + " (the first burn is not needed)"
+	return single
+
+
 ## (0.3.45) The state of the target orbit (rp, ra, periapsis at the angle tp in radians, direction sgn) at the angle phi seen from the centre:
 ## {"r", "v", "rad"}.
 static func target_state(phi: float, mu: float, rp: float, ra: float, tp: float, sgn: float) -> Dictionary:
@@ -318,6 +338,7 @@ static func plan_from_state(state: Dictionary, orbit: Dictionary, rp_t: float, r
 	var best := _scan(frame, state, mu, rp_t, ra_t, sgn, t_earliest, t_earliest + horizon_days, TIME_SAMPLES, axis_rad)
 	if best.is_empty():
 		return {"error": "No way to that orbit was found from here."}
+	best = _without_idle_burn(best)
 	var step := horizon_days / float(TIME_SAMPLES)
 	var refined := _scan(frame, state, mu, rp_t, ra_t, sgn, maxf(t_earliest, float(best["t1"]) - step), float(best["t1"]) + step, REFINE_SAMPLES, axis_rad)
 	if not refined.is_empty() and float(refined["cost"]) < float(best["cost"]):
@@ -335,7 +356,27 @@ static func plan_from_state(state: Dictionary, orbit: Dictionary, rp_t: float, r
 		for how in seen.keys():
 			var c: Dictionary = seen[how]
 			options.append({"how": str(how), "cost": float(c["cost"]), "days": _end_time(c) - t_earliest})
+	best = _without_idle_burn(best)
 	print("[OrbitSolver] orbit change, %d candidate kinds (burns plus axis turn, km/s, days): %s; chosen: %s" % [options.size(), str(options), str(best["how"])])
+	return _assemble(frame, mu, best, orbit, rp_t, ra_t, old_dir, new_dir, options, open_course)
+
+
+## (0.3.55) Gives a plan the fields of every other plan (the flight in legs): its one transfer orbit, from the burn at t_dep. The plans of an
+## orbit change and of a rendezvous used to have only transfer_segment; with this they are drawn and flown as the plans of the other solvers
+## (the later legs of the flight, mid_legs, are none). label is the name of the leg; an empty label keeps the one the plan has.
+static func add_flight_legs(plan: Dictionary, label := "") -> void:
+	var leg_name := label
+	if leg_name == "" and plan.has("flight_legs"):
+		leg_name = str((plan["flight_legs"] as Array)[0]["label"])
+	if leg_name == "":
+		leg_name = "Orbit change around %s" % str(plan["target_name"])
+	plan["flight_legs"] = [{"parent": str(plan["frame"]), "segment": plan["transfer_segment"], "t_start": float(plan["t_dep"]),
+			"kind": "transfer", "label": leg_name}]
+	plan["mid_legs"] = []
+
+
+## (0.3.50) The plan (the fields of an orbit change) of the chosen way best (one or two burns, see _scan) to the orbit (rp_t, ra_t, orbit).
+static func _assemble(frame: String, mu: float, best: Dictionary, orbit: Dictionary, rp_t: float, ra_t: float, old_dir: int, new_dir: int, options: Array, open_course: bool) -> Dictionary:
 	# The states round the burns, and the segments (orbits) before and after them.
 	var t1 := float(best["t1"])
 	var r1: Array = best["r1"]
@@ -395,8 +436,265 @@ static func plan_from_state(state: Dictionary, orbit: Dictionary, rp_t: float, r
 		"options": options,
 	}
 	result["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	add_flight_legs(result)
 	AeroBraking._use_propulsive_capture(result)
 	(result["capture_legs"] as Array)[0]["t_start"] = t2
+	return result
+
+
+# ---------------------------------------------------------------- (0.3.50) the rescue burn
+
+const RESCUE_MARGIN_KM := 5.0              # the rescue lifts the periapsis this far above the top of the atmosphere
+const RESCUE_ENTRY_MARGIN_DAYS := 0.002    # (about 3 min) the burn is made this long before the ship reaches the atmosphere
+const RESCUE_TIME_SAMPLES := 60            # burn times tried between the earliest one and the entry into the atmosphere
+const RESCUE_REFINE_SAMPLES := 20
+const RESCUE_RADIUS_SAMPLES := 40          # new apoapsis radii tried for one burn time
+
+
+## The radius (km) of the top of the atmosphere (where it starts to matter for the ship), or -1 for a body without one.
+static func atmosphere_top_radius(frame: String) -> float:
+	var body: Dictionary = GameState.bodies[frame]
+	var atmosphere = body.get("atmosphere")
+	if not (atmosphere is Dictionary):
+		return -1.0
+	return float(body["radius_km"]) + AeroBraking.interface_altitude_km(atmosphere)
+
+
+## Does the (closed) orbit dip into the atmosphere of the body, so that the ship decays?
+static func dips_into_atmosphere(frame: String, segment: Dictionary) -> bool:
+	var top := atmosphere_top_radius(frame)
+	if top <= 0.0 or Kepler.is_hyperbolic(segment):
+		return false
+	return float(segment["semi_major_axis_km"]) * (1.0 - float(segment["eccentricity"])) < top
+
+
+## The periapsis and apoapsis radius (km) of the orbit through the state (r, v), or {} on an open orbit.
+static func _apsides(r: Array, v: Array, mu: float) -> Dictionary:
+	var el := Trajectory.elements(r, v, mu)
+	var energy := float(el["energy"])
+	if energy >= -1e-14:
+		return {}
+	var a := -mu / (2.0 * energy)
+	var e := sqrt(maxf(0.0, 1.0 + 2.0 * energy * float(el["h"]) * float(el["h"]) / (mu * mu)))
+	return {"rp": a * (1.0 - e), "ra": a * (1.0 + e)}
+
+
+## The cheapest burn at the state (r, v_old) that leaves an orbit with the periapsis at rp_min or higher (inside the atmosphere only as high as the
+## present radius): the new apoapsis radius is free (up to ra_cap; it can be lower than the present one, never lower than the new periapsis), and for
+## each of them the burn (burn_to_orbit) is the best of the two ways round. So the burn is a mix of prograde and radial: purely prograde at the
+## apoapsis, partly radial further down. Returns burn_to_orbit's dict plus "ra_new" and "rp_new", or {}.
+static func rescue_burn(r: Array, v_old: Array, mu: float, rp_min: float, ra_cap: float, sgn: float) -> Dictionary:
+	var rn := Trajectory._len(r)
+	var rp_use := minf(rp_min, rn)
+	var from_ra := rn
+	var to_ra := maxf(ra_cap, rn * 1.001)
+	var best := {}
+	var best_score := INF
+	for pass_index in 2:
+		var step := (to_ra - from_ra) / float(RESCUE_RADIUS_SAMPLES)
+		for k in RESCUE_RADIUS_SAMPLES + 1:
+			var ra_new := from_ra + step * float(k)
+			var b := burn_to_orbit(r, v_old, mu, rp_use, ra_new, sgn)
+			if not b.is_empty() and float(b["score"]) < best_score - 1e-12:
+				best_score = float(b["score"])
+				best = b
+				best["ra_new"] = ra_new
+		if best.is_empty():
+			return {}
+		from_ra = maxf(rn, float(best["ra_new"]) - step)
+		to_ra = float(best["ra_new"]) + step
+	best["rp_new"] = rp_use
+	return best
+
+
+## Does the orbit through the state (a closed one) dip into the atmosphere of the body the state is in?
+static func state_dips_into_atmosphere(state: Dictionary) -> bool:
+	var frame := str(state["frame"])
+	var top := atmosphere_top_radius(frame)
+	if top <= 0.0:
+		return false
+	var apsides := _apsides(state["r"], state["v"], Trajectory.gm_of(frame))
+	return not apsides.is_empty() and float(apsides["rp"]) < top
+
+
+## The first time from t0 on at which the radius of the (closed) orbit through (r0, v0) is at least level (upward: the climb out of the atmosphere) or
+## below it (not upward: the entry into it); t0 itself if that is true there already; -1 if it never happens. Worked out from the Kepler equation
+## (0.3.52: stepping through the orbit missed the short dip of a long orbit, for example the fall back to Earth after a lunar escape).
+static func _level_time(r0: Array, v0: Array, mu: float, t0: float, level: float, upward: bool) -> float:
+	var rn := Trajectory._len(r0)
+	if (rn >= level) == upward:
+		return t0
+	var el := Trajectory.elements(r0, v0, mu)
+	var energy := float(el["energy"])
+	if energy >= -1e-14:
+		return -1.0
+	var a := -mu / (2.0 * energy)
+	var e := sqrt(maxf(0.0, 1.0 + 2.0 * energy * float(el["h"]) * float(el["h"]) / (mu * mu)))
+	if e < 1e-9 or level <= a * (1.0 - e) or level >= a * (1.0 + e):
+		return -1.0   # (the radius never gets below or above the level)
+	var n := sqrt(mu / (a * a * a))
+	var ecc_anomaly := atan2(Trajectory._dot(r0, v0) / (e * sqrt(mu * a)), (1.0 - rn / a) / e)
+	var m0 := fposmod(ecc_anomaly - e * sin(ecc_anomaly), TAU)
+	var ecc_level := acos(clampf((1.0 - level / a) / e, -1.0, 1.0))
+	var m_level := ecc_level - e * sin(ecc_level)   # (the mean anomaly after the periapsis at which the radius is the level)
+	var m_target := m_level if upward else TAU - m_level
+	return t0 + fposmod(m_target - m0, TAU) / n / Trajectory.DAY_S
+
+
+## (0.3.53) The state of the ship at the periapsis of the pass through the atmosphere that it is about to make, on the orbit the pass leaves it on:
+## the game's own decay model (GameState._ensure_decay, the same one that carries out the passes) on a copy of the orbit through the state. {} if there
+## is nothing to model (no shield, no pass), {"lost": true} if the ship does not survive the pass.
+static func _after_pass(state: Dictionary) -> Dictionary:
+	if GameState.ship_shield_area_m2 <= 0.0:
+		return {}
+	var frame := str(state["frame"])
+	var mu := Trajectory.gm_of(frame)
+	var leg := {"parent": frame, "kind": "orbit", "segment": Trajectory.segment_from_state(state), "t_start": float(state["t"])}
+	GameState._ensure_decay(leg)
+	var steps: Array = (leg["decay"] as Dictionary)["steps"]
+	if steps.is_empty():
+		return {}
+	var step: Dictionary = steps[0]
+	if bool(step["lost"]):
+		return {"lost": true}
+	var apsides := _apsides(state["r"], state["v"], mu)
+	var rp := float(apsides["rp"])
+	var ra := float(step["ra"])
+	var a_new := 0.5 * (rp + ra)
+	var way := 1.0 if float(state["r"][0]) * float(state["v"][1]) - float(state["r"][1]) * float(state["v"][0]) > 0.0 else -1.0
+	var angle := periapsis_angle(state["r"], state["v"], mu)
+	var r_hat: Array = [cos(angle), sin(angle)]
+	var speed := sqrt(maxf(mu * (2.0 / rp - 1.0 / a_new), 0.0))
+	return {"frame": frame, "t": float(step["t"]), "r": _scale(r_hat, rp), "v": _scale(_rot90(r_hat), speed * way)}
+
+
+## (0.3.50) A plan for a ship on an orbit that dips into the atmosphere (the orbit decays), from a leg of the ship: see rescue_plan_from_state.
+static func rescue_plan(frame: String, segment: Dictionary, t_start: float, shown_orbit: Dictionary) -> Dictionary:
+	if Kepler.is_hyperbolic(segment):
+		return {"error": "The ship is on an open course round %s: a rescue burn cannot be planned from it." % str(GameState.bodies[frame]["name"])}
+	var h := 1.0 / 65536.0
+	var a: Array = Kepler.position_xy(segment, t_start - h)
+	var b: Array = Kepler.position_xy(segment, t_start + h)
+	var k := 1.0 / (2.0 * h * Trajectory.DAY_S)
+	var state := {"frame": frame, "t": t_start, "r": Kepler.position_xy(segment, t_start),
+			"v": [(float(b[0]) - float(a[0])) * k, (float(b[1]) - float(a[1])) * k]}
+	return rescue_plan_from_state(state, shown_orbit)
+
+
+## (0.3.50) One burn that lifts the periapsis out of the atmosphere, made before the ship next reaches the atmosphere, from the state
+## {"frame", "t" (the earliest burn time), "r", "v"}. At the apoapsis if the ship is still rising towards it (the cheapest place); as soon as the ship
+## can start if it is past it. A ship that is inside the atmosphere when it could start waits until it is out of it (0.3.51). The new orbit is free; the
+## player plans the orbit he wants afterwards. shown_orbit is the target orbit of the planner, kept in the plan so that the orbit control does not
+## change. Returns a plan or {"error": text}.
+static func rescue_plan_from_state(state: Dictionary, shown_orbit: Dictionary) -> Dictionary:
+	# (0.3.53) A cancelled mission: the ship still flies the legs of the plan (the aerobraking passes among them) up to the cancelled burn, so the
+	# rescue is planned from the state it is in then (after the passes, at the apoapsis of the capture orbit), not from the orbit it is on now.
+	if GameState.abort_pending_t > float(state["t"]):
+		state = Trajectory.ship_state(GameState.abort_pending_t)
+	var frame := str(state["frame"])
+	var body: Dictionary = GameState.bodies[frame]
+	var top := atmosphere_top_radius(frame)
+	if top <= 0.0:
+		return {"error": "%s has no atmosphere." % str(body["name"])}
+	if not state_dips_into_atmosphere(state):
+		return {"error": "The orbit does not reach the atmosphere of %s: no rescue burn is needed." % str(body["name"])}
+	var mu := Trajectory.gm_of(frame)
+	var radius := Trajectory.radius_of(frame)
+	var t_start := float(state["t"])
+	var r0: Array = state["r"]
+	var v0: Array = state["v"]
+	var rp_min := top + RESCUE_MARGIN_KM
+	# (0.3.53) A ship that is falling into the atmosphere and cannot burn before it gets there flies the pass first: the game's decay model gives the
+	# orbit the pass leaves it on (a lower apoapsis, reached sooner), and the burn is planned on that orbit, not on the orbit the ship is on now.
+	var passed := false
+	if Trajectory._dot(r0, v0) < 0.0:
+		var t_entry_now := _level_time(r0, v0, mu, t_start, top, false)
+		if t_entry_now >= 0.0 and t_entry_now - RESCUE_ENTRY_MARGIN_DAYS <= t_start:
+			var after := _after_pass(state)
+			if bool(after.get("lost", false)):
+				return {"error": "The ship cannot be saved: it does not survive the pass through the atmosphere of %s that it cannot avoid." % str(body["name"])}
+			if not after.is_empty():
+				state = after
+				t_start = float(state["t"])
+				r0 = state["r"]
+				v0 = state["v"]
+				passed = true
+	var el := Trajectory.elements(r0, v0, mu)
+	var old_dir := 1 if float(el["h"]) > 0.0 else -1
+	var apsides := _apsides(r0, v0, mu)
+	# A ship in the atmosphere (or within the margin above it) waits until it is out; then the next entry into the atmosphere is searched.
+	var t_from := _level_time(r0, v0, mu, t_start, rp_min, true)
+	if t_from < 0.0:
+		return {"error": "No rescue burn was found from here."}
+	var rv_from := Trajectory.propagate(r0, v0, mu, (t_from - t_start) * Trajectory.DAY_S)
+	var t_entry := _level_time(rv_from[0], rv_from[1], mu, t_from, top, false)
+	if t_entry < 0.0:
+		return {"error": "The orbit does not reach the atmosphere of %s: no rescue burn is needed." % str(body["name"])}
+	var t_to := maxf(t_from, t_entry - RESCUE_ENTRY_MARGIN_DAYS)
+	var ra_cap := minf(float(apsides["ra"]) * 1.05, 0.9 * Trajectory.soi_of(frame))
+	var best := {}
+	var best_t := t_from
+	var best_cost := INF
+	var samples := RESCUE_TIME_SAMPLES if t_to - t_from > 1e-6 else 0
+	var span_step := (t_to - t_from) / float(maxi(samples, 1))
+	for i in samples + 1:
+		var t := t_from + span_step * float(i)
+		var rv := Trajectory.propagate(r0, v0, mu, (t - t_start) * Trajectory.DAY_S)
+		if Trajectory._len(rv[0]) < radius:
+			continue
+		var cand := rescue_burn(rv[0], rv[1], mu, rp_min, ra_cap, float(old_dir))
+		if not cand.is_empty() and float(cand["score"]) < best_cost - 1e-9:
+			best_cost = float(cand["score"])
+			best = cand
+			best["r1"] = rv[0]
+			best["v1"] = rv[1]
+			best_t = t
+	if best.is_empty():
+		return {"error": "No rescue burn was found from here."}
+	if samples > 0:
+		var lo_t := maxf(t_from, best_t - span_step)
+		var hi_t := minf(t_to, best_t + span_step)
+		for i in RESCUE_REFINE_SAMPLES + 1:
+			var t := lo_t + (hi_t - lo_t) * float(i) / float(RESCUE_REFINE_SAMPLES)
+			var rv := Trajectory.propagate(r0, v0, mu, (t - t_start) * Trajectory.DAY_S)
+			if Trajectory._len(rv[0]) < radius:
+				continue
+			var cand := rescue_burn(rv[0], rv[1], mu, rp_min, ra_cap, float(old_dir))
+			if not cand.is_empty() and float(cand["score"]) < best_cost - 1e-9:
+				best_cost = float(cand["score"])
+				best = cand
+				best["r1"] = rv[0]
+				best["v1"] = rv[1]
+				best_t = t
+	var r1: Array = best["r1"]
+	var v1: Array = best["v1"]
+	var v_new: Array = best["v_new"]
+	var dv: Array = best["dv"]
+	var after := _apsides(r1, v_new, mu)
+	var way: Dictionary = {"cost": best_cost, "kind": "one burn", "t1": best_t, "r1": r1, "v1": v1, "v1_after": v_new,
+			"how": "the cheapest mix of prograde and radial burn that lifts the periapsis"}
+	var orbit := {"rp_alt_km": float(after["rp"]) - radius, "ra_alt_km": float(after["ra"]) - radius,
+			"offset_deg": rad_to_deg(periapsis_angle(r1, v_new, mu)), "dir": old_dir}
+	var result := _assemble(frame, mu, way, orbit, float(after["rp"]), float(after["ra"]), old_dir, old_dir, [], false)
+	# (the orbit the burn leaves is the target of this plan: its axis is the one the burn gives it, so no turn of the axis is left over)
+	result["offset_deg"] = float(result["capture_phase_deg"])
+	(result["target_orbit"] as Dictionary)["offset_deg"] = float(result["capture_phase_deg"])
+	AeroBraking._use_propulsive_capture(result)
+	(result["capture_legs"] as Array)[0]["t_start"] = float(result["t_arr"])
+	result["rescue"] = true
+	result["via_moon_orbit"] = shown_orbit   # (the orbit control keeps showing the player's orbit, not the rescue orbit)
+	var v_hat := _scale(v1, 1.0 / Trajectory._len(v1))
+	var r_hat := _scale(r1, 1.0 / Trajectory._len(r1))
+	var along := Trajectory._dot(dv, v_hat)
+	var radial := Trajectory._dot(dv, r_hat)
+	var note := "Rescue Burn: raising orbit out of the atmosphere. Burn in %s (%.0f m/s: %.0f m/s prograde, %.0f m/s radially %s); the periapsis rises to %.0f km above the surface and the apoapsis becomes %.0f km." % [
+			_span_text(best_t - GameState.time_jd), Trajectory._len(dv) * 1000.0, along * 1000.0, absf(radial) * 1000.0,
+			"outward" if radial >= 0.0 else "inward", float(after["rp"]) - radius, float(after["ra"]) - radius]
+	if passed:
+		note += " The ship cannot avoid the pass through the atmosphere that comes first: the burn is planned on the orbit the pass leaves it on."
+	elif t_from > t_start + 1e-5:
+		note += " The ship is in the atmosphere now: the burn waits until it is out of it."
+	result["burn_note"] = note
 	return result
 
 

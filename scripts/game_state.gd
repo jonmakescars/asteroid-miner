@@ -1194,47 +1194,13 @@ static func _faded(offset: Vector2, moved: Vector2) -> Vector2:
 	return offset * factor * factor
 
 
-## The transfer leg of a plan. The model switches from the orbit around the origin to the transfer orbit
-## (and from it to the orbit around the target) at one point, so the path would jump; from_offset / to_offset
-## hold that jump (relative to the origin / target body) and from_ref / to_ref the transfer's own position
-## there, so that leg_rel_with_offsets can blend it out. parked is the leg the ship leaves (empty during a
-## course change in flight).
-static func transfer_leg_for_plan(a_plan: Dictionary, parked: Dictionary) -> Dictionary:
-	if a_plan.get("new_solver", false):
-		# (0.3.4) A plan of the new solver: the first leg of its flight, as it is (the burn is made on the state of the ship, so
-		# nothing has to be blended; the later legs of the flight are plan["mid_legs"]).
-		var first: Dictionary = (a_plan["flight_legs"] as Array)[0]
-		return {"parent": first["parent"], "segment": first["segment"], "t_start": a_plan["t_dep"], "label": first["label"], "kind": "transfer"}
-	var leg := {"parent": a_plan["frame"], "segment": a_plan["transfer_segment"], "t_start": a_plan["t_dep"],
-			"label": ("Orbit change around %s" if a_plan.get("orbit_change", false) else "Transfer orbit to %s") % a_plan["target_name"],
-			"kind": "transfer"}
-	if not parked.is_empty() and str(parked["parent"]) == str(a_plan["origin_id"]) and not a_plan.get("midflight", false):
-		var base := _leg_rel(leg, str(a_plan["origin_id"]), float(a_plan["t_dep"]))
-		leg["from_body"] = str(a_plan["origin_id"])
-		leg["from_ref"] = base
-		leg["from_offset"] = Kepler.position_at(parked["segment"], float(a_plan["t_dep"])) - base
-	var captures: Array = a_plan.get("capture_legs", [])
-	if not captures.is_empty() and str(captures[0]["parent"]) == str(a_plan["target_id"]):
-		var base_end := _leg_rel(leg, str(a_plan["target_id"]), float(a_plan["t_arr"]))
-		leg["to_body"] = str(a_plan["target_id"])
-		leg["to_ref"] = base_end
-		leg["to_offset"] = Kepler.position_at(captures[0]["segment"], float(captures[0]["t_start"])) - base_end
-		var capture_point: Vector2 = Kepler.position_at(captures[0]["segment"], float(captures[0]["t_start"]))
-		# B-015: the orbit runs counter-clockwise (the body's rotation). If the approach as drawn sweeps
-		# clockwise round the target, mirror it about the axis through the capture point.
-		var sweep := 0.0
-		var previous_point := Vector2.ZERO
-		var have_previous := false
-		for k in 41:
-			var days_before := 2.0 * pow(1.0 / 2880.0, float(k) / 40.0)
-			var point := leg_rel_with_offsets(leg, str(a_plan["target_id"]), float(a_plan["t_arr"]) - days_before)
-			if have_previous and point.length() > 0.0 and previous_point.length() > 0.0:
-				sweep += previous_point.angle_to(point)
-			previous_point = point
-			have_previous = true
-		if sweep < -0.01 and Kepler.direction(captures[0]["segment"]) > 0:
-			leg["to_mirror"] = capture_point.angle()   # (a clockwise orbit has its own mirrored hyperbola: nothing to mirror)
-	return leg
+## The transfer leg of a plan: the first leg of its flight. (Until 0.3.54 the plans of the old solver switched from the orbit round the origin
+## to the transfer orbit at one point and held the jump in from_offset / to_offset, which leg_rel_with_offsets blended out.)
+static func transfer_leg_for_plan(a_plan: Dictionary, _parked: Dictionary) -> Dictionary:
+	# (0.3.55) Every plan has its flight in legs now (flight_legs), also an orbit change and a rendezvous: the first leg of the flight, as it is
+	# (the burn is made on the state of the ship, so nothing has to be blended; the later legs of the flight are plan["mid_legs"]).
+	var first: Dictionary = (a_plan["flight_legs"] as Array)[0]
+	return {"parent": first["parent"], "segment": first["segment"], "t_start": a_plan["t_dep"], "label": first["label"], "kind": "transfer"}
 
 
 ## The transfer leg to draw for a plan: the real one once it is launched, otherwise a fresh one.

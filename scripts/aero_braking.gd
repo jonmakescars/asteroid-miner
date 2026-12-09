@@ -375,6 +375,8 @@ static func select_orbit_variant(plan: Dictionary, with_aerobraking: bool, h_km 
 		var value = chosen[key]
 		plan[key] = (value as Dictionary).duplicate(true) if value is Dictionary else value
 	plan["aero_variant"] = with_aerobraking
+	if plan.has("flight_legs"):
+		OrbitSolver.add_flight_legs(plan)   # (0.3.55) the leg of the flight follows the transfer orbit of the variant
 
 
 ## Prepares plan["aero"] for a plan made by MissionPlanner (which provides rp_t, ra_t, offset_deg,
