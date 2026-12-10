@@ -49,6 +49,8 @@ const AIM_ITERATIONS := 14
 const ESCAPE_TIME_SAMPLES := 48    # burn times tried over one orbit of the ship when it leaves a moon
 const ESCAPE_ANGLE_SAMPLES := 120  # directions of the burn tried at each of them
 const NEWTON_TOLERANCE_KM := 0.3   # (0.3.8: was 0.01; the capture burn is worked out from the periapsis actually flown)
+const NEWTON_TOLERANCE_LOOSE_KM := 1.0   # (0.3.76) ... and without aerobraking it is enough to be this close (and within 0.02% of the wanted periapsis): the capture burn takes the periapsis flown
+static var _jac_hint: Dictionary = {}   # (0.3.76) {"key", "jac"}: the Jacobian of the last stage 2 of the same route, the start of the next one (measured again if it misleads)
 const PERI_MARGIN_DAYS := 1.0      # (0.3.8) the flights of stage 2 end this long after the periapsis at the target
 const NEWTON_ITERATIONS := 10
 const NEWTON_MAX_STEP_KMS := 0.3
@@ -407,8 +409,9 @@ static func _norm2(f: Array) -> float:
 ## Newton's method for two equations in two unknowns (the burn vector): measure(x) gives the two residuals or [] when the flight does
 ## not work out. Finite-difference Jacobian, steps of at most NEWTON_MAX_STEP_KMS, halved until the residual gets smaller.
 ## Returns the solution, or [] if it did not converge (to within ten times the tolerance).
-static func _solve2(measure: Callable, x0: Array, tol: float, max_iter: int, det_min: float, chord: bool = false, tag: String = "", diff_h: float = NEWTON_DIFF_KMS, accept_km: float = 0.0) -> Array:
+static func _solve2(measure: Callable, x0: Array, tol: float, max_iter: int, det_min: float, chord: bool = false, tag: String = "", diff_h: float = NEWTON_DIFF_KMS, accept_km: float = 0.0, hint_key: String = "") -> Array:
 	var limit := maxf(10.0 * tol, accept_km)
+	var flights := 1   # (0.3.76) the flights this solve makes, for the log
 	var x: Array = x0
 	var f: Array = measure.call(x)
 	if f.is_empty():
@@ -424,6 +427,11 @@ static func _solve2(measure: Callable, x0: Array, tol: float, max_iter: int, det
 	var jac: Array = [[0.0, 0.0], [0.0, 0.0]]   # jac[row][column]
 	var jac_fresh := false
 	var have_jac := false
+	# (0.3.76) The chord method keeps the Jacobian and improves it from the steps it makes (Broyden's rank-one update) instead of measuring it again
+	# whenever a step cuts the miss by less than a third (two flights each time), and starts from the Jacobian of the last solve of the same route.
+	if chord and hint_key != "" and str(_jac_hint.get("key", "")) == hint_key:
+		jac = (_jac_hint["jac"] as Array).duplicate(true)
+		have_jac = true
 	var it := 0
 	while it < max_iter + 4:
 		if _deadline_ms > 0 and Time.get_ticks_msec() > _deadline_ms:
@@ -436,12 +444,14 @@ static func _solve2(measure: Callable, x0: Array, tol: float, max_iter: int, det
 		if tag != "":
 			_log("%s: step %d, miss %.1f km" % [tag, it, n0])
 		if n0 < tol:
+			_finish_solve(tag, flights, it, jac, hint_key, chord)
 			return x
 		if not have_jac:
 			for j in 2:
 				var d: Array = [0.0, 0.0]
 				d[j] = diff_h
 				var fj: Array = measure.call(Trajectory._add(x, d))
+				flights += 1
 				if fj.is_empty():
 					if tag != "":
 						_log("%s: the flight for the Jacobian (column %d) did not work out: %s" % [tag, j, str(_diag["why"])])
@@ -462,10 +472,14 @@ static func _solve2(measure: Callable, x0: Array, tol: float, max_iter: int, det
 			step = _scale(step, NEWTON_MAX_STEP_KMS / step_len)
 		var lam := 1.0
 		var improved := false
-		for _k in 8:
+		var used_fresh := jac_fresh
+		for _k in (8 if jac_fresh else 3):   # (0.3.76) a Jacobian that is not fresh gets three tries, then it is measured again
 			var trial: Array = Trajectory._add(x, _scale(step, lam))
 			var fn: Array = measure.call(trial)
+			flights += 1
 			if not fn.is_empty() and _norm2(fn) < n0:
+				if chord:
+					_broyden_update(jac, Trajectory._sub(trial, x), Trajectory._sub(fn, f))
 				x = trial
 				f = fn
 				improved = true
@@ -482,18 +496,40 @@ static func _solve2(measure: Callable, x0: Array, tol: float, max_iter: int, det
 			if n0 < limit:
 				if tag != "" and n0 >= 10.0 * tol:
 					_log("%s: accepted with a miss of %.1f km (limit %.1f km)" % [tag, n0, limit])
+				_finish_solve(tag, flights, it, jac, hint_key, chord)
 				return x
 			return []
 		jac_fresh = false
-		# (0.3.7a) Without the chord option the Jacobian is measured at every step (plain Newton), and with it a step that
-		# did not cut the residual to under a third also makes the next step measure it again.
-		if not chord or _norm2(f) > 0.3 * n0:
+		# (0.3.7a) Without the chord option the Jacobian is measured at every step (plain Newton). (0.3.76) With it the Jacobian is kept and updated; it
+		# is measured again only when a step with one that was not fresh cut the residual by less than 40%.
+		if not chord or (not used_fresh and _norm2(f) > 0.6 * n0):
 			have_jac = false
 	if _norm2(f) < limit:
 		if tag != "" and _norm2(f) >= 10.0 * tol:
 			_log("%s: accepted with a miss of %.1f km (limit %.1f km)" % [tag, _norm2(f), limit])
+		_finish_solve(tag, flights, it, jac, hint_key, chord)
 		return x
 	return []
+
+
+## (0.3.76) Broyden's update of the Jacobian after a step dx that changed the residual by df.
+static func _broyden_update(jac: Array, dx: Array, df: Array) -> void:
+	var dxx := float(dx[0]) * float(dx[0]) + float(dx[1]) * float(dx[1])
+	if dxx < 1.0e-24:
+		return
+	for row in 2:
+		var predicted := float(jac[row][0]) * float(dx[0]) + float(jac[row][1]) * float(dx[1])
+		var gap := (float(df[row]) - predicted) / dxx
+		jac[row][0] = float(jac[row][0]) + gap * float(dx[0])
+		jac[row][1] = float(jac[row][1]) + gap * float(dx[1])
+
+
+## (0.3.76) A solve that worked: the log line with the number of flights, and the Jacobian kept as the hint of the next solve of the same route.
+static func _finish_solve(tag: String, flights: int, steps: int, jac: Array, hint_key: String, chord: bool) -> void:
+	if tag != "":
+		_log("%s: done in %d steps, %d flights" % [tag, steps, flights])
+	if chord and hint_key != "":
+		_jac_hint = {"key": hint_key, "jac": jac.duplicate(true)}
 
 
 ## Stage 2: the burn vector such that the periapsis at the target is rp_t, at the time it has with the first guess. Returns
@@ -513,7 +549,10 @@ static func _newton(burn_state: Dictionary, dv0: Array, target: String, rp_t: fl
 			ref["end"] = minf(end_jd, float(m["t"]) + PERI_MARGIN_DAYS)
 		return [float(m["rp"]) - rp_t, TIME_WEIGHT_KM_S * (float(m["t"]) - float(ref["t"])) * DAY_S]
 	var accept := ACCEPT_FRACTION * rp_t
-	var x := _solve2(measure, dv0, NEWTON_TOLERANCE_KM, NEWTON_ITERATIONS, 1.0e-9, true, "stage 2", NEWTON_DIFF_KMS, accept)
+	# (0.3.76) Without aerobraking (where the altitude of the pass matters) the periapsis only has to be within 0.02% of the wanted one, at most 1 km.
+	var tolerance := NEWTON_TOLERANCE_KM if aero_aim_rp > 0.0 else clampf(0.0002 * rp_t, NEWTON_TOLERANCE_KM, NEWTON_TOLERANCE_LOOSE_KM)
+	var hint_key := "%s>%s|%s" % [str(burn_state["frame"]), target, "aero" if aero_aim_rp > 0.0 else "plain"]
+	var x := _solve2(measure, dv0, tolerance, NEWTON_ITERATIONS, 1.0e-9, true, "stage 2", NEWTON_DIFF_KMS, accept, hint_key)
 	if x.is_empty():
 		_log("stage 2 with the old Jacobian failed, trying plain Newton")
 		x = _solve2(measure, dv0, NEWTON_TOLERANCE_KM, NEWTON_ITERATIONS, 1.0e-9, false, "stage 2 (plain Newton)", NEWTON_DIFF_KMS, accept)
