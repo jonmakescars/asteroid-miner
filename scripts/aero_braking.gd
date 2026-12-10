@@ -19,11 +19,23 @@ const SHIELD_MJ_PER_M2_CM := 15.0        # heat load a shield can take per cm of
 ## (0.3.69) The peak deceleration (g) the hull takes: the hull acceleration limit of the ship design (it was a fixed 10 g).
 static func g_limit() -> float:
 	return GameState.ship_g_limit
-## (0.3.68) The least heat shield capacity (a share of the FULL capacity of a new shield) that the planner leaves after the passes: 20% where the
-## ship brakes fully, 5% where it brakes only partly and finishes with propellant. Absolute, not shares of what is left (0.3.66 and before used
-## 80% and 94% of the shield that was left, which let a worn shield go down to 1%). The planner's sliders will set them later.
-static var min_shield_full := 0.2
-static var min_shield_partial := 0.05
+## (0.3.79) The limits of the planner, set with the two sliders of the planner screen. The least heat shield capacity (a share of the FULL capacity of
+## a new shield) that the passes leave: absolute, not a share of what is left (0.3.66 and before used 80% and 94% of the shield that was left, which let a
+## worn shield go down to 1%). 0.3.68 to 0.3.78 had 20% where the ship brakes fully and 5% where it brakes only partly and finishes with propellant; now
+## one limit for both (default 20%). And the least health of the ship after the passes: 100% allows no damage at all (the hull acceleration limit and
+## the heat the shield can take); less lets the planner choose a plan that damages the ship, down to this health.
+static var min_shield_after := 0.2
+static var min_health_after := 1.0
+
+
+## (0.3.79) The damage (health, 0 to 1) a plan may do: the health of the ship now less the minimum health after the passes.
+static func damage_allowed() -> float:
+	return maxf(GameState.ship_health - min_health_after, 0.0)
+
+
+## (0.3.79) True if the heat (MJ/m2) and the peak deceleration (g) of the passes do no more damage than the minimum health allows.
+static func damage_ok(heat: float, peak_g: float) -> bool:
+	return GameState.aerobraking_damage(heat, peak_g) <= damage_allowed() + 1.0e-6
 const MAX_PASSES := 20                   # (0.3.21: was 64) the most passes the player can ask for (text box) and the planner tries
 const PASS_COUNTS := [1, 2, 3, 4, 6, 8, 12, 16, 20]   # tried in this order by the planner
 const SEARCH_DT := 2.0                   # time step (s) for searching
@@ -251,20 +263,27 @@ static func find_altitude(ctx: Dictionary, n: int, dt: float) -> float:
 ## works, or gives up when the heat budget is already exceeded. Returns {"n", "h_km"} or {} if there is none.
 ## (0.3.68) The heat (MJ/m2) the shield can take if `floor_share` of its full capacity must be left afterwards.
 static func heat_allowed(ctx: Dictionary, floor_share: float) -> float:
-	return maxf(0.0, float(ctx["shield_left_mj_m2"]) - floor_share * float(ctx["shield_capacity_mj_m2"]))
+	var left := float(ctx["shield_left_mj_m2"])
+	var allowed := maxf(0.0, left - floor_share * float(ctx["shield_capacity_mj_m2"]))
+	# (0.3.79) With no shield to keep, heat above what the shield has left damages the hull (GameState.aerobraking_damage): the damage that the
+	# minimum health allows pays for it. (Together with the g load: damage_ok() makes the final check.)
+	var damage := damage_allowed()
+	if floor_share <= 0.0 and damage > 0.0:
+		allowed = left * (1.0 + damage) if left > 0.0 else damage * GameState.HULL_HEAT_MJ_M2
+	return allowed
 
 
 ## (0.3.69) True where the aerobraking part of a plan works out: switched on, a good outcome, within the hull acceleration limit and the shield floor
-## (min_shield_partial). Used by the planners to leave an option out of the grid whose aerobraking does not.
+## (min_shield_after) and within the damage the minimum health allows. Used by the planners to leave an option out of the grid whose aerobraking does not.
 static func plan_works(aero: Dictionary) -> bool:
 	if not bool(aero.get("enabled", false)) or str(aero.get("outcome", "ok")) != "ok":
 		return false
-	return float(aero.get("peak_g", 0.0)) <= g_limit() + 1.0e-6 and float(aero.get("shield_after", 1.0)) >= min_shield_partial - 1.0e-6
+	return damage_ok(float(aero.get("heat", 0.0)), float(aero.get("peak_g", 0.0))) and float(aero.get("shield_after", 1.0)) >= min_shield_after - 1.0e-6
 
 
 ## (0.3.66) With stretch the search goes on where the heat budget (80%) is exceeded: suggest_stretched().
 static func suggest(ctx: Dictionary, stretch := false) -> Dictionary:
-	var allowed := heat_allowed(ctx, min_shield_full)
+	var allowed := heat_allowed(ctx, min_shield_after)
 	for n_value in PASS_COUNTS:
 		var n: int = n_value
 		var h := find_altitude(ctx, n, SEARCH_DT)
@@ -275,7 +294,7 @@ static func suggest(ctx: Dictionary, stretch := false) -> Dictionary:
 			continue
 		if float(result["heat"]) > allowed:
 			break
-		if float(result["peak_g"]) <= g_limit():
+		if damage_ok(float(result["heat"]), float(result["peak_g"])):
 			return {"n": n, "h_km": h}
 	if stretch:
 		return suggest_stretched(ctx)
@@ -283,18 +302,13 @@ static func suggest(ctx: Dictionary, stretch := false) -> Dictionary:
 
 
 ## (0.3.66) Partial aerobraking, for the arrivals that full braking (down to the target apoapsis) cannot do within the heat budget: for each
-## number of passes the periapsis is raised until the heat leaves at least min_shield_partial of the full capacity (and the g limit is kept), and the ship
+## number of passes the periapsis is raised until the heat leaves at least min_shield_after of the full capacity (and the damage limit is kept), and the ship
 ## leaves the passes with an apoapsis above the target one; the burns after the passes (the apoapsis, then the periapsis) do the rest, with
 ## propellant. The count of passes with the least propellant for those burns is returned: {"n", "h_km", "dv", "partial": true}, or {} if none works
 ## (no shield, too fast even for that, burns do not fit the propellant).
 static func suggest_stretched(ctx: Dictionary) -> Dictionary:
-	# (0.3.70) First with the shield floor of full braking (20%): the periapsis is raised as far as the propellant of the ship pays for it; only where
-	# it does not (or no pass count works) with the lower floor (5%). Before, the first plan that left 5% was taken although the ship had the propellant
-	# to keep 20% (Jon, 0.3.69 Test 1: Ceres to Earth, 13% left with more than 5 km/s to spare).
-	var spared := _stretched_to_floor(ctx, min_shield_full)
-	if not spared.is_empty():
-		return spared
-	return _stretched_to_floor(ctx, min_shield_partial)
+	# (0.3.79) One floor (the slider of the planner screen). 0.3.70 to 0.3.78 tried 20% first and only then 5%.
+	return _stretched_to_floor(ctx, min_shield_after)
 
 
 static func _stretched_to_floor(ctx: Dictionary, floor_share: float) -> Dictionary:
@@ -333,7 +347,7 @@ static func _stretched_to_floor(ctx: Dictionary, floor_share: float) -> Dictiona
 			h = hi
 		var result := run_passes(ctx, h, n, SEARCH_DT)
 		var status := str(result["status"])
-		if status == "too_slow" or float(result["heat"]) > allowed or float(result["peak_g"]) > g_limit():
+		if status == "too_slow" or float(result["heat"]) > allowed or not damage_ok(float(result["heat"]), float(result["peak_g"])):
 			continue
 		var cost := float(result.get("burn_dv", 0.0))
 		if status == "ok":
@@ -519,7 +533,7 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		aero["n"] = 1
 		aero["h_km"] = maxf(find_altitude(ctx, 1, SEARCH_DT), float(aero["h_min_km"]))
 		center_band(aero, float(aero["h_km"]))
-		aero["message"] = "The shield cannot take the heat of aerobraking and keep the minimum capacity the planner leaves (%.0f%% of its full capacity; %.0f%% where propellant finishes the capture), so the capture is propulsive. You can still switch aerobraking on." % [min_shield_full * 100.0, min_shield_partial * 100.0]
+		aero["message"] = "Aerobraking cannot be done within your limits (the heat shield keeps at least %.0f%% of its full capacity, the ship keeps at least %.0f%% health), so the capture is propulsive. You can lower the limits or switch aerobraking on anyway." % [min_shield_after * 100.0, min_health_after * 100.0]
 		if GameState.ship_shield_cm <= 0.0:
 			aero["message"] = "The ship has no heat shield, so the capture is propulsive. You can still switch aerobraking on in an emergency: the ship will be damaged, and the plan shows how much (a few light passes high in the atmosphere damage it least)."
 		aero["off_reason"] = aero["message"]
@@ -534,19 +548,19 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		apply(plan, false, int(suggestion["n"]), float(suggestion["h_km"]), true)
 		aero["message"] = "Aerobraking would not save any propellant here, so the capture is propulsive. You can still switch aerobraking on."
 		aero["off_reason"] = aero["message"]
-	elif bool(aero["enabled"]) and str(aero["outcome"]) == "ok" and float(aero["peak_g"]) > g_limit() + 1.0e-6:
+	elif bool(aero["enabled"]) and str(aero["outcome"]) == "ok" and not damage_ok(float(aero["heat"]), float(aero["peak_g"])):
 		# (0.3.69) The suggestion that the search found (coarser time step, another ship mass) turns out above the hull acceleration limit when it is
 		# calculated for the plan: the default plan never damages the ship, the capture is propulsive (aerobraking can still be switched on).
 		var peak := float(aero["peak_g"])
 		apply(plan, false, int(suggestion["n"]), float(suggestion["h_km"]), true)
-		aero["message"] = "Aerobraking at this arrival would decelerate the ship by %.1f g, above the hull acceleration limit of %.1f g, so the capture is propulsive. You can still switch aerobraking on." % [peak, g_limit()]
+		aero["message"] = "Aerobraking at this arrival would decelerate the ship by %.1f g (hull acceleration limit %.1f g) and damage it more than the minimum health you set allows, so the capture is propulsive. You can still switch aerobraking on." % [peak, g_limit()]
 		aero["off_reason"] = aero["message"]
 
 
 ## (0.3.65) For the grid of options of a transfer (TransferSolver): which arrival energies (km2/s2, v_inf^2 / 2) can the ship aerobrake into the
 ## target orbit, and what does the capture cost for each. Up to e_full the passes brake the ship down to the target apoapsis within the heat budget
-## (80%) and the g limit (the same test as suggest()), and the capture is the small burn after the passes (periapsis in the middle of the usable
-## layer). (0.3.66) Above it, up to e_max, the periapsis is raised so that the shield keeps about 5% (suggest_stretched) and the burns after the
+## (the shield floor of the planner screen) and the damage limit (the same test as suggest()), and the capture is the small burn after the passes (periapsis in the middle of the usable
+## layer). (0.3.66) Above it, up to e_max, the periapsis is raised so that the shield keeps its floor (suggest_stretched) and the burns after the
 ## passes cost more; the price is interpolated between a few points (knots: [energy, km/s]). {} where aerobraking does not apply: no atmosphere,
 ## switched off, no arrival that the shield can take. The limits are found by bisection (suggest() is the expensive part, about 14 calls at most);
 ## `dep_ref_kms` (the cheapest departure of the grid) gives the ship mass, the largest of the options, so the limits err on the safe side. The

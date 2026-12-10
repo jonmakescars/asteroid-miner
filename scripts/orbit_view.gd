@@ -166,6 +166,12 @@ var deploy_button: Button
 var buy_button: Button
 var shield_button: Button
 var aero_row: HFlowContainer
+var limits_row: HFlowContainer         # (0.3.79) the two limits of the aerobraking planner: the shield and the health the passes leave
+var shield_limit_slider: HSlider
+var shield_limit_label: Label
+var health_limit_slider: HSlider
+var health_limit_label: Label
+var limits_dragging := false
 var rescue_row: HFlowContainer   # (0.3.50) the rescue burn for a ship on an orbit that dips into the atmosphere
 var rescue_check: CheckButton
 var rescue_locked := false   # (0.3.54) the rest of the planner is greyed out and locked while the rescue burn is selected
@@ -352,6 +358,27 @@ func _build_ui() -> void:
 			_apply_aero(aero_check.button_pressed, _passes_value(), value / UnitFormat.length_factor(), true))
 	aero_row.add_child(altitude_spin)
 	aero_auto_button = _add_button(aero_row, "Auto", _on_aero_auto)
+	limits_row = bar.add_row()   # (0.3.79)
+	var shield_limit_title := Label.new()
+	shield_limit_title.text = "Keep shield:"
+	shield_limit_title.tooltip_text = "The planner leaves at least this share of the full heat shield capacity after the aerobraking passes."
+	limits_row.add_child(shield_limit_title)
+	shield_limit_slider = _make_limit_slider(AeroBraking.min_shield_after * 100.0, 0.0)
+	limits_row.add_child(shield_limit_slider)
+	shield_limit_label = Label.new()
+	limits_row.add_child(shield_limit_label)
+	var limit_gap := Control.new()
+	limit_gap.custom_minimum_size = Vector2(28, 0)
+	limits_row.add_child(limit_gap)
+	var health_limit_title := Label.new()
+	health_limit_title.text = "Keep health:"
+	health_limit_title.tooltip_text = "The least health the ship has after the passes. 100%: no damage is accepted. Lower: the planner may choose a plan that damages the ship, down to this health."
+	limits_row.add_child(health_limit_title)
+	health_limit_slider = _make_limit_slider(AeroBraking.min_health_after * 100.0, 1.0)
+	limits_row.add_child(health_limit_slider)
+	health_limit_label = Label.new()
+	limits_row.add_child(health_limit_label)
+	_update_limit_labels()
 	orbit_row = bar.add_row()
 	orbit_title = Label.new()
 	orbit_title.text = "Target orbit:"
@@ -1429,6 +1456,62 @@ func _sync_aero() -> void:
 	syncing_aero = false
 
 
+## (0.3.79) A slider for one of the limits of the aerobraking planner (percent). The label follows the slider; the route is worked out again when
+## the slider is let go.
+func _make_limit_slider(start: float, lowest: float) -> HSlider:
+	var slider := HSlider.new()
+	slider.scrollable = false
+	slider.min_value = lowest
+	slider.max_value = 100.0
+	slider.step = 1.0
+	slider.value = start
+	slider.custom_minimum_size = Vector2(180, 40)
+	slider.drag_started.connect(func() -> void: limits_dragging = true)
+	slider.drag_ended.connect(func(_changed: bool) -> void:
+		limits_dragging = false
+		_apply_limits())
+	slider.value_changed.connect(func(_value: float) -> void:
+		_update_limit_labels()
+		if not limits_dragging and not syncing_aero:
+			_apply_limits())
+	return slider
+
+
+func _update_limit_labels() -> void:
+	shield_limit_label.text = "%.0f%%" % shield_limit_slider.value
+	health_limit_label.text = "%.0f%%" % health_limit_slider.value
+
+
+## (0.3.79) The sliders show the limits the planner has now.
+func _sync_limits() -> void:
+	syncing_aero = true
+	shield_limit_slider.set_value_no_signal(AeroBraking.min_shield_after * 100.0)
+	health_limit_slider.set_value_no_signal(AeroBraking.min_health_after * 100.0)
+	_update_limit_labels()
+	syncing_aero = false
+
+
+## (0.3.79) A limit slider was let go: the limits count for the next calculation, and a route that is calculated is worked out again with the planner's
+## suggestion under them (aerobraking that is switched off stays a suggestion that is used only if it is cheaper).
+func _apply_limits() -> void:
+	var shield := shield_limit_slider.value / 100.0
+	var health := health_limit_slider.value / 100.0
+	if is_equal_approx(shield, AeroBraking.min_shield_after) and is_equal_approx(health, AeroBraking.min_health_after):
+		return
+	if _plan_thread != null:
+		_sync_limits()   # (a calculation is running: it keeps the limits it started with)
+		message = "A route is being calculated: change the limits when it is done."
+		return
+	AeroBraking.min_shield_after = shield
+	AeroBraking.min_health_after = health
+	if _draft_aero_open() or plan.is_empty() or bool(plan["committed"]):
+		return   # (used by Calculate Route)
+	if _new_plan_open():
+		_replan_with_aero("force_auto" if aero_check.button_pressed else "auto", _passes_value(), -1.0)
+	else:
+		message = "The limits count the next time the route is calculated: press Calculate Route."
+
+
 func _nudge_altitude(delta_km: float) -> void:
 	_apply_aero(aero_check.button_pressed, _passes_value(), altitude_spin.value / UnitFormat.length_factor() + delta_km, true)
 
@@ -1729,6 +1812,7 @@ func _update_ui() -> void:
 	ops_row.visible = true
 	aero_row.visible = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
 			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
+	limits_row.visible = aero_row.visible   # (0.3.79)
 	rescue_row.visible = planner_row.visible and _rescue_available()
 	# (0.3.61) The slider row is there for every plan that is not launched; where there is no choice it is greyed out and locked, with the reason.
 	# (0.3.64) It is also there from the moment the planner opens, before the first route exists (greyed out: "Waiting for mission plan").
@@ -1816,11 +1900,17 @@ func _update_rescue_lock() -> void:
 		passes_label.modulate = dim
 		altitude_label.modulate = dim
 		orbit_title.modulate = dim
+		limits_row.modulate = dim   # (0.3.79)
+		shield_limit_slider.editable = false
+		health_limit_slider.editable = false
 		orbit_control.set_locked(true)
 	if locked != rescue_locked:
 		rescue_locked = locked
 		if not locked:
 			orbit_title.modulate = Color(1, 1, 1, 1)
+			limits_row.modulate = Color(1, 1, 1, 1)   # (0.3.79)
+			shield_limit_slider.editable = true
+			health_limit_slider.editable = true
 			orbit_control.set_locked(false)
 			_sync_orbit_control()   # puts the aerobraking and orbit controls back as the plan or draft has them
 
@@ -1915,8 +2005,8 @@ func _aero_lines() -> PackedStringArray:
 		lines.append("Heat %s | peak %.1f g | peak heating %.1f MW/m2" % [
 				_heat_share_text(float(aero["heat"])), float(aero["peak_g"]), float(aero["peak_flux"])])
 	if aero.get("enabled", false) and aero.has("shield_after"):
-		# Below the minimum capacity the planner leaves (20%), the line has the colour of the warnings.
-		var low_shield: bool = float(aero["shield_after"]) < AeroBraking.min_shield_full
+		# Below the minimum capacity of the planner screen (0.3.79: the slider, 20% by default), the line has the colour of the warnings.
+		var low_shield: bool = float(aero["shield_after"]) < AeroBraking.min_shield_after - 1.0e-6
 		lines.append((WARNING_MARK if low_shield else "") + "Heat shield capacity: %.0f%% now, %.0f%% after the passes" % [
 				float(aero["shield_before"]) * 100.0, float(aero["shield_after"]) * 100.0])
 		if aero["outcome"] == "ok" and str(plan.get("outcome", "ok")) == "ok":
@@ -1929,9 +2019,12 @@ func _aero_lines() -> PackedStringArray:
 				lines.append("Warning: the heat shield will be used up and the ship will be damaged." + damage_text)
 			elif float(aero["peak_g"]) > AeroBraking.g_limit() + 1.0e-6:
 				lines.append("Warning: the deceleration (%.1f g) is above the hull acceleration limit (%.1f g) and the ship will be damaged." % [float(aero["peak_g"]), AeroBraking.g_limit()] + damage_text)
-			elif float(aero["shield_after"]) < AeroBraking.min_shield_full - 1.0e-6:
-				lines.append("Warning: the heat shield will have only %.0f%% of its capacity left, less than the %.0f%% minimum the planner usually leaves." % [
-						float(aero["shield_after"]) * 100.0, AeroBraking.min_shield_full * 100.0])
+			elif float(aero["shield_after"]) < AeroBraking.min_shield_after - 1.0e-6:
+				lines.append("Warning: the heat shield will have only %.0f%% of its capacity left, less than the %.0f%% minimum you set." % [
+						float(aero["shield_after"]) * 100.0, AeroBraking.min_shield_after * 100.0])
+			if damage > 0.0 and GameState.ship_health - damage < AeroBraking.min_health_after - 1.0e-6:
+				lines.append(WARNING_MARK + "Warning: the health after the passes (%.0f%%) is below the minimum you set (%.0f%%)." % [
+						maxf(GameState.ship_health - damage, 0.0) * 100.0, AeroBraking.min_health_after * 100.0])
 	if aero.get("burn_assist", false) and aero["outcome"] == "ok":
 		lines.append("The passes alone leave the ship too fast to be captured: a burn right after the last pass finishes the capture.")
 	if str(plan.get("outcome", "ok")) != "ok":
