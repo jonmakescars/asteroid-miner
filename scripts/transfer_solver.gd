@@ -31,9 +31,16 @@ const AIM_TOLERANCE_KM := 20.0
 ## (0.3.28) The result of the last propulsive plan (the reference plan of the aerobraking planner), for a warm start of the plan with aerobraking that
 ## follows it: {"key", "t_dep", "tof_days", "burn_state", "dv"} (TransferSolver.plan), or {"key", "tof_days", "dv"[, "burn_state"]} (FlightPlanner).
 static var _warm: Dictionary = {}
-static var _fallback_steps := 0   # (0.3.61) how often a plan went back to a lower slider position because the flight could not be aimed
+static var _fallback_steps := 0   # (0.3.62) how often an option was dropped from the grid in this calculation because its flight could not be aimed
+static var _excluded: Array = []   # (0.3.62) those options (departure, flight time) of this calculation only; cleared by plan()
 const FALLBACK_MAX_STEPS := 8
-const FALLBACK_STEP := 0.1
+const CORRECTION_MIN_KMS := 0.03   # (0.3.70) an option whose first burn comes out more than this (30 m/s) above its estimate is priced with the real burn
+static var _corrections: Array = []   # (0.3.70) {"t_dep", "tof_days", "delta"}: real minus estimated first burn of options that were solved; cleared by plan()
+const MOON_VINF_SAMPLES_GRID := 72     # (0.3.67) the directions tried by FlightPlanner._moon_vinf for each option of the grid (360 for the plan itself)
+static var _extra_excluded: Array = []   # (0.3.65) options (t_dep, tof_days of the first grid) left out by the caller: their aerobraking turned out not to work
+static var dep_limit_jd := INF           # (0.3.68) in-flight options: no departure after this time (the ship enters the atmosphere, or its leg ends)
+static var aero_assumed := false         # (0.3.65) the option the last grid chose was priced with an aerobraking capture
+static var last_grid_pair := {}          # (0.3.65) ... and this is that option (t_dep, tof_days)
 
 const MOON_AIM_TOLERANCE_KM := 300.0   # (0.3.26) the flight passes the place of the moon (plus the aim offset) within this; the final solve (stage 2) does the rest
 const MOON_AIM_ACCEPT_KM := 3000.0     # (0.3.27) ... or, when the steps stall, within this (stage 2 closed 6000 km in five steps in the 0.3.26 test)
@@ -105,10 +112,63 @@ static func _cross(a: Array, b: Array) -> float:
 	return float(a[0]) * float(b[1]) - float(a[1]) * float(b[0])
 
 
-## True for the pairs this solver plans (Earth and the Moon, Earth and Mars, in both directions); everything else is left to the old planner.
+## True for the pairs this solver plans: Earth and the Moon (both directions) and (0.3.64) every two of the bodies that go round the Sun
+## (FlightPlanner.PLANETS: Earth, Mars, Ceres); everything else is left to the old planner (the moons of the other planets, and a planet
+## to or from a moon that is not its own, until the solver is widened to them).
 static func supported(origin_id: String, target_id: String) -> bool:
-	return (origin_id == "earth" and target_id == "moon") or (origin_id == "moon" and target_id == "earth") \
-			or (origin_id == "earth" and target_id == "mars") or (origin_id == "mars" and target_id == "earth")
+	if origin_id == target_id:
+		return false
+	if (origin_id == "earth" and target_id == "moon") or (origin_id == "moon" and target_id == "earth"):
+		return true
+	if FlightPlanner.PLANETS.has(origin_id) and FlightPlanner.PLANETS.has(target_id):
+		return true
+	# (0.3.67) the Moon and the planets other than Earth (Mars, Ceres) in both directions: out of the space of Earth across the Sun, or into it
+	return (origin_id == "moon" and target_id != "earth" and FlightPlanner.PLANETS.has(target_id)) \
+			or (target_id == "moon" and origin_id != "earth" and FlightPlanner.PLANETS.has(origin_id))
+
+
+## (0.3.67) Is the body a moon (its parent is not the Sun)?
+static func _is_moon(id: String) -> bool:
+	return str(GameState.bodies[id].get("parent", "")) != "sun" and id != "sun"
+
+
+## (0.3.67) The speed relative to the moon `target` that a ship arriving from the space of the Sun with the velocity `v_arrival` (in the space of
+## the Sun, at the time t_arr) has at the moon: the planet's pull bends the straight line and speeds the ship up (see FlightPlanner._arc_cost).
+## -1 where the line to the moon runs closer to the planet than FlightPlanner.MOON_EARTH_CLEARANCE_KM (the moon is behind the planet).
+static func _moon_arrival_speed(target: String, v_arrival: Array, t_arr: float) -> float:
+	var planet := str(GameState.bodies[target]["parent"])
+	var vinf_e: Array = Trajectory._sub(v_arrival, Trajectory.vel_xy("sun", planet, t_arr))
+	var vi2 := Trajectory._dot(vinf_e, vinf_e)
+	if vi2 < 1.0e-9:
+		return -1.0
+	var rm_e: Array = Trajectory.rel_xy(planet, target, t_arr)
+	var u: Array = _unit(vinf_e)
+	var mu_e := Trajectory.gm_of(planet)
+	if Trajectory._dot(rm_e, u) > 0.0:
+		var b := absf(_cross(rm_e, u))
+		var rp_planet := -mu_e / vi2 + sqrt(mu_e * mu_e / (vi2 * vi2) + b * b)
+		if rp_planet < FlightPlanner.MOON_EARTH_CLEARANCE_KM:
+			return -1.0
+	var speed_m := sqrt(vi2 + 2.0 * mu_e / Trajectory._len(rm_e))
+	return Trajectory._len(Trajectory._sub(_scale(u, speed_m), Trajectory.vel_xy(planet, target, t_arr)))
+
+
+## (0.3.64) The search of a planet to planet transfer: the span of departure times (a bit more than the synodic period), the number of
+## departure times, and the range of flight times (0.45 to 1.3 times that of the Hohmann transfer between the two orbits). Earth and Mars
+## (both directions) keep the constants that were tested in 0.3.x.
+static func _sib_params(origin_id: String, target_id: String) -> Dictionary:
+	if (origin_id == "earth" and target_id == "mars") or (origin_id == "mars" and target_id == "earth"):
+		return {"window": SIB_WINDOW_DAYS, "n_dep": SIB_DEP_SAMPLES, "tof_min": SIB_TOF_MIN_DAYS, "tof_max": SIB_TOF_MAX_DAYS}
+	var p1 := FlightPlanner._sun_period_days(origin_id)
+	var p2 := FlightPlanner._sun_period_days(target_id)
+	if p1 <= 0.0 or p2 <= 0.0:
+		return {"window": SIB_WINDOW_DAYS, "n_dep": SIB_DEP_SAMPLES, "tof_min": SIB_TOF_MIN_DAYS, "tof_max": SIB_TOF_MAX_DAYS}
+	var p_in := minf(p1, p2)
+	var p_out := maxf(p1, p2)
+	var hohmann_days := 0.5 * p_in * pow(0.5 * (1.0 + pow(p_out / p_in, 2.0 / 3.0)), 1.5)
+	var window := FlightPlanner.departure_window_days(origin_id, target_id)
+	return {"window": window, "n_dep": maxi(SIB_DEP_SAMPLES, int(ceil(window / 16.0))),
+			"tof_min": 0.45 * hohmann_days, "tof_max": 1.3 * hohmann_days}
 
 
 # ---------------------------------------------------------------- Lambert's problem
@@ -690,6 +750,9 @@ static func _search(ctx: Dictionary, t_from: float, t_to: float, n_dep: int, tof
 	var lam := float(ctx.get("lambda", 0.0))   # (0.3.58) km/s per day: the time to the arrival counts as much as this in the choice
 	var options = ctx.get("collect")           # (0.3.58) when set, every (departure, flight time) pair that has a Lambert arc is added to it
 	var dv_cap := float(ctx.get("dv_cap", INF))       # (0.3.61) the refined search stays within what the ship can afford ...
+	var origin_moon := sibling and _is_moon(origin)   # (0.3.67) leaving a moon for the space of the Sun
+	var target_moon := sibling and _is_moon(target)   # (0.3.67) arriving at a moon from the space of the Sun
+	var aero_lim: Dictionary = ctx.get("aero", {})   # (0.3.65) {"e_max", "dv"}: the arrival energy the shield can take, the capture burn after the passes
 	var arr_min := float(ctx.get("arr_min", -INF))    # ... and does not arrive before the fastest option of the first grid (it ended in flights that cannot be aimed)
 	for i in n_dep + 1:
 		var t_dep := t_from + (t_to - t_from) * float(i) / float(maxi(n_dep, 1))
@@ -710,25 +773,51 @@ static func _search(ctx: Dictionary, t_from: float, t_to: float, n_dep: int, tof
 				continue
 			var dep := 0.0
 			var cap := 0.0
+			var e_in := -1.0
+			var with_aero := false
 			if up or sibling:
 				var vi := Trajectory._len(Trajectory._sub(sol[0], v_moon))
+				if origin_moon:
+					var vm_all: Array = FlightPlanner._moon_vinf(Trajectory._sub(sol[0], Trajectory.vel_xy("sun", str(GameState.bodies[origin]["parent"]), t_dep)), t_dep, MOON_VINF_SAMPLES_GRID)
+					if vm_all.is_empty():
+						continue
+					vi = Trajectory._len(vm_all)
 				var rs_n := Trajectory._len(rs)
 				dep = sqrt(vi * vi + 2.0 * mu_o / rs_n) - sqrt(mu_o / rs_n)
 			else:
 				dep = Trajectory._len(Trajectory._sub(sol[0], vs))
 			if up:
-				cap = absf(Trajectory._len(sol[1]) - sqrt(mu_t / rp_t))
+				var vp := Trajectory._len(sol[1])
+				cap = absf(vp - sqrt(mu_t / rp_t))
+				e_in = 0.5 * vp * vp - mu_t / rp_t   # (0.3.68) the energy of the arrival orbit, for the aerobraking price
+				if not aero_lim.is_empty():
+					var priced_up := AeroBraking.grid_price(aero_lim, e_in)
+					if priced_up >= 0.0 and priced_up < cap:
+						cap = priced_up
+						with_aero = true
 			else:
 				var va := Trajectory._len(Trajectory._sub(sol[1], Trajectory.vel_xy(frame, target, t_arr)))
+				if target_moon:
+					va = _moon_arrival_speed(target, sol[1], t_arr)
+					if va < 0.0:
+						continue
 				cap = sqrt(va * va + 2.0 * mu_t / rp_t) - sqrt(mu_t / rp_t)
+				e_in = 0.5 * va * va
+				# (0.3.65) With aerobraking the capture is the small burn after the passes, for every arrival that the shield can take
+				# (the heat limit is worked out once per calculation: ctx["aero"]); the others keep the propulsive capture.
+				if not aero_lim.is_empty():
+					var priced := AeroBraking.grid_price(aero_lim, e_in)
+					if priced >= 0.0 and priced < cap:
+						cap = priced
+						with_aero = true
 			if dep + cap > dv_cap or t_arr < arr_min:
 				continue
 			var score := dep + cap + lam * (t_arr - t0)
 			if options is Array:
-				(options as Array).append({"dv": dep + cap, "days": t_arr - t0, "t_dep": t_dep, "tof_days": tof_days})
+				(options as Array).append({"dv": dep + cap, "days": t_arr - t0, "t_dep": t_dep, "tof_days": tof_days, "dep": dep, "e_in": e_in, "aero": with_aero})
 			if score < best_score:
 				best_score = score
-				best = {"total": dep + cap, "score": score, "t_dep": t_dep, "tof_days": tof_days}
+				best = {"total": dep + cap, "score": score, "t_dep": t_dep, "tof_days": tof_days, "dep": dep}
 	return best
 
 
@@ -745,7 +834,16 @@ static func _leg_label(frame: String, origin: String, target: String, up: bool, 
 ## orbit["dir"]) round target_id, not before t_start. Returns a plan or {"error": text}.
 static func plan(origin_id: String, orbit_segment: Dictionary, target_id: String, t_start: float, orbit: Dictionary, rp_t: float, ra_t: float) -> Dictionary:
 	_fallback_steps = 0
+	_excluded = _extra_excluded.duplicate()
+	_corrections = []
 	return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
+
+
+static func _is_excluded(t_dep: float, tof_days: float) -> bool:
+	for pair: Dictionary in _excluded:
+		if absf(float(pair["t_dep"]) - t_dep) < 1.0e-9 and absf(float(pair["tof_days"]) - tof_days) < 1.0e-9:
+			return true
+	return false
 
 
 static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id: String, t_start: float, orbit: Dictionary, rp_t: float, ra_t: float) -> Dictionary:
@@ -758,7 +856,7 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 		return {"error": "The ship is on an open course: a transfer cannot be planned from it yet."}
 	var up := str(bodies[origin_id]["parent"]) == target_id
 	var sibling := not up and str(bodies[target_id]["parent"]) != origin_id   # two planets: the transfer is in the space of the Sun
-	var frame := target_id if up else (str(bodies[origin_id]["parent"]) if sibling else origin_id)
+	var frame := target_id if up else ("sun" if sibling else origin_id)   # (0.3.67: from a moon too the transfer is in the space of the Sun)
 	var mu_o := Trajectory.gm_of(origin_id)
 	var mu_f := Trajectory.gm_of(frame)
 	var mu_t := Trajectory.gm_of(target_id)
@@ -786,15 +884,19 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 	if aero_aim_rp > 0.0 and not up and str(_warm.get("key", "")) == warm_key:
 		warm = _warm
 	var best := {}
+	var grid_pair := {}   # (0.3.62) the option of the first grid that the slider chose (dropped from the grid if its flight cannot be aimed)
 	if not warm.is_empty():
 		best = {"t_dep": float(warm["t_dep"]), "tof_days": float(warm["tof_days"]), "total": 0.0}
 		_log("warm start from the propulsive plan: departure t=%.4f, flight %.2f days" % [float(best["t_dep"]), float(best["tof_days"])])
 	else:
-		var window := SIB_WINDOW_DAYS if sibling else 1.2 * period / DAY_S
-		var n_dep := SIB_DEP_SAMPLES if sibling else DEP_SAMPLES
+		var sp := _sib_params(origin_id, target_id) if sibling else {}
+		var window := float(sp["window"]) if sibling else 1.2 * period / DAY_S
+		var n_dep := int(sp["n_dep"]) if sibling else DEP_SAMPLES
 		var n_tof := SIB_TOF_SAMPLES if sibling else TOF_SAMPLES
-		var tof_min := SIB_TOF_MIN_DAYS if sibling else TOF_MIN_DAYS
-		var tof_max := SIB_TOF_MAX_DAYS if sibling else TOF_MAX_DAYS
+		var tof_min := float(sp["tof_min"]) if sibling else TOF_MIN_DAYS
+		var tof_max := float(sp["tof_max"]) if sibling else TOF_MAX_DAYS
+		if dep_limit_jd < INF:
+			window = minf(window, dep_limit_jd - t_start)   # (0.3.68)
 		var pairs: Array = []
 		ctx["collect"] = pairs
 		best = _search(ctx, t_start, t_start + window, n_dep, tof_min, tof_max, n_tof)
@@ -805,12 +907,54 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 			return {"error": "No transfer to %s was found." % str(bodies[target_id]["name"])}
 		# (0.3.58) The choice between time and fuel (PlanOptions): the pairs that no other pair beats on both delta v and time, the one the
 		# slider asks for (the knee of the curve until the player moves it). The refined search below then works with the same exchange rate.
+		if not _excluded.is_empty():
+			var viable: Array = []
+			for pair: Dictionary in pairs:
+				if not _is_excluded(float(pair["t_dep"]), float(pair["tof_days"])):
+					viable.append(pair)
+			pairs = viable
+		# (0.3.70) Options that were solved before in this calculation are priced with their real first burn (see the check after the solution).
+		for pair: Dictionary in pairs:
+			for fix: Dictionary in _corrections:
+				if absf(float(fix["t_dep"]) - float(pair["t_dep"])) < 1.0e-9 and absf(float(fix["tof_days"]) - float(pair["tof_days"])) < 1.0e-9:
+					pair["dv"] = float(pair["dv"]) + float(fix["delta"])
+					pair["dep"] = float(pair["dep"]) + float(fix["delta"])
+		# (0.3.65) Aerobraking changes the price of the capture, so the options are priced with it where the target has an atmosphere
+		# and the shield can take the arrival: without it the options of a ship that has fuel for the aerobraking plan only were all
+		# "unaffordable" and the choice was a single option (Ceres to Earth). The arrivals the shield cannot take keep the propulsive price.
+		aero_assumed = false
+		last_grid_pair = {}
+		if (sibling or up) and aero_aim_rp <= 0.0 and not capture_at_apoapsis and not pairs.is_empty():
+			var e_lo := INF
+			var e_hi := -INF
+			var dep_min := INF
+			for pair: Dictionary in pairs:
+				e_lo = minf(e_lo, float(pair["e_in"]))
+				e_hi = maxf(e_hi, float(pair["e_in"]))
+				dep_min = minf(dep_min, float(pair["dep"]))
+			var aero_limit := AeroBraking.grid_limit(target_id, rp_t, ra_t, e_lo, e_hi, dep_min, t_start)
+			if not aero_limit.is_empty():
+				ctx["aero"] = aero_limit
+				var n_aero := 0
+				for pair: Dictionary in pairs:
+					var priced := AeroBraking.grid_price(aero_limit, float(pair["e_in"]))
+					if priced >= 0.0 and float(pair["dep"]) + priced < float(pair["dv"]):
+						pair["dv"] = float(pair["dep"]) + priced
+						pair["aero"] = true
+						n_aero += 1
+				_log("aerobraking: full braking up to %.1f km2/s2 (%.2f km/s), partial braking up to %.1f km2/s2 (%.2f km/s), the capture costs %s km/s at the knots: %d of %d options priced with it" % [
+						float(aero_limit["e_full"]) if float(aero_limit["e_full"]) > -1.0e30 else -1.0, sqrt(2.0 * maxf(float(aero_limit["e_full"]), 0.0)),
+						float(aero_limit["e_max"]), sqrt(2.0 * float(aero_limit["e_max"])), str(aero_limit["knots"]), n_aero, pairs.size()])
 		var chosen := PlanOptions.choose(pairs, GameState.dv_left_kms() / 1.05)
+		if not chosen.is_empty():
+			grid_pair = {"t_dep": float(chosen["t_dep"]), "tof_days": float(chosen["tof_days"]), "dep": float(chosen.get("dep", -1.0))}   # (0.3.70 dep)
+			last_grid_pair = grid_pair.duplicate()
+			aero_assumed = bool(chosen.get("aero", false))
 		if not chosen.is_empty():
 			var lambda_now := float(PlanOptions.last.get("lambda", 0.0))
 			ctx["lambda"] = lambda_now
 			best = {"total": float(chosen["dv"]), "score": float(chosen["dv"]) + lambda_now * float(chosen["days"]),
-					"t_dep": float(chosen["t_dep"]), "tof_days": float(chosen["tof_days"])}
+					"t_dep": float(chosen["t_dep"]), "tof_days": float(chosen["tof_days"]), "dep": float(chosen.get("dep", -1.0))}
 			_log("time and fuel: %s; chosen %.4f km/s, %.1f days" % [str(PlanOptions.last.get("front", [])), float(chosen["dv"]), float(chosen["days"])])
 		# (0.3.61) The refined search keeps within the options that are possible: no more delta v than the ship can use, no earlier arrival
 		# than the fastest option of the first grid.
@@ -824,7 +968,7 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 			ctx["arr_min"] = t_start + fastest_days - 1.0e-9
 		var dep_step := window / float(n_dep)
 		var tof_step := (tof_max - tof_min) / float(n_tof)
-		var finer := _search(ctx, maxf(t_start, float(best["t_dep"]) - dep_step), float(best["t_dep"]) + dep_step, REFINE_DEP_SAMPLES,
+		var finer := _search(ctx, maxf(t_start, float(best["t_dep"]) - dep_step), minf(float(best["t_dep"]) + dep_step, t_start + window), REFINE_DEP_SAMPLES,
 				maxf(0.5 * tof_min, float(best["tof_days"]) - tof_step), float(best["tof_days"]) + tof_step, REFINE_TOF_SAMPLES)
 		if not finer.is_empty() and float(finer["score"]) < float(best["score"]):
 			best = finer
@@ -871,7 +1015,13 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 			return {"error": "No transfer to %s was found." % str(bodies[target_id]["name"])}
 		if sibling:
 			if warm.is_empty():
-				var escape := escape_burn(origin_id, s_dep, Trajectory._sub(sol[0], v_origin))
+				var vinf_origin: Array = Trajectory._sub(sol[0], v_origin)
+				if _is_moon(origin_id):
+					vinf_origin = FlightPlanner._moon_vinf(Trajectory._sub(sol[0], Trajectory.vel_xy("sun", str(bodies[origin_id]["parent"]), t_dep)), t_dep)
+					if vinf_origin.is_empty():
+						_log("No way out of the space of %s towards %s was found." % [str(bodies[bodies[origin_id]["parent"]]["name"]), str(bodies[target_id]["name"])])
+						return {"error": "No way out of the space of %s towards %s was found." % [str(bodies[bodies[origin_id]["parent"]]["name"]), str(bodies[target_id]["name"])]}
+				var escape := escape_burn(origin_id, s_dep, vinf_origin)
 				if escape.is_empty():
 					_log("No way out of the orbit round %s towards %s was found." % [str(bodies[origin_id]["name"]), str(bodies[target_id]["name"])])
 					return {"error": "No way out of the orbit round %s towards %s was found." % [str(bodies[origin_id]["name"]), str(bodies[target_id]["name"])]}
@@ -886,6 +1036,16 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 		burn_state = warm["burn_state"]
 		dv_guess = warm["dv"]
 	_log("first burn guess %.4f km/s at t=%.4f" % [Trajectory._len(dv_guess), float(burn_state["t"])])
+	# (0.3.70) In flight on a closed orbit the burn itself (it can come later than the departure time, at the best point of the orbit) must be before
+	# the limit (the first entry into the atmosphere): an option whose burn is after it is left out and the choice made again (Jon, 0.3.69 Test 5: the
+	# fuel end of the slider chose a burn after the atmosphere had been entered).
+	if dep_limit_jd < INF and float(burn_state["t"]) > dep_limit_jd:
+		_log("the burn of the option %.4f / %.2f days is at t=%.4f, after the limit %.4f of the orbit: leaving it out" % [t_dep, tof_days, float(burn_state["t"]), dep_limit_jd])
+		if _fallback_steps < FALLBACK_MAX_STEPS and not grid_pair.is_empty():
+			_fallback_steps += 1
+			_excluded.append(grid_pair)
+			return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
+		return {"error": "The burn would come after the ship has entered the atmosphere."}
 	var end_jd := t_arr + (FLIGHT_MARGIN_UP_DAYS if up else (FLIGHT_MARGIN_SIB_DAYS if sibling else FLIGHT_MARGIN_DOWN_DAYS))
 	var solved := {}
 	var correction := {}
@@ -905,17 +1065,25 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 		return _plan_again_cold(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 	if solved.is_empty():
 		_log("The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"]))
-		# (0.3.61) The position of the slider asked for a flight that cannot be aimed: the next slower option of the slider is tried.
-		var slider_used := float(PlanOptions.last.get("slider", -1.0))
-		if _fallback_steps < FALLBACK_MAX_STEPS and slider_used > 0.0:
+		# (0.3.62) A flight that cannot be aimed is not an option: it is left out of the grid (for this calculation only) and the choice is made
+		# again with the same slider position, the front and the scale of the slider made from the options that are left.
+		if _fallback_steps < FALLBACK_MAX_STEPS and not grid_pair.is_empty():
 			_fallback_steps += 1
-			PlanOptions.slider = maxf(slider_used - FALLBACK_STEP, 0.0)
-			_log("trying the slider at %.2f instead of %.2f" % [PlanOptions.slider, slider_used])
-			var slower := _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
-			if not slower.has("error"):
-				slower["route_note"] = (str(slower.get("route_note", "")) + " The flight the slider asked for could not be aimed; this is the next slower option.").strip_edges()
-			return slower
+			_excluded.append(grid_pair)
+			_log("leaving out the option %.4f / %.2f days (it cannot be aimed) and choosing again" % [float(grid_pair["t_dep"]), float(grid_pair["tof_days"])])
+			return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 		return {"error": "The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"])}
+	# (0.3.70) The slider only offers options that no other option beats, judged by the estimates of the grid. An option whose real first burn comes out
+	# well above its estimate (Moon to Ceres: the slow end of the slider cost more fuel than the middle) is priced with the real burn and the choice made again.
+	if warm.is_empty() and not grid_pair.is_empty() and float(best.get("dep", -1.0)) > 0.0 and _fallback_steps < FALLBACK_MAX_STEPS:
+		# (the refined option next to the grid option that the slider chose has about the same error as that option, which gets the correction)
+		var delta := Trajectory._len(solved["dv"]) - float(best["dep"])
+		if delta > CORRECTION_MIN_KMS:
+			_fallback_steps += 1
+			_corrections.append({"t_dep": float(grid_pair["t_dep"]), "tof_days": float(grid_pair["tof_days"]), "delta": delta})
+			_log("the first burn of the option %.4f / %.2f days is %.3f km/s above its estimate: pricing the option with the real burn and choosing again" % [
+					float(grid_pair["t_dep"]), float(grid_pair["tof_days"]), delta])
+			return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 	var ctx_out := {"origin": origin_id, "target": target_id, "frame": frame, "up": up, "sibling": sibling, "orbit": orbit,
 			"rp_t": rp_t, "ra_t": ra_t, "sgn": sgn, "origin_dir": Kepler.direction(orbit_segment), "mu_t": mu_t}
 	if aero_aim_rp <= 0.0 and not up and not capture_at_apoapsis:

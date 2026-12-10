@@ -82,6 +82,7 @@ static var ship_dry_kg := DEFAULT_SHIP_PROPELLANT_KG / (exp(DEFAULT_SHIP_DV_KMS 
 static var ship_shield_cm := DEFAULT_SHIELD_CM
 static var ship_shield_area_m2 := AeroBraking.area_for_mass(DEFAULT_SHIP_PROPELLANT_KG * (1.0 + 1.0 / (exp(DEFAULT_SHIP_DV_KMS * 1000.0 / DEFAULT_SHIP_VE_MS) - 1.0)))
 static var shield_used_mj_m2 := 0.0
+static var ship_g_limit := 10.0   # (0.3.69) the hull acceleration limit (g) of the ship design: the peak deceleration of aerobraking above it damages the ship
 static var ship_health := 1.0
 static var ship_fuel_kg := -1.0                         # current propellant; negative = not set yet
 static var ship_burned := false                         # true once the ship has used any delta-v
@@ -184,6 +185,7 @@ static func load_ship_design() -> void:
 				# The empty ship; older saved designs only have the mass with the full payload.
 				ship_dry_kg = float(parsed.get("dry_empty_kg", maxf(float(parsed["dry_eff_kg"]) - ship_payload_kg, 100.0)))
 			ship_thrust_kn = float(parsed.get("thrust_kn", ship_thrust_kn))
+			ship_g_limit = float(parsed["g_limit"]) if parsed.has("g_limit") else _g_limit_of_stages(parsed.get("stages", []))
 			ship_shield_cm = float(parsed.get("shield_cm", ship_shield_cm))
 			ship_shield_area_m2 = float(parsed.get("shield_area_m2", ship_shield_area_m2))
 	# Until the ship has used any fuel the tanks are full; afterwards a new design can only lower the level.
@@ -195,6 +197,16 @@ static func load_ship_design() -> void:
 	while not cargo.is_empty() and cargo_mass_kg() > ship_payload_kg:
 		var type_id: String = cargo.pop_back()
 		budget_eur += float(facility_types[type_id]["kit"]["cost_eur"])
+
+
+## (0.3.69) The acceleration limit of an older saved design (no "g_limit"): from the durability of its weakest stage; 10 g if there is none.
+static func _g_limit_of_stages(stages: Variant) -> float:
+	var limit := INF
+	if typeof(stages) == TYPE_ARRAY:
+		for stage: Variant in stages:
+			if typeof(stage) == TYPE_DICTIONARY and (stage as Dictionary).has("durability"):
+				limit = minf(limit, ShipCalc.g_limit_of(float(stage["durability"])))
+	return limit if limit < INF else 10.0
 
 
 ## True for a body with a surface to lift off from (everything but the Sun).
@@ -735,7 +747,7 @@ static func aerobraking_damage(heat: float, peak_g: float) -> float:
 		# (0.3.42) With no shield left the hull takes the heat: a load of HULL_HEAT_MJ_M2 or more destroys the ship, a smaller one damages it in
 		# proportion (a few light passes high up are survivable). Before, any heat destroyed it.
 		excess_heat = minf(heat / HULL_HEAT_MJ_M2, 1.0) if left <= 0.0 else heat / left - 1.0
-	var excess_g := maxf(peak_g / AeroBraking.G_LIMIT - 1.0, 0.0)
+	var excess_g := maxf(peak_g / AeroBraking.g_limit() - 1.0, 0.0)
 	return excess_heat + excess_g
 
 

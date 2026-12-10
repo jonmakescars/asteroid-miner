@@ -35,6 +35,7 @@ const PARKED_DEP_SAMPLES := 40
 const PARKED_TOF_SAMPLES := 18                # ... with this geometric grid of flight times
 const PARKED_TOF_MIN_DAYS := 80.0
 const PARKED_TOF_MAX_DAYS := 600.0
+const AERO_RETRIES := 4                       # (0.3.65) options left out of the grid because their aerobraking does not work out, at most this many times
 const PARKED_TRIES := 3                       # the next best (different) departures are tried when one does not work out
 const TOF_SAMPLES := 60
 const TOF_REFINE_FRACTION := 0.08             # the best flight time is refined within this fraction
@@ -119,6 +120,7 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 			rescue["midflight"] = true
 			rescue["aero_skip"] = true
 		return rescue
+	_use_grid = not parked
 	var result := _dispatch_course(kind, state, target_id, orbit, aim_rp, rp_t, ra_t, sgn, side)
 	# (0.3.45) The capture at the periapsis leaves a large turn of the axis (the case of a clockwise orbit round a planet the ship comes to from
 	# the other side): the course aimed at the apoapsis of the target orbit is planned too, and the cheaper of the two is kept.
@@ -131,6 +133,7 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 		else:
 			if _alternative_wins(result, alternative):
 				result = alternative
+	_use_grid = false
 	if result.has("error") or result.has("fallback"):
 		return result
 	if parked:
@@ -143,10 +146,101 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 	return result
 
 
+## (0.3.68) The in-flight plan with aerobraking: as the parked planner does, an option of the grid whose aerobraking plan does not work out
+## (the heat, or the plan without it is cheaper) is left out of the grid and the plan is made again (at most AERO_RETRIES times).
+static func plan_inflight_with_aero(target_id: String, t_burn: float, target_orbit: Dictionary) -> Dictionary:
+	TransferSolver._extra_excluded = []
+	var made := {}
+	for _try in AERO_RETRIES + 1:
+		TransferSolver.aero_assumed = false
+		TransferSolver.last_grid_pair = {}
+		made = AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
+			return plan(target_id, t_burn, target_orbit))
+		if made.has("error") or made.has("fallback") or not TransferSolver.aero_assumed or TransferSolver.last_grid_pair.is_empty():
+			break
+		if AeroBraking.plan_works(made.get("aero", {})):
+			break
+		TransferSolver._log("aerobraking does not work out for the option %.4f / %.2f days: leaving it out of the grid and planning again" % [
+				float(TransferSolver.last_grid_pair["t_dep"]), float(TransferSolver.last_grid_pair["tof_days"])])
+		TransferSolver._extra_excluded.append(TransferSolver.last_grid_pair.duplicate())
+	TransferSolver._extra_excluded = []
+	TransferSolver.aero_assumed = false
+	return made
+
+
+## (0.3.68) True while FlightPlanner.plan may plan a ship on a closed orbit with the grid of options of the parked planner.
+static var _use_grid := false
+const GRID_MIN_WINDOW_DAYS := 0.05   # a ship that enters the atmosphere sooner than this (72 minutes) keeps the plan of a single burn
+
+## (0.3.68) The options of a ship in flight on a closed orbit round a body (an aborted mission, the capture orbit): the same grid of
+## departures and flight times as from a parking orbit (TransferSolver.plan with a segment made from the state of the ship at the burn),
+## so the slider between time and fuel works in flight too. Departures are limited to the time before the orbit first enters the atmosphere
+## of the body (a ship that is about to enter it needs the rescue burn, which stays a separate switch) and to the end of the leg the ship is on.
+## Returns {} where the grid does not apply (open course, no solver for the pair, the ship is about to enter the atmosphere): the plan of a
+## single burn is then made as before.
+static func _plan_inflight_grid(state: Dictionary, target_id: String, orbit: Dictionary, aim_rp: float, rp_t: float, ra_t: float) -> Dictionary:
+	var frame := str(state["frame"])
+	if frame == "sun" or not GameState.bodies.has(frame) or not TransferSolver.supported(frame, target_id) or rendezvous_ok(target_id):
+		return {}
+	var segment := Trajectory.segment_from_state(state)
+	if Kepler.is_hyperbolic(segment):
+		return {}
+	var t0 := float(state["t"])
+	var period_days := float(Trajectory.elements(state["r"], state["v"], Trajectory.gm_of(frame))["period"]) / Trajectory.DAY_S
+	if is_inf(period_days) or period_days <= 0.0:
+		return {}
+	var limit := _atmosphere_entry_jd(state, segment, period_days)
+	var index := GameState.leg_index_at(t0)
+	if index + 1 < GameState.legs.size():
+		limit = minf(limit, float(GameState.legs[index + 1]["t_start"]) - 1.0e-4)
+	if limit - t0 < GRID_MIN_WINDOW_DAYS:
+		TransferSolver._log("in-flight options: the ship leaves its orbit's leg or enters the atmosphere in %.3f days: the plan of a single burn" % (limit - t0))
+		return {}
+	TransferSolver.dep_limit_jd = limit
+	TransferSolver.aero_orbit_rp = rp_t
+	var made := TransferSolver.plan(frame, segment, target_id, t0, orbit, aim_rp, ra_t)
+	TransferSolver.dep_limit_jd = INF
+	if made.has("error"):
+		return {}   # the single burn plan gets its turn
+	return made
+
+
+## (0.3.68) The first time after the state at which a ship on its closed orbit is inside the atmosphere of its body (INF: never within one
+## period, or the body has no atmosphere; the time of the state when it is in it already).
+static func _atmosphere_entry_jd(state: Dictionary, segment: Dictionary, period_days: float) -> float:
+	var body: Dictionary = GameState.bodies[str(state["frame"])]
+	if not (body.get("atmosphere") is Dictionary):
+		return INF
+	var r_atm := float(body["radius_km"]) + AeroBraking.interface_altitude_km(body["atmosphere"])
+	var t0 := float(state["t"])
+	if Trajectory._len(state["r"]) <= r_atm:
+		return t0
+	var previous := t0
+	var steps := 720
+	for i in range(1, steps + 1):
+		var t := t0 + period_days * float(i) / float(steps)
+		if Trajectory._len(Kepler.position_xy(segment, t)) <= r_atm:
+			var lo := previous
+			var hi := t
+			for _k in 30:
+				var mid := 0.5 * (lo + hi)
+				if Trajectory._len(Kepler.position_xy(segment, mid)) <= r_atm:
+					hi = mid
+				else:
+					lo = mid
+			return lo   # the last moment outside the atmosphere
+		previous = t
+	return INF
+
+
 ## (0.3.45) The plan of the case kind (see case_for) with the arrival aimed at the radius aim_rp (rp_t, the periapsis of the target orbit, or
 ## the radius of the aerobraking passes, or with TransferSolver.capture_at_apoapsis its apoapsis).
 static func _dispatch_course(kind: String, state: Dictionary, target_id: String, orbit: Dictionary, aim_rp: float, rp_t: float, ra_t: float, sgn: float, side: float) -> Dictionary:
 	var result := {}
+	if _use_grid and (kind == "down" or kind == "up" or kind == "sibling" or kind == "moon_out"):
+		var gridded := _plan_inflight_grid(state, target_id, orbit, aim_rp, rp_t, ra_t)
+		if not gridded.is_empty():
+			return gridded
 	match kind:
 		"here":
 			result = _plan_here(state, target_id, orbit, rp_t, ra_t, sgn)
@@ -244,6 +338,34 @@ static func inflight_destinations() -> Array:
 ## The plan of a ship in a parking orbit (the segment round origin_id), not before t_start, to target_id with the target orbit (the stored one
 ## of the target; the default where nothing is set). {"error": text} where the pair is not planned. (0.3.35: replaces MissionPlanner.make_plan.)
 static func plan_from_parking(origin_id: String, segment: Dictionary, target_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
+	var made := _plan_from_parking_inner(origin_id, segment, target_id, t_start, target_orbit)
+	TransferSolver._extra_excluded = []   # (0.3.65) belongs to this calculation only
+	# (0.3.64) The pairs that TransferSolver has taken over (Ceres and the other planet pairs, never tested in Godot before): where it finds no
+	# route the old parked planner still gets its turn (no time versus fuel choice then), until the new solver has proved itself there.
+	if made.has("error") and _newly_solved_pair(origin_id, target_id) and parked_ok_old(origin_id, target_id):
+		TransferSolver._log("TransferSolver found no route (%s); trying the old parked planner" % str(made["error"]))
+		var old := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
+			return plan_parked(target_id, t_start, target_orbit))
+		if not old.has("fallback") and not old.has("error"):
+			return old
+	return made
+
+
+## (0.3.64) A pair that TransferSolver.supported() took over from the old parked planner in 0.3.64 (everything but Earth and Mars, and Earth and the Moon).
+static func _newly_solved_pair(origin_id: String, target_id: String) -> bool:
+	if not TransferSolver.supported(origin_id, target_id):
+		return false
+	var pair := [origin_id, target_id]
+	return not ((pair.has("moon") and pair.has("earth")) or (pair.has("earth") and pair.has("mars")))
+
+
+## (0.3.64) What parked_ok() said before TransferSolver took the planet pairs over: the case is a "sibling" or "moon_out".
+static func parked_ok_old(origin_id: String, target_id: String) -> bool:
+	var kind := case_for(origin_id, target_id)
+	return kind == "sibling" or kind == "moon_out"
+
+
+static func _plan_from_parking_inner(origin_id: String, segment: Dictionary, target_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
 	if parked_here_ok(origin_id, target_id):
 		return plan_parked_here(target_id, segment, t_start, target_orbit)   # an orbit change at the body the ship is parked at
 	if rendezvous_ok(target_id):
@@ -260,10 +382,23 @@ static func plan_from_parking(origin_id: String, segment: Dictionary, target_id:
 		var rp_t := float(target["radius_km"]) + pair.x
 		var ra_t := float(target["radius_km"]) + pair.y
 		# (0.3.21) With aerobraking the arrival is aimed at the periapsis of the passes (AeroBraking.plan_with_aero asks for it).
-		var primary := AeroBraking.plan_with_aero(target_id, func(aim_rp: float, _reference_dv: float) -> Dictionary:
-			TransferSolver.aero_orbit_rp = rp_t
-			TransferSolver.capture_at_apoapsis = false
-			return TransferSolver.plan(origin_id, segment, target_id, t_start, orbit, aim_rp if aim_rp > 0.0 else rp_t, ra_t))
+		# (0.3.65) The grid prices the options with the capture after aerobraking where the shield can take the arrival (TransferSolver). An
+		# option whose aerobraking plan then does not work out (the heat, or the plan without it is cheaper) is left out of the grid and the
+		# plan is made again (at most AERO_RETRIES times).
+		TransferSolver._extra_excluded = []
+		var primary := {}
+		for _try in AERO_RETRIES + 1:
+			primary = AeroBraking.plan_with_aero(target_id, func(aim_rp: float, _reference_dv: float) -> Dictionary:
+				TransferSolver.aero_orbit_rp = rp_t
+				TransferSolver.capture_at_apoapsis = false
+				return TransferSolver.plan(origin_id, segment, target_id, t_start, orbit, aim_rp if aim_rp > 0.0 else rp_t, ra_t))
+			if primary.has("error") or primary.has("fallback") or not TransferSolver.aero_assumed or TransferSolver.last_grid_pair.is_empty():
+				break
+			if AeroBraking.plan_works(primary.get("aero", {})):
+				break
+			TransferSolver._log("aerobraking does not work out for the option %.4f / %.2f days: leaving it out of the grid and planning again" % [
+					float(TransferSolver.last_grid_pair["t_dep"]), float(TransferSolver.last_grid_pair["tof_days"])])
+			TransferSolver._extra_excluded.append(TransferSolver.last_grid_pair.duplicate())
 		# (0.3.45) A capture at the periapsis that leaves a large turn of the axis (a clockwise orbit that the ship approaches the other way
 		# round, an axis on the far side): the plan aimed at the apoapsis of the target orbit is tried too, and the cheaper of the two is kept.
 		if not _worth_apoapsis_capture(primary):
@@ -1233,13 +1368,12 @@ static func _plan_from_space_of(state: Dictionary, target_id: String, orbit: Dic
 ## infinity vinf_e (relative to Earth, at the time t): at the place of the Moon the ship needs the velocity of the hyperbola of Earth with
 ## that asymptote (the one closest to the Moon's own velocity), and the difference to the Moon's velocity is what it must have leaving the
 ## Moon. Returns [] when there is none. (The study of Luna to Mars, 5 December: the escape from a 100 km orbit costs about 1.8 km/s.)
-static func _moon_vinf(vinf_e: Array, t: float) -> Array:
+static func _moon_vinf(vinf_e: Array, t: float, n := 360) -> Array:
 	var mu := Trajectory.gm_of("earth")
 	var rm: Array = Trajectory.rel_xy("earth", "moon", t)
 	var vm: Array = Trajectory.vel_xy("earth", "moon", t)
 	var sp := sqrt(Trajectory._dot(vinf_e, vinf_e) + 2.0 * mu / Trajectory._len(rm))
 	var wanted := TransferSolver._unit(vinf_e)
-	var n := 360
 	var phis: Array = []
 	var errors: Array = []
 	for i in n + 1:

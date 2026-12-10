@@ -16,8 +16,14 @@ const SHIP_DENSITY_KG_M3 := 300.0        # average density, to get a ship's size
 const DRAG_COEFFICIENT := 1.5
 const SHIELD_KG_PER_M2_CM := 3.0         # shield mass per m2 of area and cm of thickness
 const SHIELD_MJ_PER_M2_CM := 15.0        # heat load a shield can take per cm of thickness
-const G_LIMIT := 10.0                    # peak deceleration limit for cargo-only ships (g)
-const HEAT_MARGIN := 0.8                 # the planner uses at most this share of the shield's capacity
+## (0.3.69) The peak deceleration (g) the hull takes: the hull acceleration limit of the ship design (it was a fixed 10 g).
+static func g_limit() -> float:
+	return GameState.ship_g_limit
+## (0.3.68) The least heat shield capacity (a share of the FULL capacity of a new shield) that the planner leaves after the passes: 20% where the
+## ship brakes fully, 5% where it brakes only partly and finishes with propellant. Absolute, not shares of what is left (0.3.66 and before used
+## 80% and 94% of the shield that was left, which let a worn shield go down to 1%). The planner's sliders will set them later.
+static var min_shield_full := 0.2
+static var min_shield_partial := 0.05
 const MAX_PASSES := 20                   # (0.3.21: was 64) the most passes the player can ask for (text box) and the planner tries
 const PASS_COUNTS := [1, 2, 3, 4, 6, 8, 12, 16, 20]   # tried in this order by the planner
 const SEARCH_DT := 2.0                   # time step (s) for searching
@@ -243,8 +249,22 @@ static func find_altitude(ctx: Dictionary, n: int, dt: float) -> float:
 ## The planner's suggestion: the fewest passes that stay within the shield's heat budget and the g limit.
 ## Heat grows with the number of passes while the g load falls, so the search stops at the first count that
 ## works, or gives up when the heat budget is already exceeded. Returns {"n", "h_km"} or {} if there is none.
-static func suggest(ctx: Dictionary) -> Dictionary:
-	var allowed := HEAT_MARGIN * float(ctx["shield_left_mj_m2"])
+## (0.3.68) The heat (MJ/m2) the shield can take if `floor_share` of its full capacity must be left afterwards.
+static func heat_allowed(ctx: Dictionary, floor_share: float) -> float:
+	return maxf(0.0, float(ctx["shield_left_mj_m2"]) - floor_share * float(ctx["shield_capacity_mj_m2"]))
+
+
+## (0.3.69) True where the aerobraking part of a plan works out: switched on, a good outcome, within the hull acceleration limit and the shield floor
+## (min_shield_partial). Used by the planners to leave an option out of the grid whose aerobraking does not.
+static func plan_works(aero: Dictionary) -> bool:
+	if not bool(aero.get("enabled", false)) or str(aero.get("outcome", "ok")) != "ok":
+		return false
+	return float(aero.get("peak_g", 0.0)) <= g_limit() + 1.0e-6 and float(aero.get("shield_after", 1.0)) >= min_shield_partial - 1.0e-6
+
+
+## (0.3.66) With stretch the search goes on where the heat budget (80%) is exceeded: suggest_stretched().
+static func suggest(ctx: Dictionary, stretch := false) -> Dictionary:
+	var allowed := heat_allowed(ctx, min_shield_full)
 	for n_value in PASS_COUNTS:
 		var n: int = n_value
 		var h := find_altitude(ctx, n, SEARCH_DT)
@@ -254,10 +274,77 @@ static func suggest(ctx: Dictionary) -> Dictionary:
 		if str(result["status"]) != "ok":
 			continue
 		if float(result["heat"]) > allowed:
-			return {}
-		if float(result["peak_g"]) <= G_LIMIT:
+			break
+		if float(result["peak_g"]) <= g_limit():
 			return {"n": n, "h_km": h}
+	if stretch:
+		return suggest_stretched(ctx)
 	return {}
+
+
+## (0.3.66) Partial aerobraking, for the arrivals that full braking (down to the target apoapsis) cannot do within the heat budget: for each
+## number of passes the periapsis is raised until the heat leaves at least min_shield_partial of the full capacity (and the g limit is kept), and the ship
+## leaves the passes with an apoapsis above the target one; the burns after the passes (the apoapsis, then the periapsis) do the rest, with
+## propellant. The count of passes with the least propellant for those burns is returned: {"n", "h_km", "dv", "partial": true}, or {} if none works
+## (no shield, too fast even for that, burns do not fit the propellant).
+static func suggest_stretched(ctx: Dictionary) -> Dictionary:
+	# (0.3.70) First with the shield floor of full braking (20%): the periapsis is raised as far as the propellant of the ship pays for it; only where
+	# it does not (or no pass count works) with the lower floor (5%). Before, the first plan that left 5% was taken although the ship had the propellant
+	# to keep 20% (Jon, 0.3.69 Test 1: Ceres to Earth, 13% left with more than 5 km/s to spare).
+	var spared := _stretched_to_floor(ctx, min_shield_full)
+	if not spared.is_empty():
+		return spared
+	return _stretched_to_floor(ctx, min_shield_partial)
+
+
+static func _stretched_to_floor(ctx: Dictionary, floor_share: float) -> Dictionary:
+	var allowed := heat_allowed(ctx, floor_share)
+	if allowed <= 0.0:
+		return {}
+	var atmosphere: Dictionary = ctx["atmosphere"]
+	var low := float(atmosphere["min_periapsis_altitude_km"])
+	var high := interface_altitude_km(atmosphere) - 1.0
+	var gm := float(ctx["gm"])
+	var radius := float(ctx["radius"])
+	var ra_t := float(ctx["ra_t"])
+	var rp_t := float(ctx.get("rp_t", ra_t))
+	var budget := float(ctx.get("burn_budget_kms", INF))
+	var best := {}
+	var best_cost := INF
+	for n_value in PASS_COUNTS:
+		var n: int = n_value
+		var top := run_passes(ctx, high, n, SEARCH_DT)
+		if str(top["status"]) == "too_slow" or float(top["heat"]) > allowed:
+			continue
+		var h := high
+		var bottom := run_passes(ctx, low, n, SEARCH_DT)
+		if str(bottom["status"]) != "too_slow" and float(bottom["heat"]) <= allowed:
+			h = low
+		else:
+			var lo := low
+			var hi := high
+			for _i in 12:
+				var mid := 0.5 * (lo + hi)
+				var r := run_passes(ctx, mid, n, SEARCH_DT)
+				if str(r["status"]) == "too_slow" or float(r["heat"]) > allowed:
+					lo = mid
+				else:
+					hi = mid
+			h = hi
+		var result := run_passes(ctx, h, n, SEARCH_DT)
+		var status := str(result["status"])
+		if status == "too_slow" or float(result["heat"]) > allowed or float(result["peak_g"]) > g_limit():
+			continue
+		var cost := float(result.get("burn_dv", 0.0))
+		if status == "ok":
+			cost += final_dv(gm, radius + h, float(result["ra"]), rp_t, ra_t)
+		else:
+			cost += escape_capture_dv(gm, radius + h, float(result["energy"]), rp_t, ra_t)
+		if cost > budget or cost >= best_cost:
+			continue
+		best_cost = cost
+		best = {"n": n, "h_km": h, "dv": cost, "partial": true}
+	return best
 
 
 # ---------------------------------------------------------------- burns after the passes
@@ -407,7 +494,7 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 	var mass := GameState.ship_mass_after_departure(float(work["dv_departure"]))
 	var ctx := {
 		"gm": float(plan["gm_target"]), "radius": float(target["radius_km"]), "atmosphere": atmosphere,
-		"ra_t": float(plan["ra_t"]), "energy": float(work["arrival_energy"]),
+		"ra_t": float(plan["ra_t"]), "rp_t": float(plan["rp_t"]), "energy": float(work["arrival_energy"]),
 		"soi_km": GameState.context_radius_km(str(plan["target_id"]), float(work["t_arr"])),
 		"burn_budget_kms": maxf(0.0, _dv_available() - float(work["dv_departure"])),
 		"beta": mass / (DRAG_COEFFICIENT * area), "nose": sqrt(area / PI),
@@ -427,18 +514,19 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		aero["message"] = "The target orbit has more energy than the orbit the ship arrives on, so aerobraking cannot help here and the capture is propulsive. You can still switch aerobraking on."
 		aero["off_reason"] = aero["message"]
 		return
-	var suggestion: Dictionary = known if not known.is_empty() else suggest(ctx)
+	var suggestion: Dictionary = known if not known.is_empty() else suggest(ctx, not bool(plan.get("orbit_change", false)))
 	if suggestion.is_empty():
 		aero["n"] = 1
 		aero["h_km"] = maxf(find_altitude(ctx, 1, SEARCH_DT), float(aero["h_min_km"]))
 		center_band(aero, float(aero["h_km"]))
-		aero["message"] = "The shield cannot take the heat of aerobraking with the safe margin the planner keeps (%.0f%% of the remaining shield in reserve), so the capture is propulsive. You can still switch aerobraking on." % ((1.0 - HEAT_MARGIN) * 100.0)
+		aero["message"] = "The shield cannot take the heat of aerobraking and keep the minimum capacity the planner leaves (%.0f%% of its full capacity; %.0f%% where propellant finishes the capture), so the capture is propulsive. You can still switch aerobraking on." % [min_shield_full * 100.0, min_shield_partial * 100.0]
 		if GameState.ship_shield_cm <= 0.0:
 			aero["message"] = "The ship has no heat shield, so the capture is propulsive. You can still switch aerobraking on in an emergency: the ship will be damaged, and the plan shows how much (a few light passes high in the atmosphere damage it least)."
 		aero["off_reason"] = aero["message"]
 		return
 	var propulsive_dv := float(plan["dv_capture"]) + axis_turn_dv(plan)   # (the propulsive capture; the plan itself may be a fly-by without it)
 	apply(plan, true, int(suggestion["n"]), float(suggestion["h_km"]), true)
+	aero["partial_plan"] = bool(suggestion.get("partial", false))
 	var not_cheaper := float(plan["dv_arrival"]) >= propulsive_dv - 1.0e-6
 	if plan.has("orbit_variants"):
 		not_cheaper = float(plan["dv_departure"]) + float(plan["dv_arrival"]) >= propulsive_total - 1.0e-6
@@ -447,6 +535,122 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		apply(plan, false, int(suggestion["n"]), float(suggestion["h_km"]), true)
 		aero["message"] = "Aerobraking would not save any propellant here, so the capture is propulsive. You can still switch aerobraking on."
 		aero["off_reason"] = aero["message"]
+	elif bool(aero["enabled"]) and str(aero["outcome"]) == "ok" and float(aero["peak_g"]) > g_limit() + 1.0e-6:
+		# (0.3.69) The suggestion that the search found (coarser time step, another ship mass) turns out above the hull acceleration limit when it is
+		# calculated for the plan: the default plan never damages the ship, the capture is propulsive (aerobraking can still be switched on).
+		var peak := float(aero["peak_g"])
+		apply(plan, false, int(suggestion["n"]), float(suggestion["h_km"]), true)
+		aero["message"] = "Aerobraking at this arrival would decelerate the ship by %.1f g, above the hull acceleration limit of %.1f g, so the capture is propulsive. You can still switch aerobraking on." % [peak, g_limit()]
+		aero["off_reason"] = aero["message"]
+
+
+## (0.3.65) For the grid of options of a transfer (TransferSolver): which arrival energies (km2/s2, v_inf^2 / 2) can the ship aerobrake into the
+## target orbit, and what does the capture cost for each. Up to e_full the passes brake the ship down to the target apoapsis within the heat budget
+## (80%) and the g limit (the same test as suggest()), and the capture is the small burn after the passes (periapsis in the middle of the usable
+## layer). (0.3.66) Above it, up to e_max, the periapsis is raised so that the shield keeps about 5% (suggest_stretched) and the burns after the
+## passes cost more; the price is interpolated between a few points (knots: [energy, km/s]). {} where aerobraking does not apply: no atmosphere,
+## switched off, no arrival that the shield can take. The limits are found by bisection (suggest() is the expensive part, about 14 calls at most);
+## `dep_ref_kms` (the cheapest departure of the grid) gives the ship mass, the largest of the options, so the limits err on the safe side. The
+## plan that follows still checks the option it chose.
+static func grid_limit(target_id: String, rp_t: float, ra_t: float, e_lo: float, e_hi: float, dep_ref_kms: float, jd: float) -> Dictionary:
+	var target: Dictionary = GameState.bodies[target_id]
+	if not (target.get("atmosphere") is Dictionary) or str(request.get("mode", "auto")) == "off":
+		return {}
+	var atmosphere: Dictionary = target["atmosphere"]
+	var gm := Trajectory.gm_of(target_id)
+	var radius := float(target["radius_km"])
+	if e_hi < -gm / (rp_t + ra_t):
+		return {}   # (the target orbit has more energy than any arrival: nothing to brake)
+	var area := GameState.ship_shield_area_m2
+	if area <= 0.0:
+		area = area_for_mass(GameState.ship_mass_after_departure(0.0))
+	var mass := GameState.ship_mass_after_departure(dep_ref_kms)
+	var ctx := {
+		"gm": gm, "radius": radius, "atmosphere": atmosphere, "ra_t": ra_t, "rp_t": rp_t, "energy": e_hi,
+		"soi_km": GameState.context_radius_km(target_id, jd),
+		"burn_budget_kms": maxf(0.0, _dv_available() - dep_ref_kms),
+		"beta": mass / (DRAG_COEFFICIENT * area), "nose": sqrt(area / PI),
+		"shield_left_mj_m2": GameState.shield_left_mj_m2(),
+		"shield_capacity_mj_m2": shield_capacity_mj_m2(GameState.ship_shield_cm),
+	}
+	var h_mid := 0.5 * (float(atmosphere["min_periapsis_altitude_km"]) + interface_altitude_km(atmosphere) - 1.0)
+	var full_dv := final_dv(gm, radius + h_mid, ra_t, rp_t, ra_t)
+	# up to which energy the ship brakes fully
+	var e_full := -INF
+	ctx["energy"] = e_hi
+	if not suggest(ctx).is_empty():
+		e_full = e_hi
+	else:
+		ctx["energy"] = e_lo
+		if not suggest(ctx).is_empty():
+			var good := e_lo
+			var bad := e_hi
+			for _i in 5:
+				var middle := 0.5 * (good + bad)
+				ctx["energy"] = middle
+				if suggest(ctx).is_empty():
+					bad = middle
+				else:
+					good = middle
+			e_full = good
+	var e_start := maxf(e_full, e_lo)
+	var start_dv := full_dv
+	if e_full < e_lo:
+		ctx["energy"] = e_lo
+		var first := suggest_stretched(ctx)
+		if first.is_empty():
+			return {}
+		start_dv = float(first["dv"])
+	if e_full >= e_hi:
+		return {"e_full": e_full, "e_max": e_hi, "knots": [[e_hi, full_dv]]}
+	# above it: partial braking, as far as the shield allows
+	var e_top := e_hi
+	var dv_top := 0.0
+	ctx["energy"] = e_hi
+	var top := suggest_stretched(ctx)
+	if not top.is_empty():
+		dv_top = float(top["dv"])
+	else:
+		var good2 := e_start
+		var good_dv := start_dv
+		var bad2 := e_hi
+		for _i in 4:
+			var middle2 := 0.5 * (good2 + bad2)
+			ctx["energy"] = middle2
+			var s2 := suggest_stretched(ctx)
+			if s2.is_empty():
+				bad2 = middle2
+			else:
+				good2 = middle2
+				good_dv = float(s2["dv"])
+		e_top = good2
+		dv_top = good_dv
+	var knots: Array = [[e_start, start_dv]]
+	if e_top > e_start + 1.0e-6:
+		ctx["energy"] = 0.5 * (e_start + e_top)
+		var mid_s := suggest_stretched(ctx)
+		if not mid_s.is_empty():
+			knots.append([ctx["energy"], float(mid_s["dv"])])
+		knots.append([e_top, dv_top])
+	return {"e_full": e_full, "e_max": e_top, "knots": knots}
+
+
+## (0.3.66) The price (km/s) of the capture with aerobraking for an arrival of the energy e (km2/s2), from grid_limit(); -1 above e_max.
+static func grid_price(limit: Dictionary, e: float) -> float:
+	if e > float(limit["e_max"]):
+		return -1.0
+	var knots: Array = limit["knots"]
+	var first: Array = knots[0]
+	if e <= float(first[0]):
+		return float(first[1])
+	for i in range(1, knots.size()):
+		var a: Array = knots[i - 1]
+		var b: Array = knots[i]
+		if e <= float(b[0]):
+			var f := (e - float(a[0])) / maxf(float(b[0]) - float(a[0]), 1.0e-9)
+			return lerpf(float(a[1]), float(b[1]), f)
+	var last: Array = knots[knots.size() - 1]
+	return float(last[1])
 
 
 ## (0.3.21, step 6) A plan of the new solver with aerobraking. solve is a Callable (aim_radius_km, propulsive_capture_dv) -> plan; it is
@@ -478,7 +682,7 @@ static func plan_with_aero(target_id: String, solve: Callable) -> Dictionary:
 		if not bool(aero["enabled"]):
 			return base
 	elif mode == "force_auto":
-		var suggestion := suggest(ctx)
+		var suggestion := suggest(ctx, not bool(base.get("orbit_change", false)))
 		if suggestion.is_empty():
 			# (0.3.22) No suggestion that keeps the heat margin: plan it anyway (one pass, at the altitude that reaches the target orbit); the
 			# plan shows the heat warning, as in version 0.2.
@@ -701,6 +905,7 @@ static func apply(plan: Dictionary, enabled: bool, n: int, h_km: float, recenter
 		plan["warning"] = ""
 	aero["n"] = n
 	aero["h_km"] = h_km
+	aero["partial_plan"] = false   # (0.3.70) setup_plan sets it again for a suggestion of partial aerobraking
 	if aero["available"] and (recenter or not aero.has("band_lo") or h_km < float(aero["band_lo"]) or h_km > float(aero["band_hi"])):
 		center_band(aero, h_km)
 	if not enabled or not aero["available"]:

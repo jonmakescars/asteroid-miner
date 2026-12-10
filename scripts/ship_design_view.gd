@@ -166,7 +166,7 @@ func _build_ui() -> void:
 			"engine": picker,
 			"propellant": _add_slider(box, "Propellant", PROPELLANT_RANGE, true, float(defaults["propellant"]), "kg"),
 			"thrust": _add_slider(box, "Thrust", THRUST_RANGE, true, float(defaults["thrust"]), "kN"),
-			"durability": _add_slider(box, "Durability", Vector2(0.0, 1.0), false, float(defaults["durability"]), ""),
+			"durability": _add_slider(box, "Hull acceleration limit", Vector2(ShipCalc.G_LIMIT_MIN, ShipCalc.G_LIMIT_MAX), false, ShipCalc.g_limit_of(float(defaults["durability"])), "g"),
 		})
 
 	_add_heading(box, "Result")
@@ -283,6 +283,14 @@ func _num(value: float) -> String:
 	return "%.2f" % value
 
 
+## (0.3.69) The acceleration limit of the ship: that of its weakest stage (the equivalent single stage of the game carries all of them).
+static func _weakest_g_limit(stages: Array) -> float:
+	var limit := INF
+	for stage: Dictionary in stages:
+		limit = minf(limit, ShipCalc.g_limit_of(float(stage["durability"])))
+	return limit if limit < INF else 10.0
+
+
 func _refresh() -> void:
 	if result_label == null:
 		return
@@ -297,7 +305,7 @@ func _refresh() -> void:
 			"engine_id": engine_order[picker.selected],
 			"propellant_kg": maxf(_value_of(ctls["propellant"]), float(rules["min_stage_propellant_kg"])),
 			"thrust_kn": _value_of(ctls["thrust"]),
-			"durability": _value_of(ctls["durability"]),
+			"durability": ShipCalc.durability_of(_value_of(ctls["durability"])),   # (0.3.69) the slider is the acceleration limit (g)
 		})
 
 	_update_label(shield_ctl)
@@ -420,6 +428,7 @@ func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_
 		"name": ship_name.strip_edges() if ship_name.strip_edges() != "" else "Unnamed ship",
 		"payload_kg": payload_kg,
 		"thrust_kn": float(stages[0]["thrust_kn"]) if not stages.is_empty() else 0.0,
+		"g_limit": _weakest_g_limit(stages),
 		"shield_cm": _value_of(shield_ctl),
 		"shield_area_m2": shield_area_m2,
 		"shield_mass_kg": shield_mass_kg,

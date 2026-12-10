@@ -271,6 +271,9 @@ func _build_ui() -> void:
 	var time_end := Label.new()
 	time_end.text = "Least time"
 	tradeoff_row.add_child(time_end)
+	var tradeoff_gap := Control.new()   # (0.3.65) a gap, so that "Least time" and the cost text do not read as one sentence
+	tradeoff_gap.custom_minimum_size = Vector2(28, 0)
+	tradeoff_row.add_child(tradeoff_gap)
 	tradeoff_label = Label.new()
 	tradeoff_row.add_child(tradeoff_label)
 	aero_row = bar.add_row()
@@ -801,7 +804,7 @@ func _on_target_changed() -> void:
 			message = ""
 			route_draft = {"target_id": new_id, "orbit": _draft_orbit(new_id)}
 			_sync_orbit_control()
-			_calculate_for_atmosphere()
+			_calculate_on_open()
 			return
 	legs = [GameState.parked_leg()]
 	plan = {}
@@ -929,14 +932,15 @@ func _open_route_draft() -> void:
 	_sync_orbit_control()
 	last_target = _frame_id()
 	_start_zoom(last_target, false)
-	_calculate_for_atmosphere()
+	_calculate_on_open()
 
 
-## (0.3.25) A destination with an atmosphere (and a ship with a heat shield): the route is calculated once as soon as the planner opens (or
-## the destination changes), so that the aerobraking controls show the planner's suggestion instead of placeholders. Not for a new orbit
-## round the body the ship is at, which has no aerobraking in the new planner.
-func _calculate_for_atmosphere() -> void:
-	if not _draft_aero_open() or _plan_thread != null:
+## (0.3.25) The route is calculated once as soon as the planner opens (or the destination changes), so that the aerobraking controls show the
+## planner's suggestion instead of placeholders. (0.3.63) For every destination, not only one with an atmosphere: the slider between fuel and
+## time is there at once (greyed out when there is no choice). Not for a new orbit round the body the ship is at: its target orbit has to be
+## set first (the draft starts as the present orbit), and changing it starts the draft again.
+func _calculate_on_open() -> void:
+	if route_draft.is_empty() or _plan_thread != null:
 		return
 	var target_id := str(route_draft["target_id"])
 	if target_id == GameState.ship_body() or target_id == GameState.ship_frame():
@@ -981,6 +985,9 @@ func _on_calculate() -> void:
 			return
 		var plan_aero: Dictionary = plan.get("aero", {})
 		if not bool(plan_aero.get("available", false)):
+			AeroBraking.request = {"mode": "auto"}
+		elif bool(plan_aero["enabled"]) and _slider_recalc:
+			# (0.3.62) A new launch window (the slider) is a new flight: other arrival speed, heat and fuel, so the passes and the altitude are worked out again.
 			AeroBraking.request = {"mode": "auto"}
 		elif bool(plan_aero["enabled"]):
 			AeroBraking.request = {"mode": "manual", "n": int(plan_aero["n"]), "h_km": float(plan_aero["h_km"])}
@@ -1052,8 +1059,7 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 					if not rendezvous.has("fallback"):
 						return rendezvous
 				else:
-					var fresh := AeroBraking.plan_with_aero(target_id, func(_aim_rp: float, _reference_dv: float) -> Dictionary:
-						return FlightPlanner.plan(target_id, start, GameState.target_orbits.get(target_id, {})))
+					var fresh := FlightPlanner.plan_inflight_with_aero(target_id, start, GameState.target_orbits.get(target_id, {}))   # (0.3.68)
 					if not fresh.has("fallback"):
 						return fresh
 				return {"error": "A course to %s cannot be planned from where the ship is." % str(bodies[target_id]["name"])}
@@ -1557,7 +1563,7 @@ func _on_aero_auto() -> void:
 	if _new_plan_open():
 		_replan_with_aero("auto", _passes_value(), -1.0)   # (0.3.21) works out the route again with the planner's suggestion, used only if it is cheaper than the burn
 		return
-	var suggestion := AeroBraking.suggest(plan["aero"]["ctx"])
+	var suggestion := AeroBraking.suggest(plan["aero"]["ctx"], not bool(plan.get("orbit_change", false)))
 	if suggestion.is_empty():
 		message = "The planner has no safe aerobraking suggestion for this shield."
 		_apply_aero(false, _passes_value(), altitude_slider.value)
@@ -1723,7 +1729,8 @@ func _update_ui() -> void:
 			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
 	rescue_row.visible = planner_row.visible and _rescue_available()
 	# (0.3.61) The slider row is there for every plan that is not launched; where there is no choice it is greyed out and locked, with the reason.
-	tradeoff_row.visible = planner_row.visible and not plan.is_empty() and not bool(plan["committed"])
+	# (0.3.64) It is also there from the moment the planner opens, before the first route exists (greyed out: "Waiting for mission plan").
+	tradeoff_row.visible = planner_row.visible and ((plan.is_empty() and not route_draft.is_empty()) or (not plan.is_empty() and not bool(plan["committed"])))
 	if tradeoff_row.visible:
 		_sync_tradeoff()
 	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
@@ -1757,6 +1764,12 @@ func _tradeoff_reason() -> String:
 ## (0.3.58) Shows the position of the plan on the slider, and what the plan costs: for example "1.8 km/s, 20 h". (0.3.61) Greyed out and locked,
 ## with the reason, where there is no choice.
 func _sync_tradeoff() -> void:
+	if plan.is_empty():
+		tradeoff_slider.set_value_no_signal(0.5)
+		tradeoff_slider.editable = false
+		tradeoff_row.modulate = Color(1, 1, 1, 0.4)
+		tradeoff_label.text = "Waiting for mission plan"
+		return
 	var reason := _tradeoff_reason()
 	var cost_text := PlanOptions.describe(float(plan["dv_departure"]) + float(plan["dv_arrival"]), maxf(float(plan["t_arr"]) - time_jd, 0.0))
 	if reason == "":
@@ -1892,14 +1905,16 @@ func _aero_lines() -> PackedStringArray:
 		lines.append("Aerobraking: %d passes at %.1f %s, %s in total, final burns %.0f %s" % [
 				int(aero["n"]), UnitFormat.length(float(aero["h_km"])), UnitFormat.length_unit(), _span_text(float(aero["days"])),
 				UnitFormat.speed_ms(float(aero["final_dv"]) * 1000.0), UnitFormat.speed_ms_unit()])
+		if bool(aero.get("partial_plan", false)):
+			lines.append("Partial aerobraking: the periapsis is raised to spare the heat shield, and burns after the passes finish the capture.")   # (0.3.70)
 		if float(aero.get("assist_dv", 0.0)) > 0.0:
 			lines.append("Burns right after the passes keep the ship in orbit round the target: %.0f %s in total (propulsive and aerobraking combined)." % [
 					UnitFormat.speed_ms(float(aero["assist_dv"]) * 1000.0), UnitFormat.speed_ms_unit()])
 		lines.append("Heat %s | peak %.1f g | peak heating %.1f MW/m2" % [
 				_heat_share_text(float(aero["heat"])), float(aero["peak_g"]), float(aero["peak_flux"])])
 	if aero.get("enabled", false) and aero.has("shield_after"):
-		# Below the reserve the planner keeps (20%), the line has the colour of the warnings.
-		var low_shield: bool = float(aero["shield_after"]) < 1.0 - AeroBraking.HEAT_MARGIN
+		# Below the minimum capacity the planner leaves (20%), the line has the colour of the warnings.
+		var low_shield: bool = float(aero["shield_after"]) < AeroBraking.min_shield_full
 		lines.append((WARNING_MARK if low_shield else "") + "Heat shield capacity: %.0f%% now, %.0f%% after the passes" % [
 				float(aero["shield_before"]) * 100.0, float(aero["shield_after"]) * 100.0])
 		if aero["outcome"] == "ok" and str(plan.get("outcome", "ok")) == "ok":
@@ -1910,11 +1925,11 @@ func _aero_lines() -> PackedStringArray:
 				lines.append(WARNING_MARK + "Warning: the ship has no heat shield. Aerobraking heats the bare hull and damages the ship; it is destroyed at 100% damage." + damage_text)
 			elif float(aero["shield_after"]) <= 0.0 or float(aero["heat"]) > float(aero["shield_before"]) * AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm):
 				lines.append("Warning: the heat shield will be used up and the ship will be damaged." + damage_text)
-			elif float(aero["peak_g"]) > AeroBraking.G_LIMIT:
-				lines.append("Warning: the deceleration is above the limit and the ship will be damaged." + damage_text)
-			elif float(aero["heat"]) > AeroBraking.HEAT_MARGIN * float(aero["shield_before"]) * AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm):
-				lines.append("Warning: the heat shield will have only %.0f%% of its capacity left, less than the %.0f%% reserve the planner keeps." % [
-						float(aero["shield_after"]) * 100.0, (1.0 - AeroBraking.HEAT_MARGIN) * 100.0])
+			elif float(aero["peak_g"]) > AeroBraking.g_limit() + 1.0e-6:
+				lines.append("Warning: the deceleration (%.1f g) is above the hull acceleration limit (%.1f g) and the ship will be damaged." % [float(aero["peak_g"]), AeroBraking.g_limit()] + damage_text)
+			elif float(aero["shield_after"]) < AeroBraking.min_shield_full - 1.0e-6:
+				lines.append("Warning: the heat shield will have only %.0f%% of its capacity left, less than the %.0f%% minimum the planner usually leaves." % [
+						float(aero["shield_after"]) * 100.0, AeroBraking.min_shield_full * 100.0])
 	if aero.get("burn_assist", false) and aero["outcome"] == "ok":
 		lines.append("The passes alone leave the ship too fast to be captured: a burn right after the last pass finishes the capture.")
 	if str(plan.get("outcome", "ok")) != "ok":

@@ -7,6 +7,19 @@ extends RefCounted
 
 const G0 := 9.80665  # m/s^2, standard gravity
 
+## (0.3.69) The hull acceleration limit (g) that a stage's structure takes before the ship is damaged, and the durability (0..1) it stands for:
+## (0.3.70: 1 to 20 g) durability = g / G_LIMIT_MAX. The ship design sets the limit; the durability (it sets the structure mass and with it the
+## resistance to every other damage) follows from it. A durability of 0.5 is 10 g, the old fixed limit.
+const G_LIMIT_MIN := 1.0
+const G_LIMIT_MAX := 20.0
+
+static func g_limit_of(durability: float) -> float:
+	return clampf(durability * G_LIMIT_MAX, G_LIMIT_MIN, G_LIMIT_MAX)
+
+
+static func durability_of(g_limit: float) -> float:
+	return clampf(g_limit, G_LIMIT_MIN, G_LIMIT_MAX) / G_LIMIT_MAX
+
 
 ## Mass of the stage without propellant: tank structure (grows with durability) plus engine.
 static func stage_dry_mass_kg(stage: Dictionary, engine: Dictionary, rules: Dictionary) -> float:
