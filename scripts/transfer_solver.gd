@@ -50,6 +50,10 @@ const ESCAPE_TIME_SAMPLES := 48    # burn times tried over one orbit of the ship
 const ESCAPE_ANGLE_SAMPLES := 120  # directions of the burn tried at each of them
 const NEWTON_TOLERANCE_KM := 0.3   # (0.3.8: was 0.01; the capture burn is worked out from the periapsis actually flown)
 const NEWTON_TOLERANCE_LOOSE_KM := 1.0   # (0.3.76) ... and without aerobraking it is enough to be this close (and within 0.02% of the wanted periapsis): the capture burn takes the periapsis flown
+## (0.3.77) The first grid and the refined search depend on the departure state, the route and (refined search) the slider choice, the aerobraking
+## limit and the fuel left, but not on the slider position itself within them: a slider move reuses the grids it has already priced.
+static var _grid_cache: Dictionary = {}     # {"key", "pairs", "best"}: every priced (departure, flight time) pair of the first grid, untouched
+static var _refine_cache: Dictionary = {}   # {"key", "finer"}: the result of the refined search
 static var _jac_hint: Dictionary = {}   # (0.3.76) {"key", "jac"}: the Jacobian of the last stage 2 of the same route, the start of the next one (measured again if it misleads)
 const PERI_MARGIN_DAYS := 1.0      # (0.3.8) the flights of stage 2 end this long after the periapsis at the target
 const NEWTON_ITERATIONS := 10
@@ -959,9 +963,19 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 		if dep_limit_jd < INF:
 			window = minf(window, dep_limit_jd - t_start)   # (0.3.68)
 		var pairs: Array = []
-		ctx["collect"] = pairs
-		best = _search(ctx, t_start, t_start + window, n_dep, tof_min, tof_max, n_tof)
-		ctx.erase("collect")
+		var grid_key := "%s>%s|%.9f|%.4f,%.4f|%.7f,%.7f|%.4f|%.0f|%.4f|%d|%d" % [origin_id, target_id, t_start, float(r0[0]), float(r0[1]), float(v0[0]), float(v0[1]),
+				rp_t, sgn, window, n_dep, n_tof]
+		var t_grid := Time.get_ticks_msec()
+		if str(_grid_cache.get("key", "")) == grid_key:
+			pairs = (_grid_cache["pairs"] as Array).duplicate(true)
+			best = (_grid_cache["best"] as Dictionary).duplicate(true)
+			_log("grid: reused the priced options of the last calculation (%d options, %d ms)" % [pairs.size(), Time.get_ticks_msec() - t_grid])
+		else:
+			ctx["collect"] = pairs
+			best = _search(ctx, t_start, t_start + window, n_dep, tof_min, tof_max, n_tof)
+			ctx.erase("collect")
+			_grid_cache = {"key": grid_key, "pairs": pairs.duplicate(true), "best": best.duplicate(true)}
+			_log("grid: priced %d options in %d ms" % [pairs.size(), Time.get_ticks_msec() - t_grid])
 		_log("grid: %s" % str(best))
 		if best.is_empty():
 			_log("No transfer to %s was found." % str(bodies[target_id]["name"]))
@@ -985,6 +999,7 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 		# "unaffordable" and the choice was a single option (Ceres to Earth). The arrivals the shield cannot take keep the propulsive price.
 		aero_assumed = false
 		last_grid_pair = {}
+		var t_price := Time.get_ticks_msec()
 		if (sibling or up) and aero_aim_rp <= 0.0 and not capture_at_apoapsis and not pairs.is_empty():
 			var e_lo := INF
 			var e_hi := -INF
@@ -1006,7 +1021,9 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 				_log("aerobraking: full braking up to %.1f km2/s2 (%.2f km/s), partial braking up to %.1f km2/s2 (%.2f km/s), the capture costs %s km/s at the knots: %d of %d options priced with it" % [
 						float(aero_limit["e_full"]) if float(aero_limit["e_full"]) > -1.0e30 else -1.0, sqrt(2.0 * maxf(float(aero_limit["e_full"]), 0.0)),
 						float(aero_limit["e_max"]), sqrt(2.0 * float(aero_limit["e_max"])), str(aero_limit["knots"]), n_aero, pairs.size()])
+		var t_choose := Time.get_ticks_msec()
 		var chosen := PlanOptions.choose(pairs, GameState.dv_left_kms() / 1.05)
+		_log("pricing with aerobraking %d ms, choice on the slider %d ms" % [t_choose - t_price, Time.get_ticks_msec() - t_choose])
 		if not chosen.is_empty():
 			grid_pair = {"t_dep": float(chosen["t_dep"]), "tof_days": float(chosen["tof_days"]), "dep": float(chosen.get("dep", -1.0))}   # (0.3.70 dep)
 			last_grid_pair = grid_pair.duplicate()
@@ -1029,8 +1046,20 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 			ctx["arr_min"] = t_start + fastest_days - 1.0e-9
 		var dep_step := window / float(n_dep)
 		var tof_step := (tof_max - tof_min) / float(n_tof)
-		var finer := _search(ctx, maxf(t_start, float(best["t_dep"]) - dep_step), minf(float(best["t_dep"]) + dep_step, t_start + window), REFINE_DEP_SAMPLES,
-				maxf(0.5 * tof_min, float(best["tof_days"]) - tof_step), float(best["tof_days"]) + tof_step, REFINE_TOF_SAMPLES)
+		var refine_from := maxf(t_start, float(best["t_dep"]) - dep_step)
+		var refine_to := minf(float(best["t_dep"]) + dep_step, t_start + window)
+		var refine_key := "%s|%.9f,%.9f|%.9f,%.9f|%.9f|%.6f|%.9f|%d|%s" % [grid_key, refine_from, refine_to, float(best["tof_days"]), tof_step,
+				float(ctx.get("lambda", 0.0)), float(ctx.get("dv_cap", INF)), float(ctx.get("arr_min", -INF)), 1 if ctx.has("aero") else 0, str(ctx.get("aero", {}))]
+		var t_refine := Time.get_ticks_msec()
+		var finer := {}
+		if str(_refine_cache.get("key", "")) == refine_key:
+			finer = (_refine_cache["finer"] as Dictionary).duplicate(true)
+			_log("refined grid: reused (%d ms)" % (Time.get_ticks_msec() - t_refine))
+		else:
+			finer = _search(ctx, refine_from, refine_to, REFINE_DEP_SAMPLES,
+					maxf(0.5 * tof_min, float(best["tof_days"]) - tof_step), float(best["tof_days"]) + tof_step, REFINE_TOF_SAMPLES)
+			_refine_cache = {"key": refine_key, "finer": finer.duplicate(true)}
+			_log("refined grid: searched in %d ms" % (Time.get_ticks_msec() - t_refine))
 		if not finer.is_empty() and float(finer["score"]) < float(best["score"]):
 			best = finer
 		_log("refined grid: %s" % str(best))
