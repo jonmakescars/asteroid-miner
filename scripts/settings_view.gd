@@ -152,6 +152,7 @@ func _add_slider(parent: Control, key: String, label_text: String, low: float, h
 	row.add_theme_constant_override("separation", 12)
 	block.add_child(row)
 	var slider := HSlider.new()
+	slider.scrollable = false   # (0.3.71)
 	slider.min_value = low
 	slider.max_value = high
 	slider.step = step

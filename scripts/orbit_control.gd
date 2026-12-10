@@ -99,6 +99,7 @@ func _add_row(title: String, altitude: bool) -> SpinBox:
 	spin.custom_minimum_size = Vector2(110, 40)
 	add_child(spin)
 	var slider := HSlider.new()
+	slider.scrollable = false   # (0.3.71)
 	slider.custom_minimum_size = Vector2(150, 40)
 	add_child(slider)
 	return spin

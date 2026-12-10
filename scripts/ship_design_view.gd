@@ -233,7 +233,11 @@ func _add_slider(parent: Control, title: String, value_range: Vector2, logarithm
 	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	parent.add_child(slider)
 
-	var control := {"edit": edit, "slider": slider, "range": value_range, "log": logarithmic, "value": start, "unit": unit}
+	slider.scrollable = false   # (0.3.71) the mouse wheel and scrolling the screen never change a slider
+	var whole := unit != "g"   # (0.3.71) whole units everywhere except the acceleration limit
+	if whole:
+		start = float(roundi(start))
+	var control := {"edit": edit, "slider": slider, "range": value_range, "log": logarithmic, "value": start, "unit": unit, "whole": whole}
 	slider.set_value_no_signal(_to_slider(start, control))
 	slider.value_changed.connect(func(_v: float) -> void:
 		control["value"] = _value_from_slider(control)
@@ -249,6 +253,8 @@ func _apply_text(control: Dictionary, text: String) -> void:
 	if cleaned.is_valid_float():
 		var value_range: Vector2 = control["range"]
 		var value := clampf(UnitFormat.from_display(str(control["unit"]), cleaned.to_float()), value_range.x, value_range.y)   # (typed in the shown unit)
+		if bool(control.get("whole", false)):
+			value = clampf(float(roundi(value)), value_range.x, value_range.y)
 		control["value"] = value
 		(control["slider"] as HSlider).set_value_no_signal(_to_slider(value, control))
 	_refresh()  # also rewrites the text box, which restores the old value if the input was not a number
@@ -265,10 +271,12 @@ func _value_from_slider(control: Dictionary) -> float:
 	var value_range: Vector2 = control["range"]
 	var position: float = (control["slider"] as HSlider).value
 	if control["log"]:
-		var raw := value_range.x * pow(value_range.y / value_range.x, position)
-		var step := pow(10.0, floor(log(raw) / log(10.0)) - 2.0)  # three significant figures
-		return round(raw / step) * step
-	return snappedf(value_range.x + position * (value_range.y - value_range.x), 0.01)
+		var raw: float = value_range.x * pow(value_range.y / value_range.x, position)
+		var step: float = pow(10.0, floorf(log(raw) / log(10.0)) - 2.0)  # three significant figures
+		var stepped: float = roundf(raw / step) * step
+		return float(roundi(stepped)) if bool(control.get("whole", false)) else stepped
+	var linear := value_range.x + position * (value_range.y - value_range.x)
+	return float(roundi(linear)) if bool(control.get("whole", false)) else snappedf(linear, 0.01)
 
 
 func _value_of(control: Dictionary) -> float:
@@ -367,7 +375,8 @@ func _refresh() -> void:
 
 
 func _update_label(control: Dictionary) -> void:
-	(control["edit"] as LineEdit).text = String.num(UnitFormat.to_display(str(control["unit"]), _value_of(control)), 2)
+	var shown := UnitFormat.to_display(str(control["unit"]), _value_of(control))
+	(control["edit"] as LineEdit).text = String.num(float(roundi(shown)), 0) if bool(control.get("whole", false)) else String.num(shown, 2)
 
 
 ## The on-screen keyboard (phones) covers the lower part of the screen: the bottom margin grows by its height so the

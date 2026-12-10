@@ -259,6 +259,7 @@ func _build_ui() -> void:
 	fuel_end.text = "Least fuel"
 	tradeoff_row.add_child(fuel_end)
 	tradeoff_slider = HSlider.new()
+	tradeoff_slider.scrollable = false   # (0.3.71)
 	tradeoff_slider.min_value = 0.0
 	tradeoff_slider.max_value = 1.0
 	tradeoff_slider.step = 0.005
@@ -323,6 +324,7 @@ func _build_ui() -> void:
 	aero_row.add_child(altitude_label)
 	altitude_minus = _add_button(aero_row, "-", func() -> void: _nudge_altitude(-0.1))
 	altitude_slider = HSlider.new()
+	altitude_slider.scrollable = false   # (0.3.71)
 	altitude_slider.step = 0.1
 	altitude_slider.custom_minimum_size = Vector2(220, 40)
 	# The slider only covers a band around the current setting (see AeroBraking.BAND_KM); the number box

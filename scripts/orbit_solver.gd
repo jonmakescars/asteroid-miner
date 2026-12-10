@@ -344,19 +344,26 @@ static func plan_from_state(state: Dictionary, orbit: Dictionary, rp_t: float, r
 	if not OrbitControl.is_circular(rp_t, ra_t):
 		axis_rad = deg_to_rad(float(orbit.get("offset_deg", 0.0)))
 	var collect: Array = []   # (0.3.58) the cheapest way for every burn time tried: the options of the choice between time and fuel
-	var best := _scan(frame, state, mu, rp_t, ra_t, sgn, t_earliest, t_earliest + horizon_days, TIME_SAMPLES, axis_rad, collect)
+	# (0.3.71) On an orbit that dips into the atmosphere only burns before the next entry into it are options: the plan flies the orbit as it is now, and
+	# after a pass through the atmosphere the orbit is another one (Jon, 0.3.70 Test 3: a burn planned after one pass jumped the ship to the planned orbit).
+	var t_end := t_earliest + horizon_days
+	if not open_course and state_dips_into_atmosphere(state):
+		var entry := _level_time(state["r"], state["v"], mu, t_earliest, atmosphere_top_radius(frame), false)
+		if entry > t_earliest + 2.0 * RESCUE_ENTRY_MARGIN_DAYS:
+			t_end = minf(t_end, entry - RESCUE_ENTRY_MARGIN_DAYS)
+	var best := _scan(frame, state, mu, rp_t, ra_t, sgn, t_earliest, t_end, TIME_SAMPLES, axis_rad, collect)
 	if best.is_empty():
 		return {"error": "No way to that orbit was found from here."}
 	best = _without_idle_burn(best)
-	var step := horizon_days / float(TIME_SAMPLES)
-	var refined := _scan(frame, state, mu, rp_t, ra_t, sgn, maxf(t_earliest, float(best["t1"]) - step), float(best["t1"]) + step, REFINE_SAMPLES, axis_rad, collect)
+	var step := (t_end - t_earliest) / float(TIME_SAMPLES)
+	var refined := _scan(frame, state, mu, rp_t, ra_t, sgn, maxf(t_earliest, float(best["t1"]) - step), minf(float(best["t1"]) + step, t_end), REFINE_SAMPLES, axis_rad, collect)
 	if not refined.is_empty() and float(refined["cost"]) < float(best["cost"]) - TIE_KMS:
 		best = refined
 	# The candidates that end on the right axis, and the best of each kind (kept in the plan for the choice between time and fuel).
 	var options: Array = [{"how": str(best["how"]), "cost": float(best["cost"]), "days": _end_time(best) - t_earliest}]
 	if not is_nan(axis_rad):
 		var seen := {}
-		for cand: Dictionary in _exact_candidates(frame, state, mu, rp_t, ra_t, sgn, axis_rad, t_earliest, t_earliest + horizon_days, TIME_SAMPLES):
+		for cand: Dictionary in _exact_candidates(frame, state, mu, rp_t, ra_t, sgn, axis_rad, t_earliest, t_end, TIME_SAMPLES):
 			collect.append(cand)
 			var how := str(cand["how"])
 			if not seen.has(how) or float(cand["cost"]) < float((seen[how] as Dictionary)["cost"]):

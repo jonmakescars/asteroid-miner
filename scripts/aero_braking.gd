@@ -526,7 +526,6 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		return
 	var propulsive_dv := float(plan["dv_capture"]) + axis_turn_dv(plan)   # (the propulsive capture; the plan itself may be a fly-by without it)
 	apply(plan, true, int(suggestion["n"]), float(suggestion["h_km"]), true)
-	aero["partial_plan"] = bool(suggestion.get("partial", false))
 	var not_cheaper := float(plan["dv_arrival"]) >= propulsive_dv - 1.0e-6
 	if plan.has("orbit_variants"):
 		not_cheaper = float(plan["dv_departure"]) + float(plan["dv_arrival"]) >= propulsive_total - 1.0e-6
@@ -905,7 +904,7 @@ static func apply(plan: Dictionary, enabled: bool, n: int, h_km: float, recenter
 		plan["warning"] = ""
 	aero["n"] = n
 	aero["h_km"] = h_km
-	aero["partial_plan"] = false   # (0.3.70) setup_plan sets it again for a suggestion of partial aerobraking
+	aero["partial_plan"] = false   # (0.3.71) set when the passes are calculated (see below)
 	if aero["available"] and (recenter or not aero.has("band_lo") or h_km < float(aero["band_lo"]) or h_km > float(aero["band_hi"])):
 		center_band(aero, h_km)
 	if not enabled or not aero["available"]:
@@ -955,6 +954,8 @@ static func apply(plan: Dictionary, enabled: bool, n: int, h_km: float, recenter
 		if assist + finishing > _dv_available() - float(plan["dv_departure"]) + 1.0e-6:
 			status = "flyby"
 			budget_short = true
+	# (0.3.71) Partial aerobraking: the passes leave the apoapsis above the target one (or the ship still too fast), the burns after them finish the capture.
+	aero["partial_plan"] = str(result["status"]) == "escape" or (str(result["status"]) == "ok" and float(result.get("ra", 0.0)) > float(ctx["ra_t"]) * 1.02)
 	aero["heat"] = float(result["heat"])
 	aero["peak_g"] = float(result["peak_g"])
 	aero["peak_flux"] = float(result["peak_flux"])
