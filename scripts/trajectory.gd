@@ -80,7 +80,7 @@ static var _backup_uses := 0
 
 
 ## (0.3.16) The fast path of propagate gives up after this many Newton steps (it needs 4 to 10 normally) and the backup takes over.
-const FAST_ITERATIONS := 30
+const FAST_ITERATIONS := 60
 ## (0.3.16) An inbound hyperbola whose velocity is within about 2.5 degrees of the radial direction (|v_radial| / |v| above this) goes straight to the
 ## backup: the starting guess of the fast path is bad there (the case is the entry into the sphere of influence of a target planet on a course
 ## that aims at a low periapsis) and the fast path used to run 100 steps before it failed.
@@ -98,25 +98,46 @@ static func propagate(r0: Array, v0: Array, mu: float, dt: float) -> Array:
 		return _propagate_backup(r0, v0, mu, dt, alpha, rn, vr, sm, "")
 	var chi := sm * dt / rn
 	if alpha > 1e-12:
-		chi = sm * dt * alpha
+		# (0.3.78) A fraction of an orbit (chi * sqrt(alpha) below pi) starts from sm * dt / rn, which also suits an orbit that is nearly parabolic; a longer time from sm * dt * alpha
+		if absf(chi) * sqrt(alpha) >= PI:
+			chi = sm * dt * alpha
 	elif alpha < -1e-12:
 		var a := 1.0 / alpha
 		var sgn := signf(dt)
 		var arg := (-2.0 * mu * alpha * dt) / (rv + sgn * sqrt(-mu * a) * (1.0 - rn * alpha))
 		if arg > 0.0:
 			chi = sgn * sqrt(-a) * log(arg)
+	# (0.3.78) Newton's method with a bracket (the function is increasing in chi): a step that leaves the bracket is replaced by its middle (or, with no upper
+	# bound yet, by a doubling). The plain loop failed for about 4% of the states of a flight (an escape orbit that is nearly parabolic, an inbound or
+	# outbound hyperbola that is nearly radial; Jon's log of 0.3.77: over a thousand calls of the backup in one plan), spent all its steps and then the backup
+	# solved it again; a Python mirror of 24000 such states: 0 failures, 7.1 steps on average (the plain loop: 3.8% failures, 6.6 steps).
 	var converged := false
+	var sg_fast := signf(dt)
+	var lo := 0.0
+	var hi := INF
+	var ax := maxf(absf(chi), 1e-9)
 	for _i in FAST_ITERATIONS:
-		var z := alpha * chi * chi
-		var c := _stumpff_c(z)
-		var s := _stumpff_s(z)
-		var f := rn * vr / sm * chi * chi * c + (1.0 - alpha * rn) * chi * chi * chi * s + rn * chi - sm * dt
-		var df := rn * vr / sm * chi * (1.0 - z * s) + (1.0 - alpha * rn) * chi * chi * c + rn
-		var step := f / df
-		chi -= step
-		if absf(step) < 1e-10 * maxf(1.0, absf(chi)):
+		var fd := _universal_f(sg_fast * ax, rn, vr, alpha, sm, dt)
+		var f := float(fd[0])
+		var df := float(fd[1])
+		if is_finite(f):
+			if sg_fast * f > 0.0:
+				hi = minf(hi, ax)
+			else:
+				lo = maxf(lo, ax)
+		else:
+			hi = minf(hi, ax)   # an overflow: far above the root
+		var xn := NAN
+		if is_finite(f) and is_finite(df) and df > 0.0:
+			xn = ax - sg_fast * f / df
+		if not (xn > lo and xn < hi):
+			xn = 0.5 * (lo + hi) if hi < INF else 2.0 * ax + 1e-3
+		var done := absf(xn - ax) < 1e-10 * maxf(1.0, xn)
+		ax = xn
+		if done:
 			converged = true
 			break
+	chi = sg_fast * ax
 	var why := ""
 	if not converged:
 		why = "no convergence"
