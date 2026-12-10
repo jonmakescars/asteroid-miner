@@ -382,7 +382,7 @@ static func advance(delta: float) -> void:
 				if running.get("flyby_propulsive", false):
 					message = "Fly-by of %s: the propellant was not enough for the capture burn, so the ship flies on around the Sun. Plan a course change to try again." % running["target_name"]
 				if aero.get("enabled", false):
-					message += " " + _take_aerobraking_effects(aero)
+					message += " " + _take_planned_passes(running, time_jd, true)
 			elif str(running.get("outcome", "ok")) != "ok":
 				# The planner only warned about this; now it happens. (Placeholder rules: the ship is wrecked.)
 				ship_health = 0.0
@@ -393,7 +393,7 @@ static func advance(delta: float) -> void:
 				_burn_fuel_gradually(running, true)
 				message = "Arrived at %s." % running["target_name"]
 				if aero.get("enabled", false):
-					message += " " + _take_aerobraking_effects(aero)
+					message += " " + _take_planned_passes(running, time_jd, true)
 				next_plan = running.get("follow_up", {})
 			plan = {}
 			saved_plan = {}
@@ -404,7 +404,9 @@ static func advance(delta: float) -> void:
 	if not ship_lost and tail.has("hit_at") and time_jd >= float(tail["hit_at"]):
 		ship_health = 0.0
 		message = "Ship lost: it hit %s." % str(bodies[str(tail["hit_body"])]["name"])
-		_lose_ship(message, false)
+		if tail.has("hit_text"):
+			message = str(tail["hit_text"])   # (0.3.73) burned up in an atmosphere
+		_lose_ship(message, bool(tail.get("hit_burn", false)))
 		warp_index = 0
 	_update_facilities()
 
@@ -552,8 +554,10 @@ static func _finish_abort() -> void:
 	var t := abort_pending_t
 	abort_pending_t = -1.0
 	var running := running_plan()
+	var passes_text := ""
 	if not running.is_empty():
 		_burn_fuel_gradually(running)
+		passes_text = _take_planned_passes(running, t, false)   # (0.3.75, 0.3.74: _take_passes_flown)
 	# (the state as the map shows it, before the plan is dropped: see Trajectory.ship_state_shown)
 	var free_legs := Trajectory.free_flight_legs(t, true)
 	plan = {}
@@ -564,6 +568,36 @@ static func _finish_abort() -> void:
 		legs = legs.slice(0, leg_index_at(t) + 1)
 		legs.append_array(free_legs)
 		message = "Mission aborted. The ship flies on from its state at the cancelled burn, pulled by the bodies it passes. Plan a new course when you want to."
+	if passes_text != "":
+		message += " " + passes_text
+
+
+## (0.3.75) The heat and the g load of the aerobraking passes of a plan are taken pass by pass, when each pass is over (Jon, 0.3.73 Test 1: a new plan made after
+## the pass but before the plan's next burn, or an abort, dropped the plan and the heat of the passes was never taken). The heat of the plan is that of all its
+## passes (n): each pass takes an equal share, the peak g load (damage above the limit) is taken with the first. aero["taken"] counts the passes done. With all
+## the passes that are left are taken (the end of the plan). Returns the sentence for the message ("" if nothing was taken).
+static func _take_planned_passes(running: Dictionary, until_t: float, all: bool) -> String:
+	var aero: Dictionary = running.get("aero", {})
+	if not bool(aero.get("enabled", false)):
+		return ""
+	var n := int(aero.get("n", 0))
+	if n <= 0:
+		return ""
+	var taken := int(aero.get("taken", 0))
+	var entries: Array = aero.get("entry_times", [])
+	var over_days := float(aero.get("pass_days", 0.0)) + 120.0 / 86400.0   # (the pass is over this long after its entry)
+	var upto := n if all else taken
+	if not all:
+		for i in range(taken, mini(n, entries.size())):
+			if float(entries[i]) + over_days > until_t:
+				break
+			upto = i + 1
+	if upto <= taken:
+		return ""
+	var heat := float(aero["heat"]) * float(upto - taken) / float(n)
+	var peak_g := float(aero["peak_g"]) if taken == 0 else 0.0
+	aero["taken"] = upto
+	return _take_aerobraking_effects({"heat": heat, "peak_g": peak_g})
 
 
 ## The body the ship is flying around or orbiting (the parent of its current leg).
@@ -667,7 +701,7 @@ static func _ensure_decay(leg: Dictionary) -> void:
 		var result := AeroBraking.simulate_pass(gm, radius, atmosphere, h_km, energy, beta, nose, 4.0)
 		var group := maxi(1, int(passes / 20))
 		if result.has("crash"):
-			steps.append({"t_entry": t_pass - 0.002, "t": t_pass, "ra": 0.0, "heat": 0.0, "g": 0.0, "lost": true})
+			steps.append({"t_entry": t_pass - 0.002, "t": t_pass, "ra": 0.0, "heat": 0.0, "g": 0.0, "lost": true, "span": 0.004})
 			break
 		var new_energy := float(result["energy"])
 		var delta := new_energy - energy
@@ -678,7 +712,7 @@ static func _ensure_decay(leg: Dictionary) -> void:
 		var period := 0.0 if ra <= 0.0 else TAU * sqrt(pow(0.5 * (rp + ra), 3.0) / gm) / 86400.0
 		var t_group := t_pass + period * float(group - 1)
 		steps.append({"t_entry": t_pass - half_days, "t": t_group, "ra": ra,
-				"heat": float(result["heat_mj_m2"]) * float(group), "g": float(result["peak_g"]), "lost": lost})
+				"heat": float(result["heat_mj_m2"]) * float(group), "g": float(result["peak_g"]), "lost": lost, "span": 2.0 * half_days})
 		passes += group
 		if lost:
 			break
@@ -690,17 +724,27 @@ static func _ensure_decay(leg: Dictionary) -> void:
 
 ## The start of the next pass through the atmosphere of a decaying parked orbit before time jd, or -1.
 static func _next_decay_entry(until_jd: float) -> float:
+	var best := -1.0
 	var leg: Dictionary = legs[leg_index_at(until_jd)]
-	if leg["kind"] != "orbit":
-		return -1.0
-	_ensure_decay(leg)
-	var decay: Dictionary = leg["decay"]
-	var steps: Array = decay["steps"]
-	for i in range(int(decay["next"]), steps.size()):
-		var entry := float(steps[i]["t_entry"])
-		if entry > time_jd:
-			return entry
-	return -1.0
+	if leg["kind"] == "orbit":
+		_ensure_decay(leg)
+		var decay: Dictionary = leg["decay"]
+		var steps: Array = decay["steps"]
+		for i in range(int(decay["next"]), steps.size()):
+			var entry := float(steps[i]["t_entry"])
+			if entry > time_jd:
+				best = entry
+				break
+	# (0.3.73) the next pass through an atmosphere on an open course (free flight): the legs after the pass carry it in "pass_in"
+	for other: Dictionary in legs:
+		var pass_entry := -1.0
+		if other.has("hit_entry"):
+			pass_entry = float(other["hit_entry"])   # (the pass that ends in the loss of the ship)
+		elif other.has("pass_in") and not bool(other["pass_in"]["done"]):
+			pass_entry = float(other["pass_in"]["t_entry"])
+		if pass_entry > time_jd and (best < 0.0 or pass_entry < best):
+			best = pass_entry
+	return best
 
 
 ## Carries out the passes of the decay that are over: the orbit gets lower, the shield takes the heat, and
@@ -708,6 +752,18 @@ static func _next_decay_entry(until_jd: float) -> float:
 static func _decay_orbit() -> void:
 	if ship_lost:
 		return
+	# (0.3.73) the passes through an atmosphere on an open course that are over: the shield takes the heat, the g load can damage the ship
+	var planned := running_plan()
+	if not planned.is_empty() and bool(planned.get("committed", false)):
+		var planned_text := _take_planned_passes(planned, time_jd, false)   # (0.3.75) the passes of the plan, each when it is over
+		if planned_text != "":
+			message = "Aerobraking pass done. " + planned_text
+	for passed: Dictionary in legs:
+		if not passed.has("pass_in") or bool(passed["pass_in"]["done"]) or float(passed["pass_in"]["t"]) > time_jd:
+			continue
+		passed["pass_in"]["done"] = true
+		message = "The ship flew through the atmosphere of %s. %s" % [str(bodies[str(passed["parent"])]["name"]),
+				_take_aerobraking_effects({"heat": float(passed["pass_in"]["heat"]), "peak_g": float(passed["pass_in"]["g"])})]
 	var leg: Dictionary = legs[leg_index_at(time_jd)]
 	if leg["kind"] != "orbit":
 		return
@@ -735,6 +791,24 @@ static func _decay_orbit() -> void:
 		segment["eccentricity"] = (ra - rp) / (ra + rp)
 		segment["mean_motion_deg_per_day"] = TransferPlanner.mean_motion_deg_per_day(gm, a_new) * float(Kepler.direction(segment))
 		message = "The orbit is decaying: " + text
+
+
+## (0.3.75) The windows of the passes of a decaying orbit (Jon, 0.3.73 Test 3: one case where the ship did not turn its heat shield forward): the ship keeps the
+## shield forward through the passes of a group and until the next window. Only legs whose decay is made already are looked at (the leg the ship is on, and those
+## it was on). Adds the windows to result and returns the attitude (0 nose first, 1 tail first) after them.
+static func _decay_windows(leg: Dictionary, previous: float, turn: float, result: Array) -> float:
+	if str(leg["kind"]) != "orbit" or not leg.has("decay"):
+		return previous
+	var attitude := previous
+	for step: Dictionary in (leg["decay"] as Dictionary)["steps"]:
+		var step_span := float(step.get("span", 0.0))
+		if step_span <= 0.0:
+			continue
+		result.append({"t0": float(step["t_entry"]), "t1": float(step["t"]) + 0.5 * step_span, "tail_first": true, "is_pass": true,
+				"label": "Pass through the atmosphere of %s" % str(bodies[str(leg["parent"])]["name"]),
+				"from_retro": attitude, "lead": turn if attitude != 1.0 else 0.0})
+		attitude = 1.0
+	return attitude
 
 
 ## How much health (0 to 1) a heat load (MJ/m2) and a peak deceleration (g) take from the ship now: the part of the
@@ -1366,7 +1440,7 @@ static func _burn_heading(i: int) -> float:
 static func manoeuvre_windows() -> Array:
 	var result: Array = []
 	var turn := half_turn_days()
-	var previous := 0.0
+	var previous := _decay_windows(legs[0], 0.0, turn, result)   # (0.3.75) a parked orbit that decays is the first leg
 	for i in range(1, legs.size()):
 		var leg: Dictionary = legs[i]
 		var span := float(leg.get("morph_days", 0.0))
@@ -1387,10 +1461,12 @@ static func manoeuvre_windows() -> Array:
 					"from_retro": previous, "lead": turn if wanted != previous else 0.0,
 					"after_retro": after, "t_mid": float(leg["t_start"])})
 			previous = after
+		previous = _decay_windows(leg, previous, turn, result)
 		if leg.has("flyby_t"):
 			var fly_span := float(leg["flyby_days"])
 			var fly_t0 := float(leg["flyby_t"]) - 0.5 * fly_span
-			result.append({"t0": fly_t0, "t1": fly_t0 + fly_span, "tail_first": true, "is_pass": true, "label": "Fly-by of " + str(leg["label"]).trim_prefix("Transfer orbit to "),
+			result.append({"t0": fly_t0, "t1": fly_t0 + fly_span, "tail_first": true, "is_pass": true,
+				"label": str(leg["flyby_label"]) if leg.has("flyby_label") else "Fly-by of " + str(leg["label"]).trim_prefix("Transfer orbit to "),
 					"from_retro": previous, "lead": turn if previous != 1.0 else 0.0})
 			previous = 1.0
 	return result

@@ -571,6 +571,16 @@ static func _level_time(r0: Array, v0: Array, mu: float, t0: float, level: float
 	return t0 + fposmod(m_target - m0, TAU) / n / Trajectory.DAY_S
 
 
+## (0.3.74) Is the ship on a closed orbit that dips into the atmosphere, on its way in, with the entry further away than the margin before it (so that a
+## burn before the pass is possible)?
+static func _pass_is_far(state: Dictionary) -> bool:
+	if not state_dips_into_atmosphere(state) or Trajectory._dot(state["r"], state["v"]) >= 0.0:
+		return false
+	var frame := str(state["frame"])
+	var t_entry := _level_time(state["r"], state["v"], Trajectory.gm_of(frame), float(state["t"]), atmosphere_top_radius(frame), false)
+	return t_entry > 0.0 and t_entry - RESCUE_ENTRY_MARGIN_DAYS > float(state["t"])
+
+
 ## (0.3.53) The state of the ship at the periapsis of the pass through the atmosphere that it is about to make, on the orbit the pass leaves it on:
 ## the game's own decay model (GameState._ensure_decay, the same one that carries out the passes) on a copy of the orbit through the state. {} if there
 ## is nothing to model (no shield, no pass), {"lost": true} if the ship does not survive the pass.
@@ -619,7 +629,10 @@ static func rescue_plan(frame: String, segment: Dictionary, t_start: float, show
 static func rescue_plan_from_state(state: Dictionary, shown_orbit: Dictionary) -> Dictionary:
 	# (0.3.53) A cancelled mission: the ship still flies the legs of the plan (the aerobraking passes among them) up to the cancelled burn, so the
 	# rescue is planned from the state it is in then (after the passes, at the apoapsis of the capture orbit), not from the orbit it is on now.
-	if GameState.abort_pending_t > float(state["t"]):
+	# (0.3.74) Only when the pass is about to happen: with the pass still far away (Jon, 0.3.73 Test 2: the ship was 2.5 days from it) the burn is planned
+	# on the present course before the pass, which costs a few m/s where the burn at the apoapsis after the pass costs far more, and the heat is never
+	# taken. Launching that plan replaces the plan of the aborted mission (and the abort that waits for its burn).
+	if GameState.abort_pending_t > float(state["t"]) and not _pass_is_far(state):
 		state = Trajectory.ship_state(GameState.abort_pending_t)
 	var frame := str(state["frame"])
 	var body: Dictionary = GameState.bodies[frame]

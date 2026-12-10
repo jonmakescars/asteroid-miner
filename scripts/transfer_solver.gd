@@ -252,6 +252,28 @@ static func _periapsis_radius(r: Array, v: Array, mu: float) -> float:
 	return h * h / mu / (1.0 + Trajectory._len(_eccentricity_vector(r, v, mu)))
 
 
+const ATMOSPHERE_PUSH_TOLERANCE_KM := 0.5   # (0.3.74) a burn may lower the periapsis by this much inside the atmosphere (the numbers of the solver)
+
+
+## (0.3.74) "" if the burn dv at the state (a burn_state) does not push the ship deeper into the atmosphere of the body it is at; otherwise the text of
+## the reason. Deeper means: the periapsis of the orbit after the burn is inside the atmosphere and lower than the periapsis of the orbit before it. A burn that
+## leaves the atmosphere, or keeps the periapsis where it is, is always allowed.
+static func _burn_pushes_into_atmosphere(burn_state: Dictionary, dv: Array) -> String:
+	var frame := str(burn_state["frame"])
+	var top := OrbitSolver.atmosphere_top_radius(frame)
+	if top <= 0.0:
+		return ""
+	var mu := Trajectory.gm_of(frame)
+	var r: Array = burn_state["r"]
+	var v_old: Array = burn_state["v"]
+	var rp_new := _periapsis_radius(r, Trajectory._add(v_old, dv), mu)
+	var rp_old := _periapsis_radius(r, v_old, mu)
+	if rp_new < top and rp_new < rp_old - ATMOSPHERE_PUSH_TOLERANCE_KM:
+		return "the departure burn would push the ship deeper into the atmosphere of %s (periapsis %.1f km above the surface after the burn, %.1f km before)." % [
+				str(GameState.bodies[frame]["name"]), rp_new - Trajectory.radius_of(frame), rp_old - Trajectory.radius_of(frame)]
+	return ""
+
+
 ## The angle from the wanted direction to the direction of the velocity at infinity when a burn at r makes the speed sp in the
 ## direction phi (NAN if the new orbit is closed).
 static func _escape_error(r: Array, sp: float, phi: float, mu: float, wanted: Array) -> float:
@@ -1073,6 +1095,18 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 			_log("leaving out the option %.4f / %.2f days (it cannot be aimed) and choosing again" % [float(grid_pair["t_dep"]), float(grid_pair["tof_days"])])
 			return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
 		return {"error": "The transfer to %s could not be aimed (no flight with the periapsis asked for was found)." % str(bodies[target_id]["name"])}
+	# (0.3.74) The departure burn must not push the ship deeper into the atmosphere of the body it is leaving (Jon, 0.3.73 Test 5: after a rescue burn to
+	# p167 a200 a plan to Phobos via Mars had a slightly inward burn and the ship burned up at once). Such an option is left out and the choice made again.
+	var push_text := _burn_pushes_into_atmosphere(burn_state, solved["dv"])
+	if push_text != "":
+		_log("the first burn of the option %.4f / %.2f days: %s" % [t_dep, tof_days, push_text])
+		if not warm.is_empty():
+			return _plan_again_cold(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
+		if _fallback_steps < FALLBACK_MAX_STEPS and not grid_pair.is_empty():
+			_fallback_steps += 1
+			_excluded.append(grid_pair)
+			return _plan_inner(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
+		return {"error": push_text}
 	# (0.3.70) The slider only offers options that no other option beats, judged by the estimates of the grid. An option whose real first burn comes out
 	# well above its estimate (Moon to Ceres: the slow end of the slider cost more fuel than the middle) is priced with the real burn and the choice made again.
 	if warm.is_empty() and not grid_pair.is_empty() and float(best.get("dep", -1.0)) > 0.0 and _fallback_steps < FALLBACK_MAX_STEPS:

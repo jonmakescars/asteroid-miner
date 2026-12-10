@@ -562,17 +562,43 @@ static func segment_from_state(state: Dictionary) -> Dictionary:
 static func free_flight_legs(jd: float, force: bool = false) -> Array:
 	var old_parent := str(GameState.legs[GameState.leg_index_at(jd)]["parent"])
 	var start := ship_state_shown(jd) if force else ship_state(jd)
-	var job := Job.new(start, jd + FLIGHT_DAYS)
-	var guard := 0
-	while not job.finished and guard < 4000:
-		job.step(200)
-		guard += 1
+	var job := _run_job(start, jd + FLIGHT_DAYS)
 	if job.segments.is_empty():
 		return []
-	if not force and str(start["frame"]) == old_parent and job.events.is_empty():
+	if not force and str(start["frame"]) == old_parent and job.events.is_empty() and _first_atmosphere_pass(job.segments).is_empty():
 		return []
+	# (0.3.73) The flight is made of several jobs when the ship passes through an atmosphere on an open course: at the entry the job
+	# ends, the pass is flown with the aerobraking model, and the next job starts from the state the ship leaves the atmosphere in.
+	var segments: Array = []
+	var events: Array = []
+	var lost: Dictionary = {}
+	var pass_in: Dictionary = {}
+	var passes := 0
+	while true:
+		var found: Dictionary = _first_atmosphere_pass(job.segments) if passes < MAX_FREE_PASSES else {}
+		var count := job.segments.size() if found.is_empty() else int(found["index"]) + 1
+		for i in count:
+			var kept: Dictionary = (job.segments[i] as Dictionary).duplicate()
+			if i == 0 and not pass_in.is_empty():
+				kept["pass_in"] = pass_in
+			if i == count - 1 and not found.is_empty():
+				kept["t1"] = float(found["t_entry"])
+				kept["flyby"] = found["flyby"]   # (0.3.74) the window of the pass: the ship turns its heat shield to the flight direction
+			segments.append(kept)
+		if found.is_empty():
+			events.append_array(job.events)
+			break
+		events.append_array(job.events.slice(0, int(found["index"])))
+		if found.has("lost"):
+			lost = found["lost"]
+			break
+		pass_in = found["pass_in"]
+		passes += 1
+		job = _run_job(found["state"], jd + FLIGHT_DAYS)
+		if job.segments.is_empty():
+			break
 	var out: Array = []
-	for segment: Dictionary in job.segments:
+	for segment: Dictionary in segments:
 		var frame := str(segment["frame"])
 		var seg := segment_from_state({"frame": frame, "t": float(segment["t0"]), "r": segment["r0"], "v": segment["v0"]})
 		var e := float(seg["eccentricity"])
@@ -582,13 +608,121 @@ static func free_flight_legs(jd: float, force: bool = false) -> Array:
 		if e < 1.0 and frame != "sun" and a * (1.0 - e) > radius_of(frame) and a * (1.0 + e) <= soi:
 			kind = "orbit"
 		var label := ("Orbit around %s" if kind == "orbit" else "Flight around %s") % str(GameState.bodies[frame]["name"])
-		out.append({"parent": frame, "segment": seg, "t_start": float(segment["t0"]), "label": label, "kind": kind})
-	var last_event: Dictionary = {} if job.events.is_empty() else job.events[job.events.size() - 1]
-	if not last_event.is_empty() and str(last_event["kind"]) == "hits":
+		var leg := {"parent": frame, "segment": seg, "t_start": float(segment["t0"]), "label": label, "kind": kind}
+		if segment.has("pass_in"):
+			leg["pass_in"] = (segment["pass_in"] as Dictionary).duplicate()
+		if segment.has("flyby"):
+			var window: Dictionary = segment["flyby"]
+			leg["flyby_t"] = float(window["t"])
+			leg["flyby_days"] = float(window["days"])
+			leg["flyby_heat"] = float(window["heat"])
+			leg["flyby_label"] = str(window["label"])
+		out.append(leg)
+	var last_event: Dictionary = {} if events.is_empty() else events[events.size() - 1]
+	if not lost.is_empty():
+		out[out.size() - 1]["hit_at"] = float(lost["t"])
+		out[out.size() - 1]["hit_body"] = str(lost["body"])
+		out[out.size() - 1]["hit_text"] = str(lost["text"])
+		out[out.size() - 1]["hit_burn"] = bool(lost["burn"])
+		out[out.size() - 1]["hit_entry"] = float(lost["t_entry"])
+	elif not last_event.is_empty() and str(last_event["kind"]) == "hits":
 		out[out.size() - 1]["hit_at"] = float(last_event["t"])
 		out[out.size() - 1]["hit_body"] = str(last_event["body"])
 	out[0]["t_start"] = jd
 	return out
+
+
+const MAX_FREE_PASSES := 6   # (0.3.73) passes through atmospheres that are flown in one free flight
+
+
+static func _run_job(start: Dictionary, jd_end: float) -> Job:
+	var job := Job.new(start, jd_end)
+	var guard := 0
+	while not job.finished and guard < 4000:
+		job.step(200)
+		guard += 1
+	return job
+
+
+## (0.3.73) The mean anomaly (rad) of a hyperbola with eccentricity e and semi-major axis a (positive) at the radius r, on the way in: the time
+## to the periapsis is this divided by the mean motion.
+static func _hyperbolic_anomaly(r: float, a: float, e: float) -> float:
+	var cosh_h := maxf((r / a + 1.0) / e, 1.0)
+	var h := acosh(cosh_h)
+	return e * sinh(h) - h
+
+
+## (0.3.73) The first pass through an atmosphere that the ship makes on an OPEN course (a fly-by of a body with an atmosphere, with the periapsis in the
+## atmosphere and above the surface), in the segments of a job. A closed orbit that dips into the atmosphere is not meant: its decay is carried out
+## by GameState (_ensure_decay). Returns {} if there is none, otherwise {"index", "t_entry", and either "lost" ({t, body, text, burn}) or
+## "state" (the state at the exit of the atmosphere, in the same frame) and "pass_in" (the entry, the exit, the heat and the peak g for GameState)}.
+static func _first_atmosphere_pass(segments: Array) -> Dictionary:
+	var area := GameState.ship_shield_area_m2
+	if area <= 0.0:
+		return {}
+	for index in segments.size():
+		var segment: Dictionary = segments[index]
+		var frame := str(segment["frame"])
+		var body: Dictionary = GameState.bodies[frame]
+		if not (body.get("atmosphere") is Dictionary):
+			continue
+		var atmosphere: Dictionary = body["atmosphere"]
+		var mu := gm_of(frame)
+		var r0: Array = segment["r0"]
+		var v0: Array = segment["v0"]
+		var el := elements(r0, v0, mu)
+		var energy := float(el["energy"])
+		if energy <= 1e-12 or _dot(r0, v0) >= 0.0:
+			continue   # (a closed orbit, or the ship is already on its way out)
+		var h := float(el["h"])
+		var e := sqrt(maxf(1.0 + 2.0 * energy * h * h / (mu * mu), 1.0))
+		var rp := h * h / (mu * (1.0 + e))
+		var radius := radius_of(frame)
+		var interface_r := radius + AeroBraking.interface_altitude_km(atmosphere)
+		if rp >= interface_r or rp <= radius:
+			continue   # (it passes above the atmosphere, or it hits the surface: the job finds that)
+		var a := mu / (2.0 * energy)
+		var n := sqrt(mu / (a * a * a))   # rad/s
+		var m0 := _hyperbolic_anomaly(_len(r0), a, e)
+		var t0 := float(segment["t0"])
+		var t_peri := t0 + m0 / n / DAY_S
+		if t_peri > float(segment["t1"]):
+			continue   # (the ship leaves this space or meets something else before the periapsis)
+		var t_entry := t0
+		if _len(r0) > interface_r:
+			t_entry = t0 + (m0 - _hyperbolic_anomaly(interface_r, a, e)) / n / DAY_S
+		var beta := (GameState.dry_mass_kg() + GameState.ship_fuel_kg) / (AeroBraking.DRAG_COEFFICIENT * area)
+		var nose := sqrt(area / PI)
+		var result := AeroBraking.simulate_pass(mu, radius, atmosphere, rp - radius, energy, beta, nose, 4.0)
+		var body_name := str(body["name"])
+		var flyby := {"t": t_peri, "days": maxf(float(result.get("seconds", 0.0)) / DAY_S, 60.0 / DAY_S), "label": "Atmosphere of %s" % body_name,
+				"heat": 1.0 if result.has("crash") else GameState.heat_effect_strength(float(result.get("peak_flux_mw_m2", 0.0)))}
+		if result.has("crash"):
+			return {"index": index, "t_entry": t_entry, "flyby": flyby, "lost": {"t": t_peri, "body": frame, "burn": true, "t_entry": t_entry,
+					"text": "Ship lost: it burned up in the atmosphere of %s." % body_name}}
+		var new_energy := float(result["energy"])
+		if new_energy < 0.0 and AeroBraking.apoapsis_from_energy(mu, rp, new_energy) <= interface_r:
+			return {"index": index, "t_entry": t_entry, "flyby": flyby, "lost": {"t": t_peri, "body": frame, "burn": true, "t_entry": t_entry,
+					"text": "Ship lost: it slowed down too much in the atmosphere of %s and could not get out of it again." % body_name}}
+		# The state at the periapsis after the pass (the periapsis stays where it was, the speed is the one of the new energy), flown on to the exit.
+		var rv := _dot(r0, v0)
+		var v2 := _dot(v0, v0)
+		var rn := _len(r0)
+		var ex := ((v2 - mu / rn) * float(r0[0]) - rv * float(v0[0])) / mu
+		var ey := ((v2 - mu / rn) * float(r0[1]) - rv * float(v0[1])) / mu
+		var e_len := sqrt(ex * ex + ey * ey)
+		var e_hat: Array = [ex / e_len, ey / e_len]
+		var way := 1.0 if h >= 0.0 else -1.0
+		var speed := sqrt(maxf(2.0 * (new_energy + mu / rp), 0.0))
+		var r_p: Array = [float(e_hat[0]) * rp, float(e_hat[1]) * rp]
+		var v_p: Array = [-float(e_hat[1]) * speed * way, float(e_hat[0]) * speed * way]
+		var half_s := 0.5 * float(result["seconds"])
+		var exit_rv := propagate(r_p, v_p, mu, half_s)
+		var t_exit := t_peri + half_s / DAY_S
+		return {"index": index, "t_entry": t_entry, "flyby": flyby,
+				"state": {"frame": frame, "t": t_exit, "r": exit_rv[0], "v": exit_rv[1]},
+				"pass_in": {"t_entry": t_entry, "t": t_exit, "heat": float(result["heat_mj_m2"]), "g": float(result["peak_g"]), "done": false}}
+	return {}
 
 
 # ---------------------------------------------------------------- managing the calculation

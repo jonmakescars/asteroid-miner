@@ -237,6 +237,8 @@ func _add_slider(parent: Control, title: String, value_range: Vector2, logarithm
 	var whole := unit != "g"   # (0.3.71) whole units everywhere except the acceleration limit
 	if whole:
 		start = float(roundi(start))
+	else:
+		start = snappedf(start, 0.1)   # (0.3.73) the acceleration limit moves in steps of 0.1 g
 	var control := {"edit": edit, "slider": slider, "range": value_range, "log": logarithmic, "value": start, "unit": unit, "whole": whole}
 	slider.set_value_no_signal(_to_slider(start, control))
 	slider.value_changed.connect(func(_v: float) -> void:
@@ -255,6 +257,8 @@ func _apply_text(control: Dictionary, text: String) -> void:
 		var value := clampf(UnitFormat.from_display(str(control["unit"]), cleaned.to_float()), value_range.x, value_range.y)   # (typed in the shown unit)
 		if bool(control.get("whole", false)):
 			value = clampf(float(roundi(value)), value_range.x, value_range.y)
+		else:
+			value = clampf(snappedf(value, 0.1), value_range.x, value_range.y)
 		control["value"] = value
 		(control["slider"] as HSlider).set_value_no_signal(_to_slider(value, control))
 	_refresh()  # also rewrites the text box, which restores the old value if the input was not a number
@@ -276,7 +280,7 @@ func _value_from_slider(control: Dictionary) -> float:
 		var stepped: float = roundf(raw / step) * step
 		return float(roundi(stepped)) if bool(control.get("whole", false)) else stepped
 	var linear := value_range.x + position * (value_range.y - value_range.x)
-	return float(roundi(linear)) if bool(control.get("whole", false)) else snappedf(linear, 0.01)
+	return float(roundi(linear)) if bool(control.get("whole", false)) else snappedf(linear, 0.1)
 
 
 func _value_of(control: Dictionary) -> float:
@@ -376,7 +380,7 @@ func _refresh() -> void:
 
 func _update_label(control: Dictionary) -> void:
 	var shown := UnitFormat.to_display(str(control["unit"]), _value_of(control))
-	(control["edit"] as LineEdit).text = String.num(float(roundi(shown)), 0) if bool(control.get("whole", false)) else String.num(shown, 2)
+	(control["edit"] as LineEdit).text = String.num(float(roundi(shown)), 0) if bool(control.get("whole", false)) else String.num(shown, 1)
 
 
 ## The on-screen keyboard (phones) covers the lower part of the screen: the bottom margin grows by its height so the
