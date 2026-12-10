@@ -264,6 +264,8 @@ static func find_altitude(ctx: Dictionary, n: int, dt: float) -> float:
 ## (0.3.68) The heat (MJ/m2) the shield can take if `floor_share` of its full capacity must be left afterwards.
 static func heat_allowed(ctx: Dictionary, floor_share: float) -> float:
 	var left := float(ctx["shield_left_mj_m2"])
+	if float(ctx["shield_capacity_mj_m2"]) <= 0.0:
+		floor_share = 0.0   # (0.3.80) a ship without a heat shield has none to keep: only the damage limit (minimum health) counts
 	var allowed := maxf(0.0, left - floor_share * float(ctx["shield_capacity_mj_m2"]))
 	# (0.3.79) With no shield to keep, heat above what the shield has left damages the hull (GameState.aerobraking_damage): the damage that the
 	# minimum health allows pays for it. (Together with the g load: damage_ok() makes the final check.)
@@ -278,7 +280,8 @@ static func heat_allowed(ctx: Dictionary, floor_share: float) -> float:
 static func plan_works(aero: Dictionary) -> bool:
 	if not bool(aero.get("enabled", false)) or str(aero.get("outcome", "ok")) != "ok":
 		return false
-	return damage_ok(float(aero.get("heat", 0.0)), float(aero.get("peak_g", 0.0))) and float(aero.get("shield_after", 1.0)) >= min_shield_after - 1.0e-6
+	var shield_ok := shield_capacity_mj_m2(GameState.ship_shield_cm) <= 0.0 or float(aero.get("shield_after", 1.0)) >= min_shield_after - 1.0e-6   # (0.3.80 no shield: nothing to keep)
+	return damage_ok(float(aero.get("heat", 0.0)), float(aero.get("peak_g", 0.0))) and shield_ok
 
 
 ## (0.3.66) With stretch the search goes on where the heat budget (80%) is exceeded: suggest_stretched().
@@ -299,6 +302,76 @@ static func suggest(ctx: Dictionary, stretch := false) -> Dictionary:
 	if stretch:
 		return suggest_stretched(ctx)
 	return {}
+
+
+## (0.3.80) The plan for aerobraking that the player switched on where no suggestion keeps the limits (a ship without a heat shield, a used-up shield,
+## limits that are too tight): the plan that damages the ship least, as far as the propellant pays for the burns after the passes. (0.3.81: 0.3.80 took
+## full braking at the fewest passes, which is the same deep pass that a ship with a shield would fly: Jon, 0.3.80 test: Moon to Earth, 77 km, one pass.)
+## For every pass count the periapsis altitudes from the one that brakes fully up to the top of the atmosphere are tried (the higher, the less heat and the
+## more propellant for the burns afterwards), then the best one is refined. {"n", "h_km", "damage", "dv"} or {}.
+const LEAST_DAMAGE_SAMPLES := 6
+const LEAST_DAMAGE_REFINE_STEPS := 6
+
+
+static func suggest_least_damage(ctx: Dictionary) -> Dictionary:
+	var atmosphere: Dictionary = ctx["atmosphere"]
+	var h_floor := float(atmosphere["min_periapsis_altitude_km"])
+	var h_top := interface_altitude_km(atmosphere) - 1.0
+	var budget := float(ctx.get("burn_budget_kms", INF))
+	var best := {}
+	for n_value in PASS_COUNTS:
+		var n: int = n_value
+		var h_full := find_altitude(ctx, n, SEARCH_DT)
+		var low := h_full if h_full >= 0.0 else h_floor
+		for k in LEAST_DAMAGE_SAMPLES + 1:
+			var option := _damage_option(ctx, n, low + (h_top - low) * float(k) / float(LEAST_DAMAGE_SAMPLES), budget)
+			if not option.is_empty() and _less_damage(option, best):
+				best = option
+	if best.is_empty():
+		return best
+	# the highest periapsis (least damage) between the best sample and the next one that the propellant pays for
+	var lo := float(best["h_km"])
+	var hi := minf(h_top, lo + (h_top - h_floor) / float(LEAST_DAMAGE_SAMPLES))
+	for _i in LEAST_DAMAGE_REFINE_STEPS:
+		var mid := 0.5 * (lo + hi)
+		var option := _damage_option(ctx, int(best["n"]), mid, budget)
+		if not option.is_empty() and float(option["damage"]) <= float(best["damage"]) + 1.0e-9:
+			lo = mid
+			best = option
+		else:
+			hi = mid
+	return best
+
+
+## (0.3.81) n passes at the periapsis altitude h: {"n", "h_km", "damage", "dv"} (dv: the burns after the passes), or {} if the ship cannot leave the
+## atmosphere or the burns do not fit the propellant.
+static func _damage_option(ctx: Dictionary, n: int, h: float, budget: float) -> Dictionary:
+	var result := run_passes(ctx, h, n, SEARCH_DT)
+	var status := str(result["status"])
+	if status == "too_slow":
+		return {}
+	var gm := float(ctx["gm"])
+	var radius := float(ctx["radius"])
+	var ra_t := float(ctx["ra_t"])
+	var rp_t := float(ctx.get("rp_t", ra_t))
+	var cost := float(result.get("burn_dv", 0.0))
+	if status == "ok":
+		cost += final_dv(gm, radius + h, float(result["ra"]), rp_t, ra_t)
+	else:
+		cost += escape_capture_dv(gm, radius + h, float(result["energy"]), rp_t, ra_t)
+	if cost > budget:
+		return {}
+	return {"n": n, "h_km": h, "damage": GameState.aerobraking_damage(float(result["heat"]), float(result["peak_g"])), "dv": cost}
+
+
+## (0.3.81) Less damage first; with the same damage the cheaper plan in propellant.
+static func _less_damage(option: Dictionary, best: Dictionary) -> bool:
+	if best.is_empty():
+		return true
+	var d := float(option["damage"]) - float(best["damage"])
+	if d < -1.0e-9:
+		return true
+	return absf(d) <= 1.0e-9 and float(option["dv"]) < float(best["dv"])
 
 
 ## (0.3.66) Partial aerobraking, for the arrivals that full braking (down to the target apoapsis) cannot do within the heat budget: for each
@@ -535,7 +608,7 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		center_band(aero, float(aero["h_km"]))
 		aero["message"] = "Aerobraking cannot be done within your limits (the heat shield keeps at least %.0f%% of its full capacity, the ship keeps at least %.0f%% health), so the capture is propulsive. You can lower the limits or switch aerobraking on anyway." % [min_shield_after * 100.0, min_health_after * 100.0]
 		if GameState.ship_shield_cm <= 0.0:
-			aero["message"] = "The ship has no heat shield, so the capture is propulsive. You can still switch aerobraking on in an emergency: the ship will be damaged, and the plan shows how much (a few light passes high in the atmosphere damage it least)."
+			aero["message"] = "The ship has no heat shield, so the capture is propulsive. You can switch aerobraking on in an emergency: the planner then chooses the plan that damages the ship least (as high in the atmosphere as the propellant allows), and the plan shows how much damage that is. Or lower \"Keep health\": the planner then accepts the damage on its own."
 		aero["off_reason"] = aero["message"]
 		return
 	var propulsive_dv := float(plan["dv_capture"]) + axis_turn_dv(plan)   # (the propulsive capture; the plan itself may be a fly-by without it)
@@ -697,13 +770,18 @@ static func plan_with_aero(target_id: String, solve: Callable) -> Dictionary:
 	elif mode == "force_auto":
 		var suggestion := suggest(ctx, not bool(base.get("orbit_change", false)))
 		if suggestion.is_empty():
-			# (0.3.22) No suggestion that keeps the heat margin: plan it anyway (one pass, at the altitude that reaches the target orbit); the
-			# plan shows the heat warning, as in version 0.2.
-			n = 1
-			h = find_altitude(ctx, 1, SEARCH_DT)
-			if h < 0.0:
-				h = float(aero["h_min_km"])
-			notice = "The planner has no safe aerobraking suggestion for this shield (see the warning below). "
+			# (0.3.22) No suggestion that keeps the heat margin: plan it anyway; the plan shows the heat warning, as in version 0.2.
+			# (0.3.80) With the passes that damage the ship least (before: one pass, at the altitude that reaches the target orbit).
+			var least := suggest_least_damage(ctx)
+			if not least.is_empty():
+				n = int(least["n"])
+				h = float(least["h_km"])
+			else:
+				n = 1
+				h = find_altitude(ctx, 1, SEARCH_DT)
+				if h < 0.0:
+					h = float(aero["h_min_km"])
+			notice = "The planner has no aerobraking suggestion within your limits for this ship%s (see the warning below). " % (" and uses the plan that damages it least, as high in the atmosphere as the propellant allows" if not least.is_empty() else "")
 		else:
 			n = int(suggestion["n"])
 			h = float(suggestion["h_km"])

@@ -2006,9 +2006,11 @@ func _aero_lines() -> PackedStringArray:
 				_heat_share_text(float(aero["heat"])), float(aero["peak_g"]), float(aero["peak_flux"])])
 	if aero.get("enabled", false) and aero.has("shield_after"):
 		# Below the minimum capacity of the planner screen (0.3.79: the slider, 20% by default), the line has the colour of the warnings.
-		var low_shield: bool = float(aero["shield_after"]) < AeroBraking.min_shield_after - 1.0e-6
-		lines.append((WARNING_MARK if low_shield else "") + "Heat shield capacity: %.0f%% now, %.0f%% after the passes" % [
-				float(aero["shield_before"]) * 100.0, float(aero["shield_after"]) * 100.0])
+		var has_shield := AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm) > 0.0   # (0.3.80) a ship without a shield has no capacity to show
+		var low_shield: bool = has_shield and float(aero["shield_after"]) < AeroBraking.min_shield_after - 1.0e-6
+		if has_shield:
+			lines.append((WARNING_MARK if low_shield else "") + "Heat shield capacity: %.0f%% now, %.0f%% after the passes" % [
+					float(aero["shield_before"]) * 100.0, float(aero["shield_after"]) * 100.0])
 		if aero["outcome"] == "ok" and str(plan.get("outcome", "ok")) == "ok":
 			var damage := GameState.aerobraking_damage(float(aero["heat"]), float(aero["peak_g"]))
 			var damage_text := " Expected damage: health %.0f%% -> %.0f%%." % [GameState.ship_health * 100.0,
