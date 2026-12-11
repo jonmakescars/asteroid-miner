@@ -1172,3 +1172,28 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - `OrbitView`: the abort dialog text depends on the situation (`_abort_dialog_text`).
 - Changed files: `scripts/game_state.gd`, `scripts/trajectory.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
 - Build label: "Alpha v0.3.82 Testing".
+
+## 0.3.83 - Small fixes: no orbit-change burn into the atmosphere, glow for decay passes, heading near a moon
+- No departure into the atmosphere for orbit changes (`OrbitSolver`): new `_burn_pushes_into_atmosphere(r, v_old, v_new, mu, top)` (the rule of `TransferSolver._burn_pushes_into_atmosphere` of 0.3.74: the periapsis after the burn is inside the atmosphere and lower than before). `_scan` skips a first burn (a single burn, or the first of two) that does that. Not checked when the target orbit itself dips into the atmosphere (`rp < top`, the player asked for it).
+- Heating glow for decay passes: every step of a decay (`_ensure_decay`) now has `"glow"` = `heat_effect_strength` of the peak flux of its pass. New `GameState._decay_glow_at(jd)`, called at the end of `heat_at`: a bell over the pass (the first and the last pass of a step, which may hold several). The triangle, the hull glow and the plasma follow it as for planned passes.
+- Ship heading near a moon (Deimos orientation, found in 0.3.56): `OrbitView` takes the direction of flight on an orbit leg round a planet (not the Sun) in the frame of that planet when the view is on one of its moons. Seen from Deimos the ship moved backwards and pointed retrograde round Mars. The burn direction already came from the frame of the body whose orbit changes (`_burn_is_prograde`); only the drawn heading was wrong.
+- Low-orbit speed display: no change needed. `TransferPlanner.velocity_kms` is called with `SHORT_WINDOW_DAYS` (21 s) since 0.3.20: the error is 0.01% for a 400 km orbit (the 6.50 against 7.67 km/s of 4 December came from the old window of 0.01 d). The design doc item can be closed after Jon has looked at the speed in a low orbit.
+- Changed files: `scripts/orbit_solver.gd`, `scripts/game_state.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.83 Testing".
+
+## 0.3.84 - Ship heading near a moon, for every kind of leg
+- Jon's test 5 of 0.3.83: the heading in the Deimos view was still wrong. The approach to Deimos is a leg of kind "transfer" (round Mars), and 0.3.83 only took the heading in the frame of the planet for legs of kind "orbit". The condition on the kind is gone: on any leg whose parent is not the Sun and is an ancestor of the body the view is on, `OrbitView` takes the direction of flight in the frame of the leg's parent.
+- Changed files: `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.84 Testing".
+
+## 0.3.85 - The orbit shown during every burn is the real orbit through the ship
+- From Jon's test 1 of 0.3.82: during the departure burn of a transfer to a moon the green orbit showed an apoapsis far above the real one half way through the burn (a linear blend of the periapsis and apoapsis of the old and the new orbit; also the state the abort of 0.3.82 gives is lower than that line). Only the burns of an orbit change (`burn_morph`, 0.3.61) and the burns to or from an open orbit showed the real orbit through the ship.
+- `GameState.morph_at`: every burn between two orbits of the same body (closed to closed) now shows the orbit through the real state of the ship (`_burn_state_orbit`: the ship stays at the burn point, its velocity changes from the old one to the new one by the share of the burn done), not only legs with `burn_morph`. Not for aerobraking passes (`is_pass`: the drag changes the orbit, the blend of the apoapsis stays) and not for the axis turn (its own picture). Insertions and departures to another body are drawn as before.
+- Changed files: `scripts/game_state.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.85 Testing".
+
+## 0.3.86 - The abort dialog pauses the game; the capture at a transfer chooses its side with the axis
+- Abort dialog (Jon, 11 December): pressing "Abort mission" pauses the game (`abort_was_paused` remembers whether it was running); "Keep going", the close button and Esc (the `canceled` signal) restore that state, "Abort mission" leaves the game paused as before. The abort therefore acts on the moment of the press, not on the time that passes while the dialog is read. If the abort has become impossible by the time it is confirmed, the old pause state is restored.
+- Design doc item "axis-aware candidate search", part 1 (the capture at a transfer), first step: `TransferSolver._assemble` passes the target axis (`offset_deg` of the target orbit; not for a circular target, not for the capture at the apoapsis, not for aerobraking arrivals) to `OrbitSolver.burn_to_orbit`. Of the two sides of the capture burn the one with the lower burn plus the turn of the axis that is left is taken (before: the lower burn alone, the turn added afterwards). `dv_capture`, `dv_arrival` and the axis turn leg stay as they were, and the capture orbit's axis (`capture_phase_deg`) follows the chosen side. Plans with a circular target orbit or an aligned axis are unchanged. Not yet: the other candidates (a burn lined up with the target axis followed by a burn at the other apsis, a circularising burn first) and the state-based search for arrivals; those need the flight to arrive on a different hyperbola and are for a later step.
+- Changed files: `scripts/orbit_view.gd`, `scripts/transfer_solver.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.86 Testing".

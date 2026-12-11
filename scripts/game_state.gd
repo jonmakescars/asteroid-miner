@@ -767,7 +767,7 @@ static func _ensure_decay(leg: Dictionary) -> void:
 		var result := AeroBraking.simulate_pass(gm, radius, atmosphere, h_km, energy, beta, nose, 4.0)
 		var group := maxi(1, int(passes / 20))
 		if result.has("crash"):
-			steps.append({"t_entry": t_pass - 0.002, "t": t_pass, "ra": 0.0, "heat": 0.0, "g": 0.0, "lost": true, "span": 0.004})
+			steps.append({"t_entry": t_pass - 0.002, "t": t_pass, "ra": 0.0, "heat": 0.0, "g": 0.0, "lost": true, "span": 0.004, "glow": 0.0})
 			break
 		var new_energy := float(result["energy"])
 		var delta := new_energy - energy
@@ -778,7 +778,8 @@ static func _ensure_decay(leg: Dictionary) -> void:
 		var period := 0.0 if ra <= 0.0 else TAU * sqrt(pow(0.5 * (rp + ra), 3.0) / gm) / 86400.0
 		var t_group := t_pass + period * float(group - 1)
 		steps.append({"t_entry": t_pass - half_days, "t": t_group, "ra": ra,
-				"heat": float(result["heat_mj_m2"]) * float(group), "g": float(result["peak_g"]), "lost": lost, "span": 2.0 * half_days})
+				"heat": float(result["heat_mj_m2"]) * float(group), "g": float(result["peak_g"]), "lost": lost, "span": 2.0 * half_days,
+				"glow": heat_effect_strength(float(result.get("peak_flux_mw_m2", 0.0)))})   # (0.3.83) glow: the strength of the heating effect of the pass
 		passes += group
 		if lost:
 			break
@@ -1435,6 +1436,26 @@ static func heat_at(jd: float) -> float:
 		if jd >= t0 and jd <= t0 + span:
 			var bell := sin(PI * (jd - t0) / span)
 			return float(leg.get("heat_peak", 0.0)) * bell * bell
+	return _decay_glow_at(jd)
+
+
+## (0.3.83) The heating effect of the passes of a decaying orbit (a closed orbit that dips into the atmosphere): each step of the decay has the strength
+## of its peak flux ("glow") and rises and falls over the pass like the passes of a plan. A step of several passes is drawn for the first and the last of
+## them (the ones between are skipped by the decay).
+static func _decay_glow_at(jd: float) -> float:
+	for leg: Dictionary in legs:
+		if not leg.has("decay"):
+			continue
+		for step: Dictionary in (leg["decay"] as Dictionary)["steps"]:
+			var span := float(step.get("span", 0.0))
+			var glow := float(step.get("glow", 0.0))
+			if span <= 0.0 or glow <= 0.0:
+				continue
+			for centre in [float(step["t_entry"]) + 0.5 * span, float(step["t"])]:
+				var t0: float = float(centre) - 0.5 * span
+				if jd >= t0 and jd <= t0 + span:
+					var bell := sin(PI * (jd - t0) / span)
+					return glow * bell * bell
 	return 0.0
 
 
@@ -1703,10 +1724,13 @@ static func morph_at(jd: float) -> Dictionary:
 			var wide := view_radius_km(str(leg["parent"]), jd) * 1.5
 			old_segment = AeroBraking._ellipse(1.0, rp_new, maxf(wide, rp_new * 2.0), jd, float(new_segment["argument_of_periapsis_deg"]), 0.0, Kepler.direction(new_segment))
 		var w := (jd - t0) / span
-		if leg.get("burn_morph", false) and not leg.get("axis_turn", false) and str(before["parent"]) == str(leg["parent"]):
+		if not bool(leg.get("is_pass", false)) and not leg.get("axis_turn", false) and str(before["parent"]) == str(leg["parent"]):
 			# (0.3.61) A burn of an orbit change (closed to closed): the ship stays at the burn point and its velocity changes from the old one
 			# to the new one, so the orbit shown is the real orbit through that point (periapsis and apoapsis move, the burn point stays on it),
 			# not a blend of the two orbits (which turned the axis of the old orbit round to the new one).
+			# (0.3.85) Every burn between two orbits of the same body is drawn so, not only those of an orbit change (before, the departure burn of a
+			# transfer to a moon blended the apoapsis linearly, which showed an apoapsis far above the real one half way through the burn).
+			# Not the passes of aerobraking (the drag, not a burn, changes the orbit then) and not the axis turn (its own picture below).
 			var through := _burn_state_orbit(old_segment, new_segment, str(leg["parent"]), float(leg["t_start"]), jd, w)
 			if not through.is_empty():
 				return {"parent": str(leg["parent"]), "segment": through}

@@ -1285,7 +1285,14 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 		# adds the passes and the burns after them; the numbers of the plan without aerobraking (dv_capture) are the reference.
 		final_segment = Trajectory.segment_from_state({"frame": target_id, "t": t_capture, "r": r_p, "v": v_p})
 	else:
-		var capture := OrbitSolver.burn_to_orbit(r_p, v_p, mu_t, rp_t, ra_t, sgn)
+		# (0.3.86) The side of the capture burn (the periapsis of the orbit it makes is on one side of the flight path angle or the other) is
+		# chosen for the burn plus the turn of the axis that is left (OrbitSolver.burn_to_orbit with the target axis), as the search of
+		# OrbitSolver does; before, the cheaper burn alone decided and the turn of the axis was added afterwards. A circular target has no
+		# axis, and the capture at the apoapsis (apo_capture) keeps its own rule.
+		var target_axis := NAN
+		if not apo_capture and not OrbitControl.is_circular(rp_t, ra_t):
+			target_axis = deg_to_rad(float(orbit.get("offset_deg", 0.0)))
+		var capture := OrbitSolver.burn_to_orbit(r_p, v_p, mu_t, rp_t, ra_t, sgn, target_axis)
 		if capture.is_empty():
 			_log("The capture at %s did not work out (the periapsis is off by more than 0.1 %%)." % str(bodies[target_id]["name"]))
 			return {"error": "The capture at %s did not work out (the periapsis is off by more than 0.1 %%)." % str(bodies[target_id]["name"])}

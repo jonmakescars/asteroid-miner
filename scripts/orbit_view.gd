@@ -159,6 +159,7 @@ var launch_dialog: ConfirmationDialog
 var abort_mission_button: Button
 var aero_auto_button: Button   # (0.3.42) greyed out with the rest of the aerobraking controls when aerobraking does not apply
 var abort_dialog: ConfirmationDialog
+var abort_was_paused := false   # (0.3.86) whether the game was paused when the abort dialog opened
 var lost_overlay: ShipLostOverlay
 var skip_button: Button
 var refuel_button: Button
@@ -240,6 +241,8 @@ func _build_ui() -> void:
 	keep_button = _add_button(row, "Keep current course", _on_keep_course)
 	abort_mission_button = _add_button(row, "Abort mission", func() -> void:
 		abort_dialog.dialog_text = _abort_dialog_text()   # (0.3.82)
+		abort_was_paused = paused   # (0.3.86) the game stops while the dialog is open, so the abort acts on the moment of the press
+		paused = true
 		abort_dialog.popup_centered(Vector2i(int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0)), 0)))
 	abort_dialog = ConfirmationDialog.new()
 	abort_dialog.title = "Abort the mission?"
@@ -249,6 +252,7 @@ func _build_ui() -> void:
 	abort_dialog.dialog_autowrap = true
 	abort_dialog.wrap_controls = true
 	abort_dialog.confirmed.connect(_do_abort_mission)
+	abort_dialog.canceled.connect(func() -> void: paused = abort_was_paused)   # (0.3.86) "Keep going", the close button and Esc: as it was
 	add_child(abort_dialog)
 	launch_dialog = ConfirmationDialog.new()
 	launch_dialog.title = "Warning"
@@ -1327,6 +1331,7 @@ func _abort_dialog_text() -> String:
 
 func _do_abort_mission() -> void:
 	if not GameState.can_abort_mission():
+		paused = abort_was_paused   # (0.3.86)
 		return
 	if not GameState.saved_plan.is_empty():
 		_drop_draft(false)
@@ -2239,8 +2244,14 @@ func _draw_map() -> void:
 	# The ship points the way it flies (on the screen).
 	# (measured along the one leg the ship is on, so that the direction does not jump where the leg changes)
 	var leg_now: Dictionary = GameState.legs[GameState.leg_index_at(time_jd)]
-	var ahead := GameState.leg_rel_with_offsets(leg_now, cam_body, time_jd + SHIP_VELOCITY_STEP_DAYS) \
-			- GameState.leg_rel_with_offsets(leg_now, cam_body, time_jd - SHIP_VELOCITY_STEP_DAYS)
+	# (0.3.83, for every kind of leg since 0.3.84: the approach to Deimos is a transfer leg) On a leg round a body the direction of flight is taken in the frame of that body, also when the view is on one of its moons: seen from
+	# Deimos a ship that is slower than the moon moves backwards, and the ship pointed retrograde round Mars (and burned that way) (Jon, 0.3.56).
+	var heading_frame := cam_body
+	var leg_parent := str(leg_now["parent"])
+	if leg_parent != cam_body and leg_parent != "sun" and GameState._ancestors(cam_body).has(leg_parent):
+		heading_frame = leg_parent
+	var ahead := GameState.leg_rel_with_offsets(leg_now, heading_frame, time_jd + SHIP_VELOCITY_STEP_DAYS) \
+			- GameState.leg_rel_with_offsets(leg_now, heading_frame, time_jd - SHIP_VELOCITY_STEP_DAYS)
 	if ahead.length_squared() > 0.0:
 		ship_angle = Vector2(ahead.x, -ahead.y).angle()
 	var to_sun := GameState.body_rel_to(cam_body, "sun", time_jd) - ship_km if cam_body != "sun" else -ship_km

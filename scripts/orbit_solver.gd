@@ -95,6 +95,10 @@ static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: fl
 	var best_cost := INF
 	var radius := Trajectory.radius_of(frame)
 	var soi_limit := 0.9 * Trajectory.soi_of(frame)   # (INF for the Sun)
+	# (0.3.83) The first burn must not push the ship deeper into the atmosphere (see _burn_pushes_into_atmosphere); not checked when the target orbit
+	# itself dips into the atmosphere (the player asked for it).
+	var top := atmosphere_top_radius(frame)
+	var guard_atmosphere := top > 0.0 and rp >= top
 	for k in samples + 1:
 		var t := jd_from + (jd_to - jd_from) * float(k) / float(samples)
 		var rv := Trajectory.propagate(state["r"], state["v"], mu, (t - float(state["t"])) * Trajectory.DAY_S)
@@ -109,6 +113,8 @@ static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: fl
 		var here := {}
 		var here_cost := INF
 		var single := burn_to_orbit(r1, v1, mu, rp, ra, sgn, target_axis)
+		if not single.is_empty() and guard_atmosphere and _burn_pushes_into_atmosphere(r1, v1, single["v_new"], mu, top):
+			single = {}
 		if not single.is_empty():
 			here_cost = float(single["score"])
 			here = {"cost": here_cost, "kind": "one burn", "t1": t, "r1": r1, "v1": v1, "v1_after": single["v_new"], "how": "the cheapest burn time"}
@@ -123,6 +129,8 @@ static func _scan(frame: String, state: Dictionary, mu: float, rp: float, ra: fl
 			var v_after1 := _scale(tangent, v_i)
 			var dv1 := Trajectory._len(Trajectory._sub(v_after1, v1))
 			if dv1 >= here_cost:
+				continue
+			if guard_atmosphere and _burn_pushes_into_atmosphere(r1, v1, v_after1, mu, top):
 				continue
 			var rb := _scale(radial, -r2)
 			var vb := _scale(_rot90(_scale(rb, 1.0 / r2)), sgn * sqrt(maxf(mu * (2.0 / r2 - 1.0 / a_i), 0.0)))
@@ -496,6 +504,21 @@ static func dips_into_atmosphere(frame: String, segment: Dictionary) -> bool:
 	if top <= 0.0 or Kepler.is_hyperbolic(segment):
 		return false
 	return float(segment["semi_major_axis_km"]) * (1.0 - float(segment["eccentricity"])) < top
+
+
+## (0.3.83) Does a burn at r (velocity v_old before, v_new after) push the ship deeper into the atmosphere (top = radius of its top)? True when the
+## periapsis after the burn is inside the atmosphere and lower than before. A burn that leaves the atmosphere or keeps the periapsis is allowed (the same
+## rule as TransferSolver._burn_pushes_into_atmosphere of 0.3.74, which does it for departures).
+static func _burn_pushes_into_atmosphere(r: Array, v_old: Array, v_new: Array, mu: float, top: float) -> bool:
+	var after := _apsides(r, v_new, mu)
+	if after.is_empty():
+		return false   # (an escape: the periapsis of the hyperbola is the departure solver's business)
+	var rp_new := float(after["rp"])
+	if rp_new >= top:
+		return false
+	var before := _apsides(r, v_old, mu)
+	var rp_old: float = float(before["rp"]) if not before.is_empty() else Trajectory._len(r)
+	return rp_new < rp_old - 0.5
 
 
 ## The periapsis and apoapsis radius (km) of the orbit through the state (r, v), or {} on an open orbit.
