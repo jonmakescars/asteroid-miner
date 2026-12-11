@@ -175,10 +175,8 @@ var health_limit_label: Label
 var limits_dragging := false
 var rescue_row: HFlowContainer   # (0.3.50) the rescue burn for a ship on an orbit that dips into the atmosphere
 var rescue_check: CheckButton
-var flyby_row: HFlowContainer   # (0.3.88) fly-by planning: only the altitude of the pass is set
+var flyby_row: HFlowContainer   # (0.3.88) fly-by planning: only the altitude of the pass is set (0.3.90: with the periapsis and aerobraking controls)
 var flyby_check: CheckButton
-var flyby_spin: SpinBox
-var flyby_spin_set := false   # (the altitude box has got its first value for this planner)
 var rescue_locked := false   # (0.3.54) the rest of the planner is greyed out and locked while the rescue burn is selected
 var tradeoff_row: HFlowContainer   # (0.3.58) the slider between the least fuel and the least time
 var tradeoff_slider: HSlider
@@ -275,24 +273,14 @@ func _build_ui() -> void:
 	rescue_row.add_child(rescue_check)
 	flyby_row = bar.add_row()
 	flyby_check = CheckButton.new()
-	flyby_check.text = "Fly-by: only set how close the ship passes"
+	flyby_check.text = "Fly-by: only set how close the ship passes (the periapsis and the direction)"
 	flyby_check.toggled.connect(func(pressed: bool) -> void:
 		if pressed:
 			rescue_check.set_pressed_no_signal(false)   # (one of the two at a time)
+		orbit_control.set_flyby(pressed and _flyby_available())   # (0.3.90) the apoapsis is greyed out, the periapsis goes down to the centre of the body
+		_sync_aero()   # (0.3.90) the aerobraking controls show the periapsis as well
 		_on_calculate())   # (0.3.88) works the route out again, as a fly-by or as before
 	flyby_row.add_child(flyby_check)
-	var flyby_title := Label.new()
-	flyby_title.text = "Periapsis altitude:"
-	flyby_row.add_child(flyby_title)
-	flyby_spin = SpinBox.new()
-	flyby_spin.step = 1.0
-	flyby_spin.allow_greater = true
-	flyby_spin.suffix = UnitFormat.length_unit()
-	flyby_spin.custom_minimum_size = Vector2(150, 40)
-	flyby_spin.value_changed.connect(func(_value: float) -> void:
-		if flyby_check.button_pressed and flyby_row.visible:
-			_on_calculate())
-	flyby_row.add_child(flyby_spin)
 	tradeoff_row = bar.add_row()
 	var fuel_end := Label.new()
 	fuel_end.text = "Least fuel"
@@ -321,6 +309,9 @@ func _build_ui() -> void:
 	aero_check.text = "Aerobrake"
 	aero_check.toggled.connect(func(pressed: bool) -> void:
 		if syncing_aero:
+			return
+		if _flyby_active():
+			_flyby_aero_toggled(pressed)   # (0.3.90) a fly-by: aerobraking is the periapsis inside the atmosphere
 			return
 		if _draft_aero_open():
 			# (0.3.22) before the first calculation: switching it on calculates the route with the planner's suggestion; off is only noted
@@ -978,7 +969,6 @@ func _open_route_draft() -> void:
 		return
 	rescue_check.set_pressed_no_signal(false)   # (0.3.50) a new planner starts without the rescue burn
 	flyby_check.set_pressed_no_signal(false)   # (0.3.88) ... and without the fly-by
-	flyby_spin_set = false
 	plan_slider = -1.0   # (0.3.58) ... and with the slider at the knee of the curve
 	# A new orbit around the body the ship is at starts from the current orbit, not from an earlier choice.
 	if not parked.is_empty() and target_id == str(parked["parent"]):
@@ -1023,30 +1013,101 @@ func _rescue_available() -> bool:
 	return OrbitSolver.state_dips_into_atmosphere(state)
 
 
-## (0.3.88) Is fly-by planning possible now: the planner is open for the body whose space the ship is in, and the ship is on an open course (it flies
-## past the body) or on an orbit that dips below the atmosphere or the surface (OrbitSolver.state_is_flyby_candidate).
+## (0.3.88) Is fly-by planning possible now: the planner is open and the destination is a body the planner can send the ship to, other than the
+## space the ship is in (Jon: the ship need not be in the space of the body; a transfer without the capture), or the body whose space the ship is in
+## when the ship is on an open course (it flies past the body) or on an orbit that dips below the atmosphere or the surface
+## (OrbitSolver.state_is_flyby_candidate).
 func _flyby_available() -> bool:
 	if route_draft.is_empty() and (plan.is_empty() or bool(plan["committed"])):
 		return false
-	var state := Trajectory.ship_state(time_jd)
-	if _selected_target_id() != str(state["frame"]):
+	var target_id := _selected_target_id()
+	if target_id == "" or not FlightPlanner.TARGETS.has(target_id):
 		return false
+	var state := Trajectory.ship_state(time_jd)
+	if target_id != str(state["frame"]):
+		return true
 	return OrbitSolver.state_is_flyby_candidate(state)
 
 
-## (0.3.88) The altitude box of the fly-by row: the lowest altitude the body allows, a high limit, and a first value of 1000 km (the present
-## periapsis if that is higher and the ship is on an orbit) that is kept while the planner stays open.
-func _sync_flyby_spin() -> void:
-	var state := Trajectory.ship_state(time_jd)
-	var frame := str(state["frame"])
+## (0.3.90) Is a fly-by being planned: the box is ticked and the planner is open for one.
+func _flyby_active() -> bool:
+	return flyby_check.button_pressed and _flyby_available()
+
+
+## (0.3.90) The periapsis altitude (km) the planner has now for the destination: that of the orbit in the plan or the draft (the orbit control shows it).
+func _flyby_shown_rp() -> float:
+	var orbit: Dictionary = {}
+	if not plan.is_empty():
+		orbit = plan.get("via_moon_orbit", plan.get("target_orbit", {}))
+	elif not route_draft.is_empty():
+		orbit = route_draft["orbit"]
+	return float(orbit.get("rp_alt_km", orbit_control.rp_alt))
+
+
+## (0.3.90, Jon) The periapsis control and the aerobraking altitude are one setting in a fly-by: a new altitude goes into the orbit control (as if it had been
+## typed there) and the fly-by is worked out again.
+func _flyby_set_altitude(alt_km: float) -> void:
+	if _plan_thread != null:
+		_sync_aero()
+		return
+	if is_equal_approx(alt_km, _flyby_shown_rp()):
+		return
+	var pair := OrbitControl.normalise(alt_km, orbit_control.ra_alt, "rp")
+	orbit_control.set_orbit(alt_km, pair.y, orbit_control.offset_deg, orbit_control.direction)
+	_on_target_orbit_changed(alt_km, pair.y, orbit_control.offset_deg, orbit_control.direction)
+
+
+## (0.3.90) The aerobraking box in a fly-by: on = a periapsis inside the atmosphere (a pass with drag, flown in free fall); off = above it.
+func _flyby_aero_toggled(pressed: bool) -> void:
+	var atmosphere = bodies[_selected_target_id()].get("atmosphere")
+	if not (atmosphere is Dictionary):
+		_sync_aero()
+		return
+	var top := AeroBraking.interface_altitude_km(atmosphere)
+	var low := float(atmosphere["min_periapsis_altitude_km"])
+	if pressed:
+		_flyby_set_altitude(low + 0.5 * (top - 1.0 - low))
+	else:
+		_flyby_set_altitude(top + 20.0)
+
+
+## (0.3.90) The aerobraking controls in a fly-by: one pass, the altitude is the periapsis of the fly-by (inside the atmosphere: on; above or below: off).
+func _sync_flyby_aero() -> void:
+	syncing_aero = true
+	var dim := Color(1, 1, 1, 0.4)
+	var atmosphere = bodies[_selected_target_id()].get("atmosphere")
+	passes_edit.text = "1"
+	passes_edit.editable = false
+	passes_label.modulate = dim
+	aero_auto_button.disabled = true
+	if not (atmosphere is Dictionary):
+		aero_check.set_pressed_no_signal(false)
+		aero_check.disabled = true
+		altitude_slider.editable = false
+		altitude_spin.editable = false
+		altitude_minus.disabled = true
+		altitude_plus.disabled = true
+		altitude_label.modulate = dim
+		syncing_aero = false
+		return
 	var factor := UnitFormat.length_factor()
-	var low := OrbitSolver.min_flyby_altitude_km(frame)
-	flyby_spin.suffix = UnitFormat.length_unit()
-	flyby_spin.min_value = low * factor
-	flyby_spin.max_value = 1.0e6 * factor
-	if not flyby_spin_set:
-		flyby_spin_set = true
-		flyby_spin.set_value_no_signal(maxf(1000.0, low) * factor)
+	var top := AeroBraking.interface_altitude_km(atmosphere)
+	var rp := _flyby_shown_rp()
+	var inside := rp >= 0.0 and rp < top
+	aero_check.disabled = false
+	aero_check.set_pressed_no_signal(inside)
+	altitude_slider.min_value = 0.0
+	altitude_slider.max_value = top - 1.0
+	altitude_slider.set_value_no_signal(clampf(rp, 0.0, top - 1.0))
+	altitude_spin.min_value = 0.0
+	altitude_spin.max_value = (top - 1.0) * factor
+	altitude_spin.set_value_no_signal(clampf(rp, 0.0, top - 1.0) * factor)
+	altitude_slider.editable = inside
+	altitude_spin.editable = inside
+	altitude_minus.disabled = not inside
+	altitude_plus.disabled = not inside
+	altitude_label.modulate = Color(1, 1, 1, 1.0 if inside else 0.4)
+	syncing_aero = false
 
 
 ## (0.3.19) Does an open course (a hyperbola: a flyby after an abort, or the escape from a planet) stop the planner? Not when the new in-flight
@@ -1124,7 +1185,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		return   # (0.3.17) a course is being calculated; nothing can start another one
 	FlightPlanner.rescue_mode = rescue_check.button_pressed and _rescue_available()   # (0.3.50)
 	FlightPlanner.flyby_mode = flyby_check.button_pressed and _flyby_available()   # (0.3.88)
-	FlightPlanner.flyby_altitude_km = flyby_spin.value / UnitFormat.length_factor()
+	FlightPlanner.flyby_altitude_km = _flyby_shown_rp()   # (0.3.90) the periapsis of the orbit control
+	FlightPlanner.flyby_direction = orbit_control.direction   # (0.3.90) and its direction switch: the side the ship passes the body on
 	PlanOptions.slider = plan_slider   # (0.3.58) the planners choose between time and fuel with this position (-1: the knee of the curve)
 	PlanOptions.last = {}
 	var target_id := _selected_target_id()
@@ -1152,7 +1214,11 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 					if not rendezvous.has("fallback"):
 						return rendezvous
 				else:
-					var fresh := FlightPlanner.plan_inflight_with_aero(target_id, start, GameState.target_orbits.get(target_id, {}))   # (0.3.68)
+					var fresh := {}
+					if FlightPlanner.flyby_mode and str(Trajectory.ship_state(start)["frame"]) != target_id:
+						fresh = FlightPlanner.plan_flyby_inflight(target_id, start)   # (0.3.88) a fly-by of another body: the transfer without the capture
+					else:
+						fresh = FlightPlanner.plan_inflight_with_aero(target_id, start, GameState.target_orbits.get(target_id, {}))   # (0.3.68)
 					if not fresh.has("fallback"):
 						return fresh
 				return {"error": "A course to %s cannot be planned from where the ship is." % str(bodies[target_id]["name"])}
@@ -1175,6 +1241,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		legs = [parked]
 	var work := func() -> Dictionary:
 		var make_parked := func(start: float, _fixed: float, _quick: bool) -> Dictionary:
+			if FlightPlanner.flyby_mode and str(parked["parent"]) != target_id:
+				return FlightPlanner.plan_flyby_from_parking(str(parked["parent"]), parked["segment"], target_id, start)   # (0.3.88)
 			return FlightPlanner.plan_from_parking(str(parked["parent"]), parked["segment"], target_id, start, GameState.target_orbits.get(target_id, {}))
 		return _plan_with_delay(make_parked)
 	if _plan_in_thread(parked, target_id) and _start_plan_thread(work, aero_was_off, on_done):
@@ -1294,6 +1362,8 @@ func _on_target_orbit_changed(rp_alt_km: float, ra_alt_km: float, offset_deg: fl
 	if not kept_aero.is_empty():
 		route_draft["aero"] = kept_aero
 	_sync_orbit_control()
+	if _flyby_active():
+		_on_calculate()   # (0.3.90) a fly-by is worked out again at once (the periapsis or the direction was changed)
 
 
 func _sync_orbit_control() -> void:
@@ -1475,6 +1545,9 @@ func _on_refuel() -> void:
 
 ## Copies the plan's aerobraking settings to the controls.
 func _sync_aero() -> void:
+	if _flyby_active():
+		_sync_flyby_aero()   # (0.3.90)
+		return
 	syncing_aero = true
 	var unavailable := _aero_unavailable_open()
 	aero_check.disabled = unavailable   # (0.3.42) the words "Aerobrake" and "Auto" are greyed out where aerobraking does not apply
@@ -1675,6 +1748,9 @@ func _replan_with_aero(mode: String, passes: int, altitude_km: float) -> void:
 
 
 func _apply_aero(enabled: bool, passes: int, altitude_km: float, recenter := false) -> void:
+	if _flyby_active():
+		_flyby_set_altitude(altitude_km)   # (0.3.90) in a fly-by the aerobraking altitude is the periapsis
+		return
 	if _draft_aero_open():
 		_set_draft_aero("manual", passes, altitude_km)   # (0.3.22) an altitude set before the first calculation
 		return
@@ -1700,6 +1776,8 @@ func _apply_aero(enabled: bool, passes: int, altitude_km: float, recenter := fal
 
 ## A new number of passes: find the periapsis altitude that gives the target orbit with that many passes.
 func _on_passes_changed() -> void:
+	if _flyby_active():
+		return   # (0.3.90) a fly-by is one pass
 	var n := _passes_value()
 	if _draft_aero_open():
 		_set_draft_aero("manual", n, -1.0)   # (0.3.22) the altitude for n passes is found when the route is calculated
@@ -1715,6 +1793,8 @@ func _on_passes_changed() -> void:
 
 ## Back to the planner's suggestion.
 func _on_aero_auto() -> void:
+	if _flyby_active():
+		return   # (0.3.90)
 	if _draft_aero_open():
 		_set_draft_aero("auto", _passes_value(), -1.0)   # (0.3.22) the same as Calculate Route with nothing set by hand
 		_on_calculate()
@@ -1891,10 +1971,13 @@ func _update_ui() -> void:
 	limits_row.visible = aero_row.visible   # (0.3.79)
 	rescue_row.visible = planner_row.visible and _rescue_available()
 	flyby_row.visible = planner_row.visible and _flyby_available()   # (0.3.88)
-	if flyby_row.visible:
-		_sync_flyby_spin()
-	elif flyby_check.button_pressed:
+	if not flyby_row.visible and flyby_check.button_pressed:
 		flyby_check.set_pressed_no_signal(false)
+	var flyby_on := flyby_row.visible and flyby_check.button_pressed
+	orbit_control.set_flyby(flyby_on)   # (0.3.90) the apoapsis is greyed out, the periapsis may go to the centre of the body
+	if flyby_on and bodies[_selected_target_id()].get("atmosphere") is Dictionary:
+		aero_row.visible = true   # (0.3.90) the aerobraking altitude and the periapsis are one setting in a fly-by
+		limits_row.visible = false
 	# (0.3.61) The slider row is there for every plan that is not launched; where there is no choice it is greyed out and locked, with the reason.
 	# (0.3.64) It is also there from the moment the planner opens, before the first route exists (greyed out: "Waiting for mission plan").
 	tradeoff_row.visible = planner_row.visible and ((plan.is_empty() and not route_draft.is_empty()) or (not plan.is_empty() and not bool(plan["committed"])))
@@ -1969,7 +2052,7 @@ func _on_tradeoff_released() -> void:
 ## (0.3.54) While the rescue burn is selected the rest of the planner is greyed out and locked: the destination, the aerobraking controls and
 ## the target orbit. A ship in an emergency has no other mission to plan; the check box (and Cancel, Calculate Route, Launch) stay available.
 func _update_rescue_lock() -> void:
-	var locked := (rescue_row.visible and rescue_check.button_pressed) or (flyby_row.visible and flyby_check.button_pressed)   # (0.3.88) also for a fly-by
+	var locked := rescue_row.visible and rescue_check.button_pressed   # (0.3.90) not for a fly-by any more: it uses the controls
 	if locked:
 		target_picker.disabled = true
 		var dim := Color(1, 1, 1, 0.4)

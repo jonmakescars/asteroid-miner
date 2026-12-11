@@ -594,10 +594,12 @@ static func _level_time(r0: Array, v0: Array, mu: float, t0: float, level: float
 	return t0 + fposmod(m_target - m0, TAU) / n / Trajectory.DAY_S
 
 
-## (0.3.74) Is the ship on a closed orbit that dips into the atmosphere, on its way in, with the entry further away than the margin before it (so that a
-## burn before the pass is possible)?
+## (0.3.74) Is the ship on a closed orbit that dips into the atmosphere, with the entry further away than the margin before it (so that a burn before the
+## pass is possible)? (0.3.90, Jon, 0.3.89 Test 6) Also a ship that is still climbing to its apoapsis: it used to count as "not far" (the test asked for a ship
+## on its way in), so the rescue was planned from the state after all the remaining passes (a day ahead) instead of at the coming apoapsis. A ship inside
+## the atmosphere has its entry level behind it (_level_time gives the present time), so it stays "not far" as before.
 static func _pass_is_far(state: Dictionary) -> bool:
-	if not state_dips_into_atmosphere(state) or Trajectory._dot(state["r"], state["v"]) >= 0.0:
+	if not state_dips_into_atmosphere(state):
 		return false
 	var frame := str(state["frame"])
 	var t_entry := _level_time(state["r"], state["v"], Trajectory.gm_of(frame), float(state["t"]), atmosphere_top_radius(frame), false)
@@ -773,12 +775,33 @@ const FLYBY_SPEED_SAMPLES := 240      # radial speeds after the burn tried at on
 const FLYBY_MAX_DAYS := 40.0          # the burn is not planned further ahead than this
 
 
-## (0.3.88) The lowest altitude (km above the surface) a fly-by can be planned for.
+## (0.3.88) The lowest altitude (km above the surface) a fly-by can be planned for without touching the atmosphere. (0.3.90, Jon) No longer a limit: a
+## fly-by may go through the atmosphere or into the body (a direct hit, later the crashes); the planner only warns (flyby_warning).
 static func min_flyby_altitude_km(frame: String) -> float:
 	var top := atmosphere_top_radius(frame)
 	if top > 0.0:
 		return top - Trajectory.radius_of(frame) + FLYBY_MARGIN_KM
 	return 10.0
+
+
+const FLYBY_FLOOR_KM := 1.0   # (0.3.90) the periapsis radius of a direct hit: not exactly 0, so that the course still has a direction
+
+
+## (0.3.90) The lowest altitude a fly-by is planned for: just above the centre of the body (a negative altitude, as deep as minus the radius).
+static func flyby_floor_alt_km(frame: String) -> float:
+	return FLYBY_FLOOR_KM - Trajectory.radius_of(frame)
+
+
+## (0.3.90) The warning for a fly-by altitude (km above the surface): inside the atmosphere (drag and heat) or below the surface (a hit). "" if none.
+static func flyby_warning(frame: String, alt_km: float) -> String:
+	var body_name := str(GameState.bodies[frame]["name"])
+	if alt_km < 0.0:
+		return "The course passes %.0f %s below the surface of %s: the ship will hit it." % [UnitFormat.length(-alt_km), UnitFormat.length_unit(), body_name]
+	var top := atmosphere_top_radius(frame)
+	if top > 0.0 and alt_km < top - Trajectory.radius_of(frame):
+		return "The pass is inside the atmosphere of %s (it reaches up to %.0f %s): drag and heat act on the ship, and it may be slowed down or burn up." % [
+				body_name, UnitFormat.length(top - Trajectory.radius_of(frame)), UnitFormat.length_unit()]
+	return ""
 
 
 ## (0.3.88) Can a fly-by be planned from the state: the ship is in the space of a body (not the Sun) on an open course (a hyperbola), or on an orbit
@@ -880,10 +903,7 @@ static func flyby_plan_from_state(state: Dictionary, wanted_alt_km: float, shown
 	var body: Dictionary = GameState.bodies[frame]
 	var mu := Trajectory.gm_of(frame)
 	var radius := Trajectory.radius_of(frame)
-	var min_alt := min_flyby_altitude_km(frame)
-	if wanted_alt_km < min_alt - 1e-6:
-		return {"error": "The fly-by must stay at least %.0f %s above the surface of %s (above its atmosphere)." % [
-				UnitFormat.length(min_alt), UnitFormat.length_unit(), str(body["name"])]}
+	wanted_alt_km = maxf(wanted_alt_km, flyby_floor_alt_km(frame))   # (0.3.90) any altitude down to the centre of the body (Jon); a warning is made below
 	var rp := radius + wanted_alt_km
 	var t_start := float(state["t"])
 	var r0: Array = state["r"]
@@ -932,6 +952,11 @@ static func flyby_plan_from_state(state: Dictionary, wanted_alt_km: float, shown
 	(result["target_orbit"] as Dictionary)["offset_deg"] = float(result["capture_phase_deg"])
 	result["flyby_plan"] = true
 	result["flyby_alt_km"] = wanted_alt_km
+	result["warning"] = flyby_warning(frame, wanted_alt_km)   # (0.3.90) shown, but the ship can be launched
+	# (the plan ends with the burn: no orbit after it. _assemble's capture leg is a circular orbit at the periapsis radius, where the ship stayed in
+	# the test of 0.3.88 (Jon); the ship flies on in free fall from the state it has after the burn: GameState._finish_flyby_plan)
+	result["capture_legs"] = []
+	result["t_end"] = float(result["t_arr"])
 	result["via_moon_orbit"] = shown_orbit   # (the orbit control keeps showing the player's orbit)
 	var r_hat := _scale(r1, 1.0 / Trajectory._len(r1))
 	var v_hat := _scale(v1, 1.0 / Trajectory._len(v1))

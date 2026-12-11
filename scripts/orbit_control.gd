@@ -17,6 +17,7 @@ signal orbit_changed(rp_alt_km: float, ra_alt_km: float, offset_deg: float, dire
 const EPS := 0.001            # km, the invisible gap between periapsis and apoapsis
 const CIRCULAR_BELOW := 0.0105  # a gap smaller than this (km) counts as circular
 const MIN_FRACTION := -0.9    # the lowest altitude, as a fraction of the body radius
+const FLYBY_MIN_FRACTION := -1.0   # (0.3.90) for a fly-by: down to the centre of the body (a direct hit)
 
 var radius_km := 6371.0
 var max_alt_km := 100000.0
@@ -35,6 +36,8 @@ var _offset_slider: HSlider
 var _offset_spin: SpinBox
 var _offset_label: Label
 var _unit := 1.0   # the shown unit of the altitude boxes per km (1 for km, 1/1.609 for miles)
+var _flyby := false   # (0.3.90) a fly-by is planned: only the periapsis is used, the apoapsis is greyed out and the periapsis may go down to the centre of the body
+var _ra_label: Label
 
 
 ## Both altitudes after a change. changed is "rp" or "ra": the one the player changed stays as it is.
@@ -60,6 +63,7 @@ func _init() -> void:
 	_rp_slider = get_child(get_child_count() - 1) as HSlider
 	_ra_spin = _add_row("Apoapsis (%s)" % UnitFormat.length_unit(), true)
 	_ra_slider = get_child(get_child_count() - 1) as HSlider
+	_ra_label = get_child(get_child_count() - 3) as Label
 	_offset_spin = _add_row("Axis offset (deg)", false)
 	_offset_slider = get_child(get_child_count() - 1) as HSlider
 	_offset_label = get_child(get_child_count() - 3) as Label
@@ -117,6 +121,7 @@ func setup(body_radius_km: float, max_altitude_km: float) -> void:
 		(spin as SpinBox).min_value = MIN_FRACTION * radius_km * _unit
 		(spin as SpinBox).max_value = max_alt_km * _unit
 		(spin as SpinBox).step = 0.1
+	_rp_spin.min_value = (FLYBY_MIN_FRACTION if _flyby else MIN_FRACTION) * radius_km * _unit
 	_syncing = false
 
 
@@ -139,6 +144,7 @@ func set_orbit(rp_alt_km: float, ra_alt_km: float, offset: float, way := 1) -> v
 	_offset_spin.editable = not circular
 	_offset_slider.editable = not circular
 	_offset_label.modulate = Color(1, 1, 1, 0.4 if circular else 1.0)
+	_apply_flyby()
 	_syncing = false
 
 
@@ -156,6 +162,24 @@ func set_locked(locked: bool) -> void:
 			(child as CheckButton).disabled = locked
 	if not locked:
 		set_orbit(rp_alt, ra_alt, offset_deg, direction)
+
+
+## (0.3.90, Jon) A fly-by uses the periapsis (and the direction) of this control: the apoapsis is greyed out and the periapsis may go down to the centre of the
+## body. Called every time the screen is refreshed, so nothing happens when the state is the same.
+func set_flyby(on: bool) -> void:
+	if on == _flyby:
+		return
+	_flyby = on
+	_syncing = true
+	_apply_flyby()
+	_syncing = false
+
+
+func _apply_flyby() -> void:
+	_rp_spin.min_value = (FLYBY_MIN_FRACTION if _flyby else MIN_FRACTION) * radius_km * _unit
+	_ra_label.modulate = Color(1, 1, 1, 0.4 if _flyby else 1.0)
+	_ra_spin.editable = not _flyby
+	_ra_slider.editable = not _flyby
 
 
 ## Slider position (0 .. log10 range) for an altitude: logarithmic, so that both low orbits and far

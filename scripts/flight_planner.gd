@@ -16,6 +16,84 @@ extends RefCounted
 ## Anything else (the Moon in either role) returns {"fallback": true}: the old planner (CourseChange) takes over.
 ## The result is a plan in the format of the game, "midflight": true, "new_solver": true.
 
+## (0.3.88, Jon: the ship need not be in the space of the body; the sooner the burn is made the cheaper it is to change the periapsis, and a new
+## target can be chosen after jettisoning something in the direction of a fly-by) A fly-by of any body the planner can send the ship to: the same
+## transfer as to a circular orbit at the fly-by altitude (aimed at that periapsis, on either side of the body, the cheaper side is kept), without the
+## capture: the plan ends at the periapsis and the ship flies on in free fall (GameState._finish_flyby_plan).
+static func plan_flyby_inflight(target_id: String, start: float) -> Dictionary:
+	var best := {}
+	for direction: int in _flyby_directions():
+		AeroBraking.request = {"mode": "off"}
+		var made := _into_flyby(plan_inflight_with_aero(target_id, start, _flyby_orbit(direction, target_id)), target_id)
+		best = _better_flyby(best, made)
+	return best
+
+
+## (0.3.88) The same from a parking orbit (the launch window is searched as for any transfer).
+static func plan_flyby_from_parking(origin_id: String, segment: Dictionary, target_id: String, start: float) -> Dictionary:
+	var best := {}
+	for direction: int in _flyby_directions():
+		AeroBraking.request = {"mode": "off"}
+		var made := _into_flyby(plan_from_parking(origin_id, segment, target_id, start, _flyby_orbit(direction, target_id)), target_id)
+		best = _better_flyby(best, made)
+	return best
+
+
+static func _flyby_orbit(direction: int, target_id: String) -> Dictionary:
+	var alt := flyby_alt_for(target_id)
+	return {"rp_alt_km": alt, "ra_alt_km": alt, "offset_deg": 0.0, "dir": direction}
+
+
+## (0.3.90, Jon) The side the ship passes the body on is the switch of the orbit control (counter-clockwise: 1, clockwise: -1), no longer the cheaper one.
+## 0: both are tried and the cheaper kept (not used by OrbitView any more).
+static func _flyby_directions() -> Array:
+	if flyby_direction == 1 or flyby_direction == -1:
+		return [flyby_direction]
+	return [1, -1]
+
+
+## (0.3.90) The altitude of the fly-by at that body: the wanted one, but not below the centre of the body.
+static func flyby_alt_for(target_id: String) -> float:
+	return maxf(flyby_altitude_km, OrbitSolver.flyby_floor_alt_km(target_id))
+
+
+## (0.3.88) Of two fly-by plans (or errors) the better: a plan beats an error, and of two plans the one with the smaller departure burn wins.
+static func _better_flyby(a: Dictionary, b: Dictionary) -> Dictionary:
+	if a.is_empty() or (a.has("error") and not b.has("error")):
+		return b
+	if b.has("error") or b.is_empty():
+		return a
+	return b if float(b["dv_departure"]) < float(a["dv_departure"]) else a
+
+
+## (0.3.88) A transfer plan to a circular orbit at the fly-by altitude becomes a fly-by plan: no capture burn, no capture legs, no aerobraking; the plan
+## ends at the arrival (the periapsis). Errors and plans of the old planners (which cannot do it) are answered with a text.
+static func _into_flyby(result: Dictionary, target_id: String) -> Dictionary:
+	if result.has("error"):
+		return result
+	if result.has("fallback") or not bool(result.get("new_solver", false)):
+		return {"error": "A fly-by of %s cannot be planned from here yet." % str(GameState.bodies[target_id]["name"])}
+	var shown: Dictionary = GameState.target_orbits.get(target_id, default_target_orbit(target_id))
+	result["flyby_plan"] = true
+	result["flyby_transfer"] = true
+	result["flyby_alt_km"] = flyby_alt_for(target_id)
+	result["warning"] = OrbitSolver.flyby_warning(target_id, flyby_alt_for(target_id))   # (0.3.90) shown, but the ship can be launched
+	result["dv_arrival"] = 0.0
+	result["dv_capture"] = 0.0
+	result["dv_circularize"] = 0.0
+	result["capture_legs"] = []
+	result["t_end"] = float(result["t_arr"])
+	result["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	result["aero_skip"] = true
+	result["via_moon_orbit"] = shown   # (the orbit control keeps showing the player's orbit)
+	result.erase("follow_up")
+	result["burn_note"] = "Fly-by of %s: departure burn %.0f m/s in %s; the ship passes about %.0f %s above the surface on %s (flight %s). There is no capture burn; from there the ship flies on in free fall." % [
+			str(result["target_name"]), float(result["dv_departure"]) * 1000.0, OrbitSolver._span_text(float(result["t_dep"]) - GameState.time_jd),
+			UnitFormat.length(flyby_alt_for(target_id)), UnitFormat.length_unit(), GameState.date_text(float(result["t_arr"])),
+			OrbitSolver._span_text(float(result["t_arr"]) - float(result["t_dep"]))]
+	return result
+
+
 ## (0.3.50) True while the planner makes a rescue burn (the ship's orbit dips into the atmosphere): set by OrbitView before a calculation,
 ## used by plan_parked_here.
 static var rescue_mode := false
@@ -23,6 +101,7 @@ static var rescue_mode := false
 ## (0.3.88) True while the planner makes a fly-by plan (only the periapsis altitude of the pass is set, flyby_altitude_km): set by OrbitView.
 static var flyby_mode := false
 static var flyby_altitude_km := 1000.0
+static var flyby_direction := 1   # (0.3.90) the side of the pass (the direction switch of the orbit control): 1 counter-clockwise, -1 clockwise
 
 const FRAMES := ["earth", "mars", "ceres", "sun", "moon"]   # the spaces the ship can start from
 const TARGETS := ["earth", "mars", "ceres", "moon"]         # the bodies it can be sent to

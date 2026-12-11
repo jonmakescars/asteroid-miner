@@ -418,8 +418,12 @@ static func advance(delta: float) -> void:
 static func _finish_flyby_plan(running: Dictionary) -> void:
 	_burn_fuel_gradually(running, true)
 	var free_legs := Trajectory.free_flight_legs(time_jd, true)
-	message = "Fly-by burn done at %s. The ship flies on in free fall and passes %s at about %.0f %s above the surface." % [
-			str(running["target_name"]), str(running["target_name"]), UnitFormat.length(float(running.get("flyby_alt_km", 0.0))), UnitFormat.length_unit()]
+	if bool(running.get("flyby_transfer", false)):
+		message = "Fly-by of %s: closest approach, about %.0f %s above the surface. The ship flies on in free fall." % [
+				str(running["target_name"]), UnitFormat.length(float(running.get("flyby_alt_km", 0.0))), UnitFormat.length_unit()]
+	else:
+		message = "Fly-by burn done at %s. The ship flies on in free fall and passes %s at about %.0f %s above the surface." % [
+				str(running["target_name"]), str(running["target_name"]), UnitFormat.length(float(running.get("flyby_alt_km", 0.0))), UnitFormat.length_unit()]
 	if not free_legs.is_empty():
 		legs = legs.slice(0, leg_index_at(time_jd) + 1)
 		legs.append_array(free_legs)
