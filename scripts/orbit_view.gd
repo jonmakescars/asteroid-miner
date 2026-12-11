@@ -175,6 +175,10 @@ var health_limit_label: Label
 var limits_dragging := false
 var rescue_row: HFlowContainer   # (0.3.50) the rescue burn for a ship on an orbit that dips into the atmosphere
 var rescue_check: CheckButton
+var flyby_row: HFlowContainer   # (0.3.88) fly-by planning: only the altitude of the pass is set
+var flyby_check: CheckButton
+var flyby_spin: SpinBox
+var flyby_spin_set := false   # (the altitude box has got its first value for this planner)
 var rescue_locked := false   # (0.3.54) the rest of the planner is greyed out and locked while the rescue burn is selected
 var tradeoff_row: HFlowContainer   # (0.3.58) the slider between the least fuel and the least time
 var tradeoff_slider: HSlider
@@ -264,8 +268,31 @@ func _build_ui() -> void:
 	rescue_row = bar.add_row()
 	rescue_check = CheckButton.new()
 	rescue_check.text = "Rescue burn: raise the orbit out of the atmosphere"
-	rescue_check.toggled.connect(func(_pressed: bool) -> void: _on_calculate())   # (0.3.50) works the route out again, as a rescue burn or as before
+	rescue_check.toggled.connect(func(pressed: bool) -> void:
+		if pressed:
+			flyby_check.set_pressed_no_signal(false)   # (0.3.88) one of the two at a time
+		_on_calculate())   # (0.3.50) works the route out again, as a rescue burn or as before
 	rescue_row.add_child(rescue_check)
+	flyby_row = bar.add_row()
+	flyby_check = CheckButton.new()
+	flyby_check.text = "Fly-by: only set how close the ship passes"
+	flyby_check.toggled.connect(func(pressed: bool) -> void:
+		if pressed:
+			rescue_check.set_pressed_no_signal(false)   # (one of the two at a time)
+		_on_calculate())   # (0.3.88) works the route out again, as a fly-by or as before
+	flyby_row.add_child(flyby_check)
+	var flyby_title := Label.new()
+	flyby_title.text = "Periapsis altitude:"
+	flyby_row.add_child(flyby_title)
+	flyby_spin = SpinBox.new()
+	flyby_spin.step = 1.0
+	flyby_spin.allow_greater = true
+	flyby_spin.suffix = UnitFormat.length_unit()
+	flyby_spin.custom_minimum_size = Vector2(150, 40)
+	flyby_spin.value_changed.connect(func(_value: float) -> void:
+		if flyby_check.button_pressed and flyby_row.visible:
+			_on_calculate())
+	flyby_row.add_child(flyby_spin)
 	tradeoff_row = bar.add_row()
 	var fuel_end := Label.new()
 	fuel_end.text = "Least fuel"
@@ -950,6 +977,8 @@ func _open_route_draft() -> void:
 		message = "The ship is on an open course round %s (a flyby after an abort). A new course cannot be planned from it yet; wait until it has left, or reset the game." % GameState.ship_frame().capitalize()
 		return
 	rescue_check.set_pressed_no_signal(false)   # (0.3.50) a new planner starts without the rescue burn
+	flyby_check.set_pressed_no_signal(false)   # (0.3.88) ... and without the fly-by
+	flyby_spin_set = false
 	plan_slider = -1.0   # (0.3.58) ... and with the slider at the knee of the curve
 	# A new orbit around the body the ship is at starts from the current orbit, not from an earlier choice.
 	if not parked.is_empty() and target_id == str(parked["parent"]):
@@ -992,6 +1021,32 @@ func _rescue_available() -> bool:
 	if _selected_target_id() != str(state["frame"]):
 		return false
 	return OrbitSolver.state_dips_into_atmosphere(state)
+
+
+## (0.3.88) Is fly-by planning possible now: the planner is open for the body whose space the ship is in, and the ship is on an open course (it flies
+## past the body) or on an orbit that dips below the atmosphere or the surface (OrbitSolver.state_is_flyby_candidate).
+func _flyby_available() -> bool:
+	if route_draft.is_empty() and (plan.is_empty() or bool(plan["committed"])):
+		return false
+	var state := Trajectory.ship_state(time_jd)
+	if _selected_target_id() != str(state["frame"]):
+		return false
+	return OrbitSolver.state_is_flyby_candidate(state)
+
+
+## (0.3.88) The altitude box of the fly-by row: the lowest altitude the body allows, a high limit, and a first value of 1000 km (the present
+## periapsis if that is higher and the ship is on an orbit) that is kept while the planner stays open.
+func _sync_flyby_spin() -> void:
+	var state := Trajectory.ship_state(time_jd)
+	var frame := str(state["frame"])
+	var factor := UnitFormat.length_factor()
+	var low := OrbitSolver.min_flyby_altitude_km(frame)
+	flyby_spin.suffix = UnitFormat.length_unit()
+	flyby_spin.min_value = low * factor
+	flyby_spin.max_value = 1.0e6 * factor
+	if not flyby_spin_set:
+		flyby_spin_set = true
+		flyby_spin.set_value_no_signal(maxf(1000.0, low) * factor)
 
 
 ## (0.3.19) Does an open course (a hyperbola: a flyby after an abort, or the escape from a planet) stop the planner? Not when the new in-flight
@@ -1044,6 +1099,7 @@ func _on_calculate() -> void:
 ## goes back to showing the course the ship is following.
 func _cancel_plan() -> void:
 	rescue_check.set_pressed_no_signal(false)
+	flyby_check.set_pressed_no_signal(false)   # (0.3.88)
 	plan_slider = -1.0
 	if not plan.is_empty():
 		GameState.target_orbits.erase(str(plan["target_id"]))
@@ -1067,6 +1123,8 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 	if _plan_thread != null:
 		return   # (0.3.17) a course is being calculated; nothing can start another one
 	FlightPlanner.rescue_mode = rescue_check.button_pressed and _rescue_available()   # (0.3.50)
+	FlightPlanner.flyby_mode = flyby_check.button_pressed and _flyby_available()   # (0.3.88)
+	FlightPlanner.flyby_altitude_km = flyby_spin.value / UnitFormat.length_factor()
 	PlanOptions.slider = plan_slider   # (0.3.58) the planners choose between time and fuel with this position (-1: the knee of the curve)
 	PlanOptions.last = {}
 	var target_id := _selected_target_id()
@@ -1326,6 +1384,10 @@ func _on_abort() -> void:
 func _abort_dialog_text() -> String:
 	if not GameState._burn_window_now().is_empty():
 		return "The burn stops where it is (if the ship is only turning for it, nothing is burnt). The propellant used so far stays used; the rest of the plan is cancelled. The ship flies on in free fall from the state it has now. You can plan a new course afterwards."
+	for window: Dictionary in GameState.manoeuvre_windows():
+		if bool(window.get("is_pass", false)) and GameState.time_jd >= float(window["t0"]) - float(window["lead"]) and GameState.time_jd <= float(window["t1"]):
+			# (0.3.88) the abort in an aerobraking pass: the pass cannot be left halfway, so it is flown to its end
+			return "The ship is in (or turning for) an aerobraking pass, and that pass is flown to its end. The plan after it is flown as planned up to its next burn; that burn and the ones after it are cancelled and cost no propellant; from there the ship flies on in free fall. You can plan a new course afterwards."
 	return "The ship flies the plan as planned (also the aerobraking passes) up to its next burn. That burn and the ones after it are cancelled and cost no propellant; from there the ship flies on in free fall. You can plan a new course afterwards."
 
 
@@ -1828,6 +1890,11 @@ func _update_ui() -> void:
 			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
 	limits_row.visible = aero_row.visible   # (0.3.79)
 	rescue_row.visible = planner_row.visible and _rescue_available()
+	flyby_row.visible = planner_row.visible and _flyby_available()   # (0.3.88)
+	if flyby_row.visible:
+		_sync_flyby_spin()
+	elif flyby_check.button_pressed:
+		flyby_check.set_pressed_no_signal(false)
 	# (0.3.61) The slider row is there for every plan that is not launched; where there is no choice it is greyed out and locked, with the reason.
 	# (0.3.64) It is also there from the moment the planner opens, before the first route exists (greyed out: "Waiting for mission plan").
 	tradeoff_row.visible = planner_row.visible and ((plan.is_empty() and not route_draft.is_empty()) or (not plan.is_empty() and not bool(plan["committed"])))
@@ -1854,6 +1921,8 @@ func _tradeoff_reason() -> String:
 		return "no route"
 	if bool(plan.get("rescue", false)):
 		return "no choice for a rescue burn"
+	if bool(plan.get("flyby_plan", false)):
+		return "no choice for a fly-by"
 	if not plan.has("tradeoff"):
 		return "no choice for this route yet"
 	if ((plan["tradeoff"] as Dictionary).get("front", []) as Array).size() < 2:
@@ -1900,7 +1969,7 @@ func _on_tradeoff_released() -> void:
 ## (0.3.54) While the rescue burn is selected the rest of the planner is greyed out and locked: the destination, the aerobraking controls and
 ## the target orbit. A ship in an emergency has no other mission to plan; the check box (and Cancel, Calculate Route, Launch) stay available.
 func _update_rescue_lock() -> void:
-	var locked := rescue_row.visible and rescue_check.button_pressed
+	var locked := (rescue_row.visible and rescue_check.button_pressed) or (flyby_row.visible and flyby_check.button_pressed)   # (0.3.88) also for a fly-by
 	if locked:
 		target_picker.disabled = true
 		var dim := Color(1, 1, 1, 0.4)
@@ -2112,6 +2181,8 @@ func _info_text() -> String:
 		return "\n".join(lines)
 	if plan.get("rescue", false):
 		lines.append("Rescue Burn: raising orbit out of the atmosphere.")
+	elif plan.get("flyby_plan", false):
+		lines.append("Fly-by of %s at %.0f %s above the surface (one burn, then free fall)." % [plan["target_name"], UnitFormat.length(float(plan["flyby_alt_km"])), UnitFormat.length_unit()])
 	elif plan.get("orbit_change", false):
 		lines.append("Plan: new orbit around %s" % plan["target_name"])
 	elif plan.get("midflight", false):

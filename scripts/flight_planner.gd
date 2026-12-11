@@ -20,6 +20,10 @@ extends RefCounted
 ## used by plan_parked_here.
 static var rescue_mode := false
 
+## (0.3.88) True while the planner makes a fly-by plan (only the periapsis altitude of the pass is set, flyby_altitude_km): set by OrbitView.
+static var flyby_mode := false
+static var flyby_altitude_km := 1000.0
+
 const FRAMES := ["earth", "mars", "ceres", "sun", "moon"]   # the spaces the ship can start from
 const TARGETS := ["earth", "mars", "ceres", "moon"]         # the bodies it can be sent to
 const PLANETS := ["earth", "mars", "ceres"]   # (0.3.31) Ceres is planned like a planet: its sphere of influence is large enough (about 77000 km)
@@ -112,6 +116,14 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 		TransferSolver.aero_aim_rp = -1.0   # (an orbit change round the body the ship is at has no aerobraking in the new planner yet)
 	TransferSolver._log("in-flight plan to %s from the state in the space of %s at t=%.4f: r %.1f km, v %.5f km/s; target orbit rp %.1f km, ra %.1f km" % [
 			target_id, frame, t_burn, Trajectory._len(state["r"]), Trajectory._len(state["v"]), rp_t, ra_t])
+	if flyby_mode and kind == "here":
+		# (0.3.88) Fly-by planning: one burn that gives the course the wanted periapsis altitude.
+		var shown_flyby: Dictionary = GameState.target_orbits.get(target_id, default_target_orbit(target_id))
+		var flyby := OrbitSolver.flyby_plan_from_state(state, flyby_altitude_km, shown_flyby)
+		if not flyby.has("error"):
+			flyby["midflight"] = true
+			flyby["aero_skip"] = true
+		return flyby
 	if rescue_mode and kind == "here":
 		# (0.3.51) A ship in flight on an orbit that dips into the atmosphere (the capture orbit before the first apoapsis, for example): the rescue burn.
 		var shown_orbit: Dictionary = GameState.target_orbits.get(target_id, default_target_orbit(target_id))
@@ -917,6 +929,14 @@ static func parked_aero_possible(body_id: String, segment: Dictionary, target_or
 ## orbit change that waits for its burn (no "midflight"). Where the apoapsis is lowered in an atmosphere, the aerobraking variant of
 ## AeroBraking.orbit_aero_variant (a burn at the apoapsis that lowers the periapsis into the atmosphere) is added, as before.
 static func plan_parked_here(body_id: String, segment: Dictionary, t_start: float, target_orbit: Dictionary) -> Dictionary:
+	if flyby_mode:
+		# (0.3.88) Fly-by planning (also on an open course that is kept as an orbit leg).
+		var shown_flyby: Dictionary = GameState.target_orbits.get(body_id, default_target_orbit(body_id))
+		var flyby := OrbitSolver.flyby_plan(body_id, segment, t_start, flyby_altitude_km, shown_flyby)
+		if not flyby.has("error"):
+			flyby["midflight"] = false
+			flyby["aero_skip"] = true
+		return flyby
 	if rescue_mode:
 		# (0.3.50) A ship on a decaying orbit: one burn that lifts the periapsis out of the atmosphere (the orbit it leaves is free).
 		var shown: Dictionary = GameState.target_orbits.get(body_id, default_target_orbit(body_id))

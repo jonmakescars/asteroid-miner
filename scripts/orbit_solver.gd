@@ -764,6 +764,185 @@ static func rescue_plan_from_state(state: Dictionary, shown_orbit: Dictionary) -
 	return result
 
 
+# ---------------------------------------------------------------- (0.3.88) fly-by planning
+
+const FLYBY_MARGIN_KM := 5.0          # the lowest fly-by is this far above the top of the atmosphere (10 km above the surface of a body without one)
+const FLYBY_TIME_SAMPLES := 60        # burn times tried between now and the periapsis
+const FLYBY_REFINE_SAMPLES := 20
+const FLYBY_SPEED_SAMPLES := 240      # radial speeds after the burn tried at one burn time
+const FLYBY_MAX_DAYS := 40.0          # the burn is not planned further ahead than this
+
+
+## (0.3.88) The lowest altitude (km above the surface) a fly-by can be planned for.
+static func min_flyby_altitude_km(frame: String) -> float:
+	var top := atmosphere_top_radius(frame)
+	if top > 0.0:
+		return top - Trajectory.radius_of(frame) + FLYBY_MARGIN_KM
+	return 10.0
+
+
+## (0.3.88) Can a fly-by be planned from the state: the ship is in the space of a body (not the Sun) on an open course (a hyperbola), or on an orbit
+## whose periapsis is below the top of the atmosphere or the surface (a course that leads to a crash or a burn-up)?
+static func state_is_flyby_candidate(state: Dictionary) -> bool:
+	var frame := str(state["frame"])
+	if frame == "sun":
+		return false
+	var apsides := _apsides(state["r"], state["v"], Trajectory.gm_of(frame))
+	if apsides.is_empty():
+		return true
+	return float(apsides["rp"]) < maxf(atmosphere_top_radius(frame), Trajectory.radius_of(frame))
+
+
+## (0.3.88) Days from now until the ship passes the periapsis of the orbit through (r0, v0), or -1 on an open course when the periapsis is behind it
+## (the ship is moving away).
+static func _days_to_periapsis(r0: Array, v0: Array, mu: float) -> float:
+	var rn := Trajectory._len(r0)
+	var el := Trajectory.elements(r0, v0, mu)
+	var energy := float(el["energy"])
+	var h := float(el["h"])
+	var e := sqrt(maxf(0.0, 1.0 + 2.0 * energy * h * h / (mu * mu)))
+	var radial := Trajectory._dot(r0, v0)
+	if energy >= -1e-14:
+		if radial >= 0.0 or energy < 1e-14:
+			return -1.0
+		var a_open := mu / (2.0 * energy)
+		var f := acosh(maxf(1.0, (1.0 + rn / a_open) / maxf(e, 1.0 + 1e-12)))
+		var n_open := sqrt(mu / (a_open * a_open * a_open))
+		return (e * sinh(f) - f) / n_open / Trajectory.DAY_S
+	var a := -mu / (2.0 * energy)
+	var n := sqrt(mu / (a * a * a))
+	if e < 1e-9:
+		return 0.0
+	var ecc_anomaly := atan2(radial / (e * sqrt(mu * a)), (1.0 - rn / a) / e)
+	var m0 := fposmod(ecc_anomaly - e * sin(ecc_anomaly), TAU)
+	return fposmod(TAU - m0, TAU) / n / Trajectory.DAY_S
+
+
+## (0.3.88) The cheapest burn at the state (r, v_old) that gives the orbit a periapsis at the radius rp (the apoapsis, or the open course, is free). The
+## ship keeps its sense of rotation. The new speed has the radial part vr and the sideways part vt; a periapsis at rp needs
+## vt^2 (rn^2 - rp^2) = rp^2 vr^2 + 2 mu rp (1 - rp / rn), so one number (vr) is left to choose and the burn is the shortest of the curve. On an open
+## course (inbound_only) the new radial speed is inward: the periapsis is still ahead. Returns {"dv" (Array), "v_new", "score" (km/s)} or {}.
+static func flyby_burn(r: Array, v_old: Array, mu: float, rp: float, inbound_only: bool) -> Dictionary:
+	var rn := Trajectory._len(r)
+	if rp >= rn - 1e-6:
+		return {}
+	var r_hat := _scale(r, 1.0 / rn)
+	var h_old := float(r[0]) * float(v_old[1]) - float(r[1]) * float(v_old[0])
+	var way := 1.0 if h_old > 0.0 else -1.0
+	var t_hat := _scale(_rot90(r_hat), way)
+	var vr0 := Trajectory._dot(v_old, r_hat)
+	var vt0 := Trajectory._dot(v_old, t_hat)
+	var denominator := rn * rn - rp * rp
+	var k1 := rp * rp / denominator
+	var k2 := 2.0 * mu * rp * (1.0 - rp / rn) / denominator
+	var vmax := 3.0 * Trajectory._len(v_old) + sqrt(2.0 * mu / rn)
+	var lo := -vmax
+	var hi := 0.0 if inbound_only else vmax
+	var best_vr := 0.0
+	var best_cost := INF
+	for pass_index in 2:
+		var step := (hi - lo) / float(FLYBY_SPEED_SAMPLES)
+		for k in FLYBY_SPEED_SAMPLES + 1:
+			var vr := lo + step * float(k)
+			var vt := sqrt(k1 * vr * vr + k2)
+			var cost := sqrt((vr - vr0) * (vr - vr0) + (vt - vt0) * (vt - vt0))
+			if cost < best_cost:
+				best_cost = cost
+				best_vr = vr
+		var next_lo := maxf(lo, best_vr - step)
+		var next_hi := minf(hi, best_vr + step)
+		lo = next_lo
+		hi = next_hi
+	var vt_best := sqrt(k1 * best_vr * best_vr + k2)
+	var v_new := Trajectory._add(_scale(r_hat, best_vr), _scale(t_hat, vt_best))
+	return {"dv": Trajectory._sub(v_new, v_old), "v_new": v_new, "score": best_cost}
+
+
+## (0.3.88) The same from a leg of the ship (an orbit leg, also an open course): the state is worked out like rescue_plan does.
+static func flyby_plan(frame: String, segment: Dictionary, t_start: float, wanted_alt_km: float, shown_orbit: Dictionary) -> Dictionary:
+	var h := 1.0 / 65536.0
+	var a: Array = Kepler.position_xy(segment, t_start - h)
+	var b: Array = Kepler.position_xy(segment, t_start + h)
+	var k := 1.0 / (2.0 * h * Trajectory.DAY_S)
+	var state := {"frame": frame, "t": t_start, "r": Kepler.position_xy(segment, t_start),
+			"v": [(float(b[0]) - float(a[0])) * k, (float(b[1]) - float(a[1])) * k]}
+	return flyby_plan_from_state(state, wanted_alt_km, shown_orbit)
+
+
+## (0.3.88) Fly-by planning (Jon's idea of 8 December): one burn that gives the course the wanted periapsis altitude above the body the ship is
+## near, at the lowest cost, with no wanted apoapsis and no axis. The burn is a mix of prograde and radial burn like the rescue burn, tried at times
+## from now until the periapsis. The plan ends with the burn; the ship then flies on in free fall (GameState._finish_flyby_plan). state is
+## {"frame", "t", "r", "v"}; shown_orbit is the planner's target orbit, kept in the plan so that the orbit control does not change.
+static func flyby_plan_from_state(state: Dictionary, wanted_alt_km: float, shown_orbit: Dictionary) -> Dictionary:
+	var frame := str(state["frame"])
+	if frame == "sun":
+		return {"error": "A fly-by is planned round a planet or a moon, not in the space of the Sun."}
+	var body: Dictionary = GameState.bodies[frame]
+	var mu := Trajectory.gm_of(frame)
+	var radius := Trajectory.radius_of(frame)
+	var min_alt := min_flyby_altitude_km(frame)
+	if wanted_alt_km < min_alt - 1e-6:
+		return {"error": "The fly-by must stay at least %.0f %s above the surface of %s (above its atmosphere)." % [
+				UnitFormat.length(min_alt), UnitFormat.length_unit(), str(body["name"])]}
+	var rp := radius + wanted_alt_km
+	var t_start := float(state["t"])
+	var r0: Array = state["r"]
+	var v0: Array = state["v"]
+	if Trajectory._len(r0) < radius:
+		return {"error": "The ship is inside %s." % str(body["name"])}
+	var days := _days_to_periapsis(r0, v0, mu)
+	if days < 0.0:
+		return {"error": "The ship is moving away from %s: there is no fly-by ahead." % str(body["name"])}
+	var open_course := _apsides(r0, v0, mu).is_empty()
+	var el := Trajectory.elements(r0, v0, mu)
+	var old_dir := 1 if float(el["h"]) > 0.0 else -1
+	var top := atmosphere_top_radius(frame)
+	var t_to := t_start + minf(days * 0.98, FLYBY_MAX_DAYS)
+	var best := {}
+	var best_t := t_start
+	var best_cost := INF
+	var span_step := (t_to - t_start) / float(FLYBY_TIME_SAMPLES)
+	for pass_index in 2:
+		var from_t := t_start if pass_index == 0 else maxf(t_start, best_t - span_step)
+		var to_t := t_to if pass_index == 0 else minf(t_to, best_t + span_step)
+		var count := FLYBY_TIME_SAMPLES if pass_index == 0 else FLYBY_REFINE_SAMPLES
+		for i in count + 1:
+			var t := from_t + (to_t - from_t) * float(i) / float(maxi(count, 1))
+			var rv := Trajectory.propagate(r0, v0, mu, (t - t_start) * Trajectory.DAY_S)
+			if Trajectory._len(rv[0]) < maxf(radius, top) + 1.0 and t > t_start:
+				continue   # (the ship is in the atmosphere by then: the burn comes before)
+			var cand := flyby_burn(rv[0], rv[1], mu, rp, open_course)
+			if not cand.is_empty() and float(cand["score"]) < best_cost - 1e-9:
+				best_cost = float(cand["score"])
+				best = cand
+				best["r1"] = rv[0]
+				best["v1"] = rv[1]
+				best_t = t
+		if best.is_empty():
+			return {"error": "No burn was found that gives a fly-by at that altitude from here."}
+	var r1: Array = best["r1"]
+	var v1: Array = best["v1"]
+	var v_new: Array = best["v_new"]
+	var dv: Array = best["dv"]
+	var way: Dictionary = {"cost": best_cost, "kind": "one burn", "t1": best_t, "r1": r1, "v1": v1, "v1_after": v_new,
+			"how": "the cheapest mix of prograde and radial burn that gives the wanted periapsis"}
+	var orbit := {"rp_alt_km": wanted_alt_km, "ra_alt_km": wanted_alt_km, "offset_deg": rad_to_deg(periapsis_angle(r1, v_new, mu)), "dir": old_dir}
+	var result := _assemble(frame, mu, way, orbit, rp, rp, old_dir, old_dir, [], open_course)
+	result["offset_deg"] = float(result["capture_phase_deg"])
+	(result["target_orbit"] as Dictionary)["offset_deg"] = float(result["capture_phase_deg"])
+	result["flyby_plan"] = true
+	result["flyby_alt_km"] = wanted_alt_km
+	result["via_moon_orbit"] = shown_orbit   # (the orbit control keeps showing the player's orbit)
+	var r_hat := _scale(r1, 1.0 / Trajectory._len(r1))
+	var v_hat := _scale(v1, 1.0 / Trajectory._len(v1))
+	var along := Trajectory._dot(dv, v_hat)
+	var radial := Trajectory._dot(dv, r_hat)
+	result["burn_note"] = "Fly-by of %s: one burn in %s (%.0f m/s: %.0f m/s along the course, %.0f m/s radially %s); the ship then passes %.0f %s above the surface, and flies on from there." % [
+			str(body["name"]), _span_text(best_t - GameState.time_jd), Trajectory._len(dv) * 1000.0, along * 1000.0, absf(radial) * 1000.0,
+			"outward" if radial >= 0.0 else "inward", UnitFormat.length(wanted_alt_km), UnitFormat.length_unit()]
+	return result
+
+
 static func _end_time(c: Dictionary) -> float:
 	return float(c["t2"]) if str(c["kind"]) == "two burns" else float(c["t1"])
 

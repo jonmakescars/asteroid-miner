@@ -383,6 +383,8 @@ static func advance(delta: float) -> void:
 					message = "Fly-by of %s: the propellant was not enough for the capture burn, so the ship flies on around the Sun. Plan a course change to try again." % running["target_name"]
 				if aero.get("enabled", false):
 					message += " " + _take_planned_passes(running, time_jd, true)
+			elif bool(running.get("flyby_plan", false)):
+				_finish_flyby_plan(running)   # (0.3.88) the burn of a fly-by plan is done: the ship flies on in free fall
 			elif str(running.get("outcome", "ok")) != "ok":
 				# The planner only warned about this; now it happens. (Placeholder rules: the ship is wrecked.)
 				ship_health = 0.0
@@ -409,6 +411,18 @@ static func advance(delta: float) -> void:
 		_lose_ship(message, bool(tail.get("hit_burn", false)))
 		warp_index = 0
 	_update_facilities()
+
+
+## (0.3.88) The end of a fly-by plan (its one burn): the plan is over and the ship flies on from the state it has, pulled by the bodies it passes
+## (Trajectory.free_flight_legs, as after an abort), so that the pass at the wanted altitude is flown (and the atmosphere, if there is one).
+static func _finish_flyby_plan(running: Dictionary) -> void:
+	_burn_fuel_gradually(running, true)
+	var free_legs := Trajectory.free_flight_legs(time_jd, true)
+	message = "Fly-by burn done at %s. The ship flies on in free fall and passes %s at about %.0f %s above the surface." % [
+			str(running["target_name"]), str(running["target_name"]), UnitFormat.length(float(running.get("flyby_alt_km", 0.0))), UnitFormat.length_unit()]
+	if not free_legs.is_empty():
+		legs = legs.slice(0, leg_index_at(time_jd) + 1)
+		legs.append_array(free_legs)
 
 
 ## Alpha v0.2.17: the end of stage 1 of a route via a planet (for example Earth to Phobos, via Mars) launches stage 2, the plan
@@ -512,8 +526,11 @@ static func can_abort_mission() -> bool:
 		return false
 	for window: Dictionary in manoeuvre_windows():
 		if time_jd >= float(window["t0"]) - float(window["lead"]) and time_jd <= float(window["t1"]):
-			# (0.3.82) In a burn (or turning for it) the mission can be aborted too; in an aerobraking pass it cannot (yet)
-			return not bool(window.get("is_pass", false)) and window.has("leg") and not _abort_state_in_burn(window).is_empty()
+			# (0.3.82) In a burn (or turning for it) the mission can be aborted too. (0.3.88, Jon: it is easy to warp past the atmosphere in a low orbit)
+			# In an aerobraking pass (or turning for it) the abort works as between burns: the pass is flown, the plan is cancelled from its next burn.
+			if bool(window.get("is_pass", false)):
+				return _next_burn_start() > 0.0
+			return window.has("leg") and not _abort_state_in_burn(window).is_empty()
 	return _next_burn_start() > 0.0   # (with no burn left in the plan there is nothing to cancel)
 
 
