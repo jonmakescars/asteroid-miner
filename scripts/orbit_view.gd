@@ -167,6 +167,8 @@ var deploy_button: Button
 var buy_button: Button
 var shield_button: Button
 var aero_row: HFlowContainer
+var orbit_separator: HSeparator        # (0.3.93) a thin line between the aerobraking controls and the orbit controls
+var limits_separator: HSeparator      # (0.3.94) a thin line above the ship controls
 var limits_row: HFlowContainer         # (0.3.79) the two limits of the aerobraking planner: the shield and the health the passes leave
 var shield_limit_slider: HSlider
 var shield_limit_label: Label
@@ -308,7 +310,7 @@ func _build_ui() -> void:
 	tradeoff_row.add_child(tradeoff_label)
 	aero_row = bar.add_row()
 	aero_check = CheckButton.new()
-	aero_check.text = "Aerobrake"
+	aero_check.text = ""   # (0.3.93) the label "Aerobrake" is in the first row of the grid, the switch is under it
 	aero_check.toggled.connect(func(pressed: bool) -> void:
 		if syncing_aero:
 			return
@@ -352,13 +354,14 @@ func _build_ui() -> void:
 			_on_passes_changed())
 	aero_row.add_child(passes_edit)
 	altitude_label = Label.new()
-	altitude_label.text = "Periapsis altitude:"
+	altitude_label.text = "Altitude:"
 	aero_row.add_child(altitude_label)
 	altitude_minus = _add_button(aero_row, "-", func() -> void: _nudge_altitude(-0.1))
 	altitude_slider = HSlider.new()
 	altitude_slider.scrollable = false   # (0.3.71)
 	altitude_slider.step = 0.1
-	altitude_slider.custom_minimum_size = Vector2(220, 40)
+	altitude_slider.custom_minimum_size = Vector2(60, 40)
+	altitude_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	# The slider only covers a band around the current setting (see AeroBraking.BAND_KM); the number box
 	# takes any altitude. The aerobraking numbers are recalculated when the slider is released.
 	altitude_slider.drag_started.connect(func() -> void: altitude_dragging = true)
@@ -368,7 +371,7 @@ func _build_ui() -> void:
 	altitude_slider.value_changed.connect(func(value: float) -> void:
 		if syncing_aero:
 			return
-		altitude_label.text = "Periapsis altitude:"
+		altitude_label.text = "Altitude:"
 		if altitude_dragging:
 			altitude_spin.set_value_no_signal(value * UnitFormat.length_factor())
 		else:
@@ -379,32 +382,69 @@ func _build_ui() -> void:
 	altitude_spin.step = 0.1
 	altitude_spin.suffix = UnitFormat.length_unit()
 	altitude_spin.custom_minimum_size = Vector2(120, 40)
+	OrbitControl.hide_arrows(altitude_spin)   # (0.3.94)
 	altitude_spin.value_changed.connect(func(value: float) -> void:
 		if not syncing_aero:
 			_apply_aero(aero_check.button_pressed, _passes_value(), value / UnitFormat.length_factor(), true))
 	aero_row.add_child(altitude_spin)
 	aero_auto_button = _add_button(aero_row, "Auto", _on_aero_auto)
+	# (0.3.93, Jon) Four columns. Row 1: the labels. Row 2: the switch, the passes, the altitude (with - and +) and the Auto button. Row 3: the altitude slider.
+	var aero_title := Label.new()
+	aero_title.text = "Aerobrake"
+	for title: Label in [aero_title, passes_label, altitude_label]:
+		title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER   # (0.3.94) the switch is centred under its text
+	aero_check.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	var altitude_box := HBoxContainer.new()
+	altitude_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for part: Control in [aero_check, passes_label, passes_edit, altitude_label, altitude_minus, altitude_slider, altitude_plus, altitude_spin, aero_auto_button]:
+		aero_row.remove_child(part)
+	altitude_spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	altitude_spin.custom_minimum_size = Vector2(80, 40)
+	for part: Control in [altitude_minus, altitude_spin, altitude_plus]:
+		altitude_box.add_child(part)
+	var aero_grid := GridContainer.new()
+	aero_grid.columns = 4
+	aero_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	aero_grid.add_theme_constant_override("h_separation", 8)
+	aero_grid.add_theme_constant_override("v_separation", 2)
+	for part: Control in [aero_title, passes_label, altitude_label, Control.new(),
+			aero_check, passes_edit, altitude_box, aero_auto_button,
+			Control.new(), Control.new(), altitude_slider, Control.new()]:
+		aero_grid.add_child(part)
+	aero_row.add_child(aero_grid)
+	# (0.3.94, Jon) The ship controls (the limits the planner keeps for the heat shield and the health): always shown in the planner, in two columns,
+	# under the orbit controls. The title and the percentage are in the first row, the slider under them.
 	limits_row = bar.add_row()   # (0.3.79)
 	var shield_limit_title := Label.new()
 	shield_limit_title.text = "Keep shield:"
 	shield_limit_title.tooltip_text = "The planner leaves at least this share of the full heat shield capacity after the aerobraking passes."
-	limits_row.add_child(shield_limit_title)
 	shield_limit_slider = _make_limit_slider(AeroBraking.min_shield_after * 100.0, 0.0)
-	limits_row.add_child(shield_limit_slider)
 	shield_limit_label = Label.new()
-	limits_row.add_child(shield_limit_label)
-	var limit_gap := Control.new()
-	limit_gap.custom_minimum_size = Vector2(28, 0)
-	limits_row.add_child(limit_gap)
 	var health_limit_title := Label.new()
 	health_limit_title.text = "Keep health:"
 	health_limit_title.tooltip_text = "The least health the ship has after the passes. 100%: no damage is accepted. Lower: the planner may choose a plan that damages the ship, down to this health."
-	limits_row.add_child(health_limit_title)
 	health_limit_slider = _make_limit_slider(AeroBraking.min_health_after * 100.0, 1.0)
-	limits_row.add_child(health_limit_slider)
 	health_limit_label = Label.new()
-	limits_row.add_child(health_limit_label)
+	var shield_head := HBoxContainer.new()
+	shield_head.add_theme_constant_override("separation", 8)
+	shield_head.add_child(shield_limit_title)
+	shield_head.add_child(shield_limit_label)
+	var health_head := HBoxContainer.new()
+	health_head.add_theme_constant_override("separation", 8)
+	health_head.add_child(health_limit_title)
+	health_head.add_child(health_limit_label)
+	var limits_grid := GridContainer.new()
+	limits_grid.columns = 2
+	limits_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	limits_grid.add_theme_constant_override("h_separation", 16)
+	limits_grid.add_theme_constant_override("v_separation", 2)
+	for part: Control in [shield_head, health_head, shield_limit_slider, health_limit_slider]:
+		limits_grid.add_child(part)
+	limits_row.add_child(limits_grid)
 	_update_limit_labels()
+	orbit_separator = HSeparator.new()   # (0.3.93, Jon)
+	orbit_separator.visible = false
+	bar.box.add_child(orbit_separator)
 	orbit_row = bar.add_row()
 	orbit_title = Label.new()
 	orbit_title.text = "Target orbit:"
@@ -413,6 +453,11 @@ func _build_ui() -> void:
 	orbit_control = OrbitControl.new()
 	orbit_control.orbit_changed.connect(_on_target_orbit_changed)
 	orbit_row.add_child(orbit_control)
+	limits_separator = HSeparator.new()   # (0.3.94, Jon) under the orbit controls; the ship controls are under it
+	limits_separator.visible = false
+	bar.box.add_child(limits_separator)
+	bar.box.move_child(limits_separator, orbit_row.get_index() + 1)
+	bar.box.move_child(limits_row, limits_separator.get_index() + 1)
 	ops_row = bar.add_row()
 	refuel_button = _add_button(ops_row, "Refuel", _on_refuel)
 	buy_button = _add_button(ops_row, "Buy propellant", _on_buy)
@@ -1124,12 +1169,12 @@ func _sync_flyby_aero() -> void:
 	altitude_spin.min_value = 0.0
 	altitude_spin.max_value = (top - 1.0) * factor
 	altitude_spin.set_value_no_signal(clampf(rp, 0.0, top - 1.0) * factor)
-	# (0.3.92) The altitude slider and box are usable with Aerobrake off too: an altitude inside the atmosphere switches it on (the periapsis is the same setting).
-	altitude_slider.editable = true
-	altitude_spin.editable = true
-	altitude_minus.disabled = false
-	altitude_plus.disabled = false
-	altitude_label.modulate = Color(1, 1, 1, 1.0)
+	# (0.3.93, Jon) The altitude controls are greyed out while Aerobrake is off (switch it on first).
+	altitude_slider.editable = inside
+	altitude_spin.editable = inside
+	altitude_minus.disabled = not inside
+	altitude_plus.disabled = not inside
+	altitude_label.modulate = Color(1, 1, 1, 1.0) if inside else dim
 	syncing_aero = false
 
 
@@ -1637,7 +1682,8 @@ func _make_limit_slider(start: float, lowest: float) -> HSlider:
 	slider.max_value = 100.0
 	slider.step = 1.0
 	slider.value = start
-	slider.custom_minimum_size = Vector2(180, 40)
+	slider.custom_minimum_size = Vector2(60, 40)
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	slider.drag_started.connect(func() -> void: limits_dragging = true)
 	slider.drag_ended.connect(func(_changed: bool) -> void:
 		limits_dragging = false
@@ -2001,13 +2047,15 @@ func _update_ui() -> void:
 	# a control cancels the touch on it (the altitude slider let go after a moment, the keyboard of the altitude box closed, the Aerobrake box did not switch).
 	var flyby_aero: bool = flyby_on and bodies[_selected_target_id()].get("atmosphere") is Dictionary   # (0.3.90) the aerobraking altitude and the periapsis are one setting in a fly-by
 	aero_row.visible = aero_wanted or flyby_aero
-	limits_row.visible = aero_wanted and not flyby_aero   # (0.3.79)
+	limits_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not bool(plan["committed"])))   # (0.3.94, Jon) there whenever the planner is open (0.3.95: not when it is closed)
 	# (0.3.61) The slider row is there for every plan that is not launched; where there is no choice it is greyed out and locked, with the reason.
 	# (0.3.64) It is also there from the moment the planner opens, before the first route exists (greyed out: "Waiting for mission plan").
 	tradeoff_row.visible = planner_row.visible and ((plan.is_empty() and not route_draft.is_empty()) or (not plan.is_empty() and not bool(plan["committed"])))
 	if tradeoff_row.visible:
 		_sync_tradeoff()
 	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
+	orbit_separator.visible = aero_row.visible and orbit_row.visible
+	limits_separator.visible = limits_row.visible and (orbit_row.visible or aero_row.visible)
 	_update_rescue_lock()
 	shield_button.visible = at_yard and GameState.shield_used_mj_m2 > 0.0
 	shield_button.disabled = GameState.shield_replace_problem() != ""
@@ -2090,17 +2138,11 @@ func _update_rescue_lock() -> void:
 		passes_label.modulate = dim
 		altitude_label.modulate = dim
 		orbit_title.modulate = dim
-		limits_row.modulate = dim   # (0.3.79)
-		shield_limit_slider.editable = false
-		health_limit_slider.editable = false
 		orbit_control.set_locked(true)
 	if locked != rescue_locked:
 		rescue_locked = locked
 		if not locked:
 			orbit_title.modulate = Color(1, 1, 1, 1)
-			limits_row.modulate = Color(1, 1, 1, 1)   # (0.3.79)
-			shield_limit_slider.editable = true
-			health_limit_slider.editable = true
 			orbit_control.set_locked(false)
 			_sync_orbit_control()   # puts the aerobraking and orbit controls back as the plan or draft has them
 

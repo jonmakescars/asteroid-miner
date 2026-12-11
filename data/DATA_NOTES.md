@@ -1253,3 +1253,26 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - Time buttons stay in the top line for now (Jon).
 - Changed files: `scripts/orbit_view.gd`, `scripts/top_bar.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
 - Build label: "Alpha v0.3.92 Testing".
+
+## 0.3.93 - Controls in four columns; aerobraking altitude greyed out when off; separator line
+- Requests from Jon's 0.3.92 results: the aerobraking altitude slider and box are greyed out again while Aerobrake is off; the label is "Altitude:" (was "Periapsis altitude:"); a thin line between the aerobraking controls and the orbit controls; the controls side by side with the sliders under them.
+- Orbit controls (`OrbitControl`, now a 4-column `GridContainer`): labels, number boxes, sliders. Columns: Periapsis, Apoapsis, Axis offset, Direction. The CCW/CW switch is in the fourth column (text "CCW" / "CW", shortened so the four columns fit a portrait screen; tooltip has the full text).
+- Aerobraking row (`OrbitView`, a 4-column grid inside `aero_row`): "Aerobrake" with the switch under it, Passes, Altitude (box with - and +, slider under it), Auto.
+- `HSeparator` (`orbit_separator`) between the aerobraking rows and the orbit row, shown only when both are shown.
+- Changed files: `scripts/orbit_control.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.93 Testing".
+
+## 0.3.94 - Ship controls always shown; centred switches; no spin-box arrows; live slider values
+- Requests from Jon's 0.3.93 results (all five tests ok): the heat shield and health limit sliders are always shown in the mission planner (not only with aerobraking, also in a fly-by) and always usable (the rescue lock no longer greys them), in two columns under a second separator line below the orbit controls. A limit still re-plans only when the slider is let go (open, uncommitted plan); without a plan or with a committed plan it is only stored.
+- The Aerobrake switch is centred under its text (the titles of the aerobraking grid are centred); the same for the Direction switch.
+- No up/down arrows on the number boxes (`OrbitControl.hide_arrows`: an empty "updown" icon on the `SpinBox`). Used by the orbit controls and the aerobraking altitude box.
+- Live values: the periapsis, apoapsis and axis offset sliders now update their number boxes while dragged (the orbit changes on release). The aerobraking altitude, limit, ship design and settings sliders already did.
+- Changed files: `scripts/orbit_control.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.94 Testing".
+
+## 0.3.95 - Ship controls only with the planner open; spin-box arrows removed properly
+- Test of 0.3.94 (Jon, 11 December): tests 2, 3, 5 ok; Test 1: the shield/health sliders also showed with the planner closed; Test 4: the number boxes of the orbit controls and the aerobraking altitude still had up/down arrows.
+- The ship controls (and the separator above them) are shown only while the planner is open (a route draft or an uncommitted plan), as the orbit controls are.
+- `OrbitControl.hide_arrows`: Godot 4.4 and later draw separate up/down icons per state, so the 0.3.94 override of "updown" did nothing. All nine icons are emptied and `buttons_width`, `field_and_buttons_separation` and `buttons_vertical_separation` are 0.
+- Changed files: `scripts/orbit_control.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.95 Testing".
