@@ -580,9 +580,10 @@ static func segment_from_state(state: Dictionary) -> Dictionary:
 ## leg for each stretch in the space of one body. Returns [] when the old leg of the ship already is that course (it stays in
 ## the space it is in and meets no other body within FLIGHT_DAYS), so nothing needs to change. With force the legs are always made
 ## from the present state (0.3.36: an abort, where the old leg's course is bent into the capture and is not the course flown).
-static func free_flight_legs(jd: float, force: bool = false) -> Array:
+static func free_flight_legs(jd: float, force: bool = false, start_state: Dictionary = {}) -> Array:
 	var old_parent := str(GameState.legs[GameState.leg_index_at(jd)]["parent"])
-	var start := ship_state_shown(jd) if force else ship_state(jd)
+	# (0.3.82) start_state: the state of the ship in the middle of a burn that was aborted (GameState._abort_in_burn)
+	var start := start_state if not start_state.is_empty() else (ship_state_shown(jd) if force else ship_state(jd))
 	var job := _run_job(start, jd + FLIGHT_DAYS)
 	if job.segments.is_empty():
 		return []

@@ -238,7 +238,9 @@ func _build_ui() -> void:
 	skip_button = _add_button(row, "Skip to Departure & Launch", _on_skip)
 	abort_button = _add_button(row, "Abort launch", _on_abort)
 	keep_button = _add_button(row, "Keep current course", _on_keep_course)
-	abort_mission_button = _add_button(row, "Abort mission", func() -> void: abort_dialog.popup_centered(Vector2i(int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0)), 0)))
+	abort_mission_button = _add_button(row, "Abort mission", func() -> void:
+		abort_dialog.dialog_text = _abort_dialog_text()   # (0.3.82)
+		abort_dialog.popup_centered(Vector2i(int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0)), 0)))
 	abort_dialog = ConfirmationDialog.new()
 	abort_dialog.title = "Abort the mission?"
 	abort_dialog.dialog_text = "The ship flies the plan as planned (also the aerobraking passes) up to its next burn. That burn and the ones after it are cancelled and cost no propellant; from there the ship flies on in free fall. You can plan a new course afterwards."
@@ -1316,6 +1318,13 @@ func _on_abort() -> void:
 
 ## Aborts the running mission after its departure burn (0.2.24): the ship stays on its orbit or course. An open draft of a course
 ## change is dropped first.
+## (0.3.82) The text of the abort dialog: in a burn (or while turning for it) the abort acts at once.
+func _abort_dialog_text() -> String:
+	if not GameState._burn_window_now().is_empty():
+		return "The burn stops where it is (if the ship is only turning for it, nothing is burnt). The propellant used so far stays used; the rest of the plan is cancelled. The ship flies on in free fall from the state it has now. You can plan a new course afterwards."
+	return "The ship flies the plan as planned (also the aerobraking passes) up to its next burn. That burn and the ones after it are cancelled and cost no propellant; from there the ship flies on in free fall. You can plan a new course afterwards."
+
+
 func _do_abort_mission() -> void:
 	if not GameState.can_abort_mission():
 		return

@@ -1163,3 +1163,12 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - Cost: about 9 pass counts x (the altitude search + 7 samples) flights of the pass simulation plus the refinement, the same order as `suggest`.
 - Changed files: `scripts/aero_braking.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
 - Build label: "Alpha v0.3.81 Testing".
+
+## 0.3.82 - Abort during a burn
+- Design doc, abort part 2: the mission can now be aborted while a burn runs (before, the button was refused inside any burn window). The burn stops where it is, the propellant used so far stays used, and the ship flies on in free fall from the state it has at that moment.
+- `GameState.manoeuvre_windows` now carries the index of the burn leg (`"leg"`). New helpers `_burn_window_now` (the burn or turn window the ship is in; passes never), `_abort_state_in_burn` (the state in the burn from `_burn_state` with the share of the burn done; "turn" while the ship only turns for the burn; {} where the two orbits are round different bodies, then the abort stays refused) and `_abort_in_burn` (takes the burn fuel gradually up to now, the heat of the passes flown so far, flies on with `Trajectory.free_flight_legs`, cuts the legs at the burn leg, clears plan/saved plan/draft).
+- `can_abort_mission` allows the abort in a burn or turn window of a burn with a known state; an aerobraking pass (or a decay/fly-by window) still refuses it (a course change during a pass stays an open item). Outside windows nothing changed (the abort still waits for the next burn).
+- `Trajectory.free_flight_legs(jd, force, start_state)`: optional start state (the state in the burn).
+- `OrbitView`: the abort dialog text depends on the situation (`_abort_dialog_text`).
+- Changed files: `scripts/game_state.gd`, `scripts/trajectory.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.82 Testing".

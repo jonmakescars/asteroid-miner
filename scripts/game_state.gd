@@ -512,8 +512,70 @@ static func can_abort_mission() -> bool:
 		return false
 	for window: Dictionary in manoeuvre_windows():
 		if time_jd >= float(window["t0"]) - float(window["lead"]) and time_jd <= float(window["t1"]):
-			return false
+			# (0.3.82) In a burn (or turning for it) the mission can be aborted too; in an aerobraking pass it cannot (yet)
+			return not bool(window.get("is_pass", false)) and window.has("leg") and not _abort_state_in_burn(window).is_empty()
 	return _next_burn_start() > 0.0   # (with no burn left in the plan there is nothing to cancel)
+
+
+## (0.3.82) The burn (not a pass) the ship is turning for or flying now: its window, with the index of its leg; {} if there is none.
+static func _burn_window_now() -> Dictionary:
+	for window: Dictionary in manoeuvre_windows():
+		if bool(window.get("is_pass", false)) or not window.has("leg"):
+			continue
+		if time_jd >= float(window["t0"]) - float(window["lead"]) and time_jd <= float(window["t1"]):
+			return window
+	return {}
+
+
+## (0.3.82) The state the ship has in a burn now, for an abort: {"state", "w" (the share of the burn done), "turn"}; while the ship is still
+## turning for the burn nothing has been burnt ("turn": true, no state). {} where there is no real state of the burn (the two orbits of the burn
+## are round different bodies).
+static func _abort_state_in_burn(window: Dictionary) -> Dictionary:
+	var i := int(window["leg"])
+	var leg: Dictionary = legs[i]
+	var span := float(leg.get("morph_days", 0.0))
+	var t0 := float(leg["t_start"]) - 0.5 * span
+	if span <= 0.0:
+		return {}
+	if time_jd < t0:
+		return {"state": {}, "w": 0.0, "turn": true}
+	if i < 1:
+		return {}
+	var before: Dictionary = legs[i - 1]
+	if str(before["parent"]) != str(leg["parent"]):
+		return {}
+	var w := clampf((time_jd - t0) / span, 0.0, 1.0)
+	var state := _burn_state(before["segment"], leg["segment"], str(leg["parent"]), float(leg["t_start"]), time_jd, w)
+	if state.is_empty():
+		return {}
+	return {"state": state, "w": w, "turn": false}
+
+
+## (0.3.82) The mission is aborted in the middle of a burn (or while the ship turns for it): the burn stops where it is, the propellant used so far
+## stays used, the burn and everything after it are cancelled, and the ship flies on in free fall from the state it has now (Trajectory.free_flight_legs
+## from that state). The passes flown so far have taken their heat (as in _finish_abort).
+static func _abort_in_burn(running: Dictionary, window: Dictionary) -> void:
+	var info := _abort_state_in_burn(window)
+	if info.is_empty():
+		return
+	var index := int(window["leg"])
+	var burning := not bool(info["turn"])
+	_burn_fuel_gradually(running)   # (the share of the burns done up to now; the legs are still there)
+	var passes_text := _take_planned_passes(running, time_jd, false)
+	var free_legs := Trajectory.free_flight_legs(time_jd, true, info["state"] if burning else {})
+	plan = {}
+	saved_plan = {}
+	route_draft = {}
+	abort_pending_t = -1.0
+	legs = legs.slice(0, index)   # (the burn leg and the later legs of the plan are gone)
+	if not free_legs.is_empty():
+		legs.append_array(free_legs)
+	if burning:
+		message = "Mission aborted during the burn: it stopped where it was (%.0f%% of it was done; the propellant it used stays used). The ship flies on from the state it has now, pulled by the bodies it passes. Plan a new course when you want to." % (100.0 * float(info["w"]))
+	else:
+		message = "Mission aborted before the burn: the ship was only turning for it, so nothing was burnt. The ship flies on from its present state. Plan a new course when you want to."
+	if passes_text != "":
+		message += " " + passes_text
 
 
 ## (0.3.37) When the ship starts turning for the next BURN of the running plan (not an aerobraking pass; the invisible corrections
@@ -536,6 +598,10 @@ static func _next_burn_start() -> float:
 static func abort_mission() -> void:
 	var running := running_plan()
 	if running.is_empty():
+		return
+	var burn_window := _burn_window_now()
+	if not burn_window.is_empty():
+		_abort_in_burn(running, burn_window)   # (0.3.82) in the middle of a burn: it stops here
 		return
 	var burn_start := _next_burn_start()
 	if burn_start < 0.0:
@@ -1451,7 +1517,7 @@ static func manoeuvre_windows() -> Array:
 				# whole burn. It turns to that heading before the burn and back to its course after it.
 				var fixed_t0 := float(leg["t_start"]) - 0.5 * span
 				result.append({"t0": fixed_t0, "t1": fixed_t0 + span, "tail_first": previous > 0.5, "is_pass": false, "label": str(leg["label"]),
-						"from_retro": previous, "lead": turn, "fixed": true, "fixed_angle": _burn_heading(i)})
+						"from_retro": previous, "lead": turn, "fixed": true, "fixed_angle": _burn_heading(i), "leg": i})
 				continue
 			var tail_first := is_pass or not _burn_is_prograde(i)
 			var wanted := 1.0 if tail_first else 0.0
@@ -1459,7 +1525,7 @@ static func manoeuvre_windows() -> Array:
 			var t0 := float(leg["t_start"]) - 0.5 * span
 			result.append({"t0": t0, "t1": t0 + span, "tail_first": tail_first, "is_pass": is_pass, "label": str(leg["label"]),
 					"from_retro": previous, "lead": turn if wanted != previous else 0.0,
-					"after_retro": after, "t_mid": float(leg["t_start"])})
+					"after_retro": after, "t_mid": float(leg["t_start"]), "leg": i})
 			previous = after
 		previous = _decay_windows(leg, previous, turn, result)
 		if leg.has("flyby_t"):
