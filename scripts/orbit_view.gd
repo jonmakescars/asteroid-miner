@@ -273,10 +273,12 @@ func _build_ui() -> void:
 	rescue_row.add_child(rescue_check)
 	flyby_row = bar.add_row()
 	flyby_check = CheckButton.new()
-	flyby_check.text = "Fly-by: only set how close the ship passes (the periapsis and the direction)"
+	flyby_check.text = "Fly-By without capture burn"   # (0.3.92, Jon) short: a long text made the panel wider than a portrait screen
 	flyby_check.toggled.connect(func(pressed: bool) -> void:
 		if pressed:
 			rescue_check.set_pressed_no_signal(false)   # (one of the two at a time)
+		if not pressed:
+			_flyby_reset_periapsis()   # (0.3.91, Jon) back to the normal planner: a periapsis inside the atmosphere or the body is put back to the lowest safe one
 		orbit_control.set_flyby(pressed and _flyby_available())   # (0.3.90) the apoapsis is greyed out, the periapsis goes down to the centre of the body
 		_sync_aero()   # (0.3.90) the aerobraking controls show the periapsis as well
 		_on_calculate())   # (0.3.88) works the route out again, as a fly-by or as before
@@ -406,6 +408,7 @@ func _build_ui() -> void:
 	orbit_row = bar.add_row()
 	orbit_title = Label.new()
 	orbit_title.text = "Target orbit:"
+	orbit_title.visible = false   # (0.3.92, Jon) the text is not shown any more (the label stays for the dimming code)
 	orbit_row.add_child(orbit_title)
 	orbit_control = OrbitControl.new()
 	orbit_control.orbit_changed.connect(_on_target_orbit_changed)
@@ -1057,6 +1060,26 @@ func _flyby_set_altitude(alt_km: float) -> void:
 	_on_target_orbit_changed(alt_km, pair.y, orbit_control.offset_deg, orbit_control.direction)
 
 
+## (0.3.91) The lowest periapsis (km above the surface) of an orbit that does not decay: just above the atmosphere (as in _orbit_for_body), or 10 km without one.
+func _lowest_safe_periapsis_km(body_id: String) -> float:
+	var atmosphere = bodies[body_id].get("atmosphere")
+	if atmosphere is Dictionary:
+		return ceilf(AeroBraking.interface_altitude_km(atmosphere as Dictionary)) + 1.0
+	return 10.0
+
+
+## (0.3.91, Jon) When the fly-by box is unticked: a periapsis below the lowest safe one is raised to it (the ship has no use for a decaying orbit as a target).
+func _flyby_reset_periapsis() -> void:
+	if _plan_thread != null or (route_draft.is_empty() and plan.is_empty()):
+		return
+	var low := _lowest_safe_periapsis_km(_selected_target_id())
+	if _flyby_shown_rp() >= low:
+		return
+	var pair := OrbitControl.normalise(low, orbit_control.ra_alt, "rp")
+	orbit_control.set_orbit(low, pair.y, orbit_control.offset_deg, orbit_control.direction)
+	_on_target_orbit_changed(low, pair.y, orbit_control.offset_deg, orbit_control.direction)
+
+
 ## (0.3.90) The aerobraking box in a fly-by: on = a periapsis inside the atmosphere (a pass with drag, flown in free fall); off = above it.
 func _flyby_aero_toggled(pressed: bool) -> void:
 	var atmosphere = bodies[_selected_target_id()].get("atmosphere")
@@ -1064,9 +1087,8 @@ func _flyby_aero_toggled(pressed: bool) -> void:
 		_sync_aero()
 		return
 	var top := AeroBraking.interface_altitude_km(atmosphere)
-	var low := float(atmosphere["min_periapsis_altitude_km"])
 	if pressed:
-		_flyby_set_altitude(low + 0.5 * (top - 1.0 - low))
+		_flyby_set_altitude(clampf(altitude_slider.value, 0.0, top - 1.0))   # (0.3.91, Jon) the periapsis takes the altitude of the aerobraking slider (its top when the pass was above the atmosphere)
 	else:
 		_flyby_set_altitude(top + 20.0)
 
@@ -1102,11 +1124,12 @@ func _sync_flyby_aero() -> void:
 	altitude_spin.min_value = 0.0
 	altitude_spin.max_value = (top - 1.0) * factor
 	altitude_spin.set_value_no_signal(clampf(rp, 0.0, top - 1.0) * factor)
-	altitude_slider.editable = inside
-	altitude_spin.editable = inside
-	altitude_minus.disabled = not inside
-	altitude_plus.disabled = not inside
-	altitude_label.modulate = Color(1, 1, 1, 1.0 if inside else 0.4)
+	# (0.3.92) The altitude slider and box are usable with Aerobrake off too: an altitude inside the atmosphere switches it on (the periapsis is the same setting).
+	altitude_slider.editable = true
+	altitude_spin.editable = true
+	altitude_minus.disabled = false
+	altitude_plus.disabled = false
+	altitude_label.modulate = Color(1, 1, 1, 1.0)
 	syncing_aero = false
 
 
@@ -1966,18 +1989,19 @@ func _update_ui() -> void:
 	var frame_id := _frame_id()
 	planner_row.visible = GameState.planner_available(frame_id)
 	ops_row.visible = true
-	aero_row.visible = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
+	var aero_wanted: bool = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
 			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
-	limits_row.visible = aero_row.visible   # (0.3.79)
 	rescue_row.visible = planner_row.visible and _rescue_available()
 	flyby_row.visible = planner_row.visible and _flyby_available()   # (0.3.88)
 	if not flyby_row.visible and flyby_check.button_pressed:
 		flyby_check.set_pressed_no_signal(false)
 	var flyby_on := flyby_row.visible and flyby_check.button_pressed
 	orbit_control.set_flyby(flyby_on)   # (0.3.90) the apoapsis is greyed out, the periapsis may go to the centre of the body
-	if flyby_on and bodies[_selected_target_id()].get("atmosphere") is Dictionary:
-		aero_row.visible = true   # (0.3.90) the aerobraking altitude and the periapsis are one setting in a fly-by
-		limits_row.visible = false
+	# (0.3.92) The visibility of the two rows is worked out first and set once: 0.3.90 set it to false and then to true again on every refresh, and hiding
+	# a control cancels the touch on it (the altitude slider let go after a moment, the keyboard of the altitude box closed, the Aerobrake box did not switch).
+	var flyby_aero: bool = flyby_on and bodies[_selected_target_id()].get("atmosphere") is Dictionary   # (0.3.90) the aerobraking altitude and the periapsis are one setting in a fly-by
+	aero_row.visible = aero_wanted or flyby_aero
+	limits_row.visible = aero_wanted and not flyby_aero   # (0.3.79)
 	# (0.3.61) The slider row is there for every plan that is not launched; where there is no choice it is greyed out and locked, with the reason.
 	# (0.3.64) It is also there from the moment the planner opens, before the first route exists (greyed out: "Waiting for mission plan").
 	tradeoff_row.visible = planner_row.visible and ((plan.is_empty() and not route_draft.is_empty()) or (not plan.is_empty() and not bool(plan["committed"])))
@@ -2004,8 +2028,8 @@ func _tradeoff_reason() -> String:
 		return "no route"
 	if bool(plan.get("rescue", false)):
 		return "no choice for a rescue burn"
-	if bool(plan.get("flyby_plan", false)):
-		return "no choice for a fly-by"
+	if bool(plan.get("flyby_plan", false)) and not bool(plan.get("flyby_transfer", false)):
+		return "no choice for a fly-by"   # (0.3.91) a fly-by that is a transfer (Earth to Mars) has the choice of the launch window and the speed
 	if not plan.has("tradeoff"):
 		return "no choice for this route yet"
 	if ((plan["tradeoff"] as Dictionary).get("front", []) as Array).size() < 2:

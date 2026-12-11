@@ -146,11 +146,14 @@ func _fit_row() -> void:
 	var needed := left_group.get_combined_minimum_size().x + gap.custom_minimum_size.x \
 			+ right_group.get_combined_minimum_size().x + 2.0 * top_row.get_theme_constant("separation")
 	var wrapped := right_group.get_parent() == wrap_row
-	if needed <= box.size.x and wrapped:
+	# (0.3.92) The width that counts is the screen's: a wide row anywhere in the bar made the bar (and so the box) wider than a portrait screen, and the
+	# buttons were let stay in the first row and ran off the screen (Settings cut, Menu not seen).
+	var available := minf(box.size.x, get_viewport_rect().size.x)
+	if needed <= available and wrapped:
 		wrap_row.remove_child(right_group)
 		top_row.add_child(right_group)
 		wrap_row.visible = false
-	elif needed > box.size.x and not wrapped:
+	elif needed > available and not wrapped:
 		top_row.remove_child(right_group)
 		wrap_row.add_child(right_group)
 		wrap_row.visible = true

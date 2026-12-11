@@ -1234,3 +1234,22 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - Not changed: crash handling (a ship that hits the body in a fly-by plan is handled by the existing hit test of the free-flight legs).
 - Changed files: `scripts/orbit_solver.gd`, `scripts/flight_planner.gd`, `scripts/orbit_control.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
 - Build label: "Alpha v0.3.90 Testing".
+
+## 0.3.91 - Fly-by: slider, aerobrake switch, reset on untick; warp drops after a rescue burn
+- Test of 0.3.90 (Jon, 11 December): tests 1, 4 ok; Test 2/3: the fuel/time slider was greyed for a Mars fly-by and the Aerobrake box could not be switched on above the atmosphere; Test 5: the periapsis should be reset when the box is unticked; Test 6: the rescue burn is planned at the apoapsis now, but the warp kept dropping at the passes of the old decaying orbit (screenshot: "Warp stopped: aerobraking pass: Pass through the atmosphere of Earth", several orbits after the burn).
+- Slider: `OrbitView._tradeoff_reason` keeps "no choice for a fly-by" only for the one-burn fly-by near the body; a fly-by that is a transfer (`flyby_transfer`) has the tradeoff data of its transfer and the slider works (the route is calculated again with the slider position through `_make_plan`).
+- Aerobrake box in a fly-by: switching it on sets the periapsis to the altitude of the aerobraking slider (its top, `top - 1` km, when the pass was above the atmosphere); switching it off puts the periapsis 20 km above the atmosphere. Why the box went back off in 0.3.90 is not known; if it still does, note what the screen shows.
+- Unticking the fly-by box: `OrbitView._flyby_reset_periapsis`: a periapsis below the lowest safe one (just above the atmosphere as in `_orbit_for_body`, 10 km without an atmosphere) is raised to it, the apoapsis follows if needed, and the route is calculated again.
+- Warp drops: `GameState._decay_windows` made a window for every predicted pass of the decay of an orbit leg, also after the end of the leg (a rescue burn replaces the orbit by another one). `_decay_windows` now takes `until` (`_leg_end`: the start of the next leg's manoeuvre less the turn), and `_next_decay_entry` also stops at the end of the leg.
+- Changed files: `scripts/game_state.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.91 Testing".
+
+## 0.3.92 - Fly-by controls usable on the phone; short fly-by text; no "Target orbit:" text; bar width
+- Test of 0.3.91 (Jon, 11 December): tests 1, 3, 4, 5 ok; Test 2 (the Aerobrake box in a fly-by) did not switch on and did not move the periapsis. On the phone the aerobraking altitude box opened the keyboard for a moment only and the altitude slider let go after a fraction of a second (only with the fly-by ticked); the top line ran off a portrait screen (Settings cut, Menu not seen); the fly-by text was too long.
+- Cause of the touch problems (0.3.90 refresh in `OrbitView`): the aerobraking row was set to hidden (no aerobraking of its own in a fly-by plan) and then to visible again on every refresh, and the limits row the same. Hiding a control cancels the touch on it (a press that is not released yet, a drag, the focus of a text box). Now the visibility of both rows is worked out first (`aero_wanted`, `flyby_aero`) and set once.
+- The aerobraking altitude slider, box and +/- are always usable in a fly-by (0.3.91 locked them while the periapsis was above the atmosphere): an altitude inside the atmosphere switches Aerobrake on, as the periapsis box does.
+- Fly-by box text: "Fly-By without capture burn". The "Target orbit:" label above the orbit control is hidden (kept in the code for the dimming).
+- Bar width (`TopBar._fit_row`): the decision to move the screen buttons to a line of their own used the width of the bar, which a wide row anywhere (the long fly-by text) made wider than a portrait screen, so the buttons stayed in the first row and ran off the screen. It now uses the smaller of that width and the width of the screen.
+- Time buttons stay in the top line for now (Jon).
+- Changed files: `scripts/orbit_view.gd`, `scripts/top_bar.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.92 Testing".

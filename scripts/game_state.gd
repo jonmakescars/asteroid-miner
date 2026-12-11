@@ -818,8 +818,11 @@ static func _next_decay_entry(until_jd: float) -> float:
 		_ensure_decay(leg)
 		var decay: Dictionary = leg["decay"]
 		var steps: Array = decay["steps"]
+		var leg_end := _leg_end(leg_index_at(until_jd), half_turn_days())   # (0.3.91) passes after the end of the leg (a rescue burn) do not happen
 		for i in range(int(decay["next"]), steps.size()):
 			var entry := float(steps[i]["t_entry"])
+			if entry >= leg_end:
+				break
 			if entry > time_jd:
 				best = entry
 				break
@@ -884,7 +887,7 @@ static func _decay_orbit() -> void:
 ## (0.3.75) The windows of the passes of a decaying orbit (Jon, 0.3.73 Test 3: one case where the ship did not turn its heat shield forward): the ship keeps the
 ## shield forward through the passes of a group and until the next window. Only legs whose decay is made already are looked at (the leg the ship is on, and those
 ## it was on). Adds the windows to result and returns the attitude (0 nose first, 1 tail first) after them.
-static func _decay_windows(leg: Dictionary, previous: float, turn: float, result: Array) -> float:
+static func _decay_windows(leg: Dictionary, previous: float, turn: float, result: Array, until := INF) -> float:
 	if str(leg["kind"]) != "orbit" or not leg.has("decay"):
 		return previous
 	var attitude := previous
@@ -892,6 +895,8 @@ static func _decay_windows(leg: Dictionary, previous: float, turn: float, result
 		var step_span := float(step.get("span", 0.0))
 		if step_span <= 0.0:
 			continue
+		if float(step["t_entry"]) >= until:
+			break   # (0.3.91, Jon, 0.3.90 Test 6) the leg ends before this pass (a rescue burn): the orbit after it is another one, the pass never happens
 		result.append({"t0": float(step["t_entry"]), "t1": float(step["t"]) + 0.5 * step_span, "tail_first": true, "is_pass": true,
 				"label": "Pass through the atmosphere of %s" % str(bodies[str(leg["parent"])]["name"]),
 				"from_retro": attitude, "lead": turn if attitude != 1.0 else 0.0})
@@ -1541,6 +1546,14 @@ static func _burn_heading(i: int) -> float:
 	return angle
 
 
+## (0.3.91) The time an orbit leg ends for the windows of its decay: the start of the next leg's manoeuvre (half its morph time before it), or without end.
+static func _leg_end(i: int, turn: float) -> float:
+	if i + 1 >= legs.size():
+		return INF
+	var next: Dictionary = legs[i + 1]
+	return float(next["t_start"]) - 0.5 * float(next.get("morph_days", 0.0)) - turn
+
+
 ## The burns and aerobraking passes of the ship in time order, with the attitude each one needs and when the
 ## ship has to start turning for it: {t0, t1, tail_first, is_pass, from_retro (the attitude before: 0 nose first,
 ## 1 tail first), lead (days the turn takes: 0 if the ship already points the right way)}. The ship keeps the
@@ -1548,7 +1561,7 @@ static func _burn_heading(i: int) -> float:
 static func manoeuvre_windows() -> Array:
 	var result: Array = []
 	var turn := half_turn_days()
-	var previous := _decay_windows(legs[0], 0.0, turn, result)   # (0.3.75) a parked orbit that decays is the first leg
+	var previous := _decay_windows(legs[0], 0.0, turn, result, _leg_end(0, turn))   # (0.3.75) a parked orbit that decays is the first leg
 	for i in range(1, legs.size()):
 		var leg: Dictionary = legs[i]
 		var span := float(leg.get("morph_days", 0.0))
@@ -1569,7 +1582,7 @@ static func manoeuvre_windows() -> Array:
 					"from_retro": previous, "lead": turn if wanted != previous else 0.0,
 					"after_retro": after, "t_mid": float(leg["t_start"]), "leg": i})
 			previous = after
-		previous = _decay_windows(leg, previous, turn, result)
+		previous = _decay_windows(leg, previous, turn, result, _leg_end(i, turn))
 		if leg.has("flyby_t"):
 			var fly_span := float(leg["flyby_days"])
 			var fly_t0 := float(leg["flyby_t"]) - 0.5 * fly_span
