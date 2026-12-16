@@ -816,6 +816,14 @@ static func state_is_flyby_candidate(state: Dictionary) -> bool:
 	return float(apsides["rp"]) < maxf(atmosphere_top_radius(frame), Trajectory.radius_of(frame))
 
 
+## (0.3.99) The same for a state ({"frame", "r", "v"}): -1 where the periapsis is behind the ship or the state is not in the space of a body.
+static func days_to_periapsis(state: Dictionary) -> float:
+	var frame := str(state["frame"])
+	if frame == "sun" or not GameState.bodies.has(frame):
+		return -1.0
+	return _days_to_periapsis(state["r"], state["v"], Trajectory.gm_of(frame))
+
+
 ## (0.3.88) Days from now until the ship passes the periapsis of the orbit through (r0, v0), or -1 on an open course when the periapsis is behind it
 ## (the ship is moving away).
 static func _days_to_periapsis(r0: Array, v0: Array, mu: float) -> float:

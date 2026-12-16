@@ -538,10 +538,17 @@ static func _finish_solve(tag: String, flights: int, steps: int, jac: Array, hin
 
 ## Stage 2: the burn vector such that the periapsis at the target is rp_t, at the time it has with the first guess. Returns
 ## {"dv", "info"} or {}.
+## (0.3.100, Jon: CW still showed a CCW approach from the Moon to Earth) The side the arrival course must pass the target body on: +1 counter-clockwise, -1 clockwise,
+## 0 no condition. With a side, `_newton` aims the SIGNED periapsis (the sign of the angular momentum at the periapsis times its radius), so a course on the
+## wrong side is a large miss that the solver has to cure; before only the radius of the periapsis was held, which both sides satisfy.
+static var aim_sense := 0.0
+
+
 static func _newton(burn_state: Dictionary, dv0: Array, target: String, rp_t: float, end_jd: float) -> Dictionary:
 	# (0.3.8) The first flight goes to end_jd (the planned arrival plus a margin); after it the flights end one day after the
 	# periapsis it showed (PERI_MARGIN_DAYS), or at end_jd again if a trial flight does not reach its periapsis by then.
 	var ref := {"t": NAN, "end": end_jd}
+	var sense := aim_sense
 	var measure := func(x: Array) -> Array:
 		var m := _measure(burn_state, x, target, float(ref["end"]))
 		if m.is_empty() and float(ref["end"]) < end_jd:
@@ -551,11 +558,14 @@ static func _newton(burn_state: Dictionary, dv0: Array, target: String, rp_t: fl
 		if is_nan(float(ref["t"])):
 			ref["t"] = float(m["t"])
 			ref["end"] = minf(end_jd, float(m["t"]) + PERI_MARGIN_DAYS)
-		return [float(m["rp"]) - rp_t, TIME_WEIGHT_KM_S * (float(m["t"]) - float(ref["t"])) * DAY_S]
+		var rp_miss := float(m["rp"]) - rp_t
+		if sense != 0.0:
+			rp_miss = (1.0 if _cross(m["r"], m["v"]) > 0.0 else -1.0) * float(m["rp"]) - sense * rp_t
+		return [rp_miss, TIME_WEIGHT_KM_S * (float(m["t"]) - float(ref["t"])) * DAY_S]
 	var accept := ACCEPT_FRACTION * rp_t
 	# (0.3.76) Without aerobraking (where the altitude of the pass matters) the periapsis only has to be within 0.02% of the wanted one, at most 1 km.
 	var tolerance := NEWTON_TOLERANCE_KM if aero_aim_rp > 0.0 else clampf(0.0002 * rp_t, NEWTON_TOLERANCE_KM, NEWTON_TOLERANCE_LOOSE_KM)
-	var hint_key := "%s>%s|%s" % [str(burn_state["frame"]), target, "aero" if aero_aim_rp > 0.0 else "plain"]
+	var hint_key := "%s>%s|%s|%d" % [str(burn_state["frame"]), target, "aero" if aero_aim_rp > 0.0 else "plain", int(sense)]
 	var x := _solve2(measure, dv0, tolerance, NEWTON_ITERATIONS, 1.0e-9, true, "stage 2", NEWTON_DIFF_KMS, accept, hint_key)
 	if x.is_empty():
 		_log("stage 2 with the old Jacobian failed, trying plain Newton")
@@ -566,6 +576,9 @@ static func _newton(burn_state: Dictionary, dv0: Array, target: String, rp_t: fl
 	if info.is_empty():
 		info = _measure(burn_state, x, target, end_jd)
 	if info.is_empty():
+		return {}
+	if sense != 0.0 and (1.0 if _cross(info["r"], info["v"]) > 0.0 else -1.0) != sense:
+		_log("stage 2 ended on the wrong side of %s: not used" % target)
 		return {}
 	return {"dv": x, "info": info}
 
@@ -1149,7 +1162,9 @@ static func _plan_inner(origin_id: String, orbit_segment: Dictionary, target_id:
 		correction = sib["correction"]
 	else:
 		_deadline_ms = 0
+		aim_sense = sgn if up else 0.0   # (0.3.100) from the Moon to Earth the course must pass Earth on the side of the wanted orbit
 		solved = _newton(burn_state, dv_guess, target_id, rp_t, end_jd)
+		aim_sense = 0.0
 		_log("stage 2 %s" % ("failed" if solved.is_empty() else "done"))
 	if solved.is_empty() and not warm.is_empty():
 		return _plan_again_cold(origin_id, orbit_segment, target_id, t_start, orbit, rp_t, ra_t)
@@ -1299,6 +1314,10 @@ static func _assemble(ctx: Dictionary, burn_state: Dictionary, solved: Dictionar
 		dv_capture = Trajectory._len(capture["dv"])
 		final_segment = Trajectory.segment_from_state({"frame": target_id, "t": t_capture, "r": r_p, "v": capture["v_new"]})
 	var energy := float(Trajectory.elements(r_p, v_p, mu_t)["energy"])
+	# (0.3.99) For the question of the direction switch (CW on a plan from the Moon to Earth showed the same route): the side the arrival passes the body on.
+	_log("arrival at %s: the course passes it %s, the wanted orbit is %s%s" % [str(bodies[target_id]["name"]),
+			"counter-clockwise" if _cross(r_p, v_p) > 0.0 else "clockwise", "counter-clockwise" if sgn > 0.0 else "clockwise",
+			" (aerobraking passes)" if aero_pass else ""])
 	var burn_text := "Transfer: departure burn %s, arrival (%s at %s) %s, flight %s." % [
 			GameState.date_text(t_burn), "capture at the apoapsis of the orbit" if apo_capture else "periapsis", str(bodies[target_id]["name"]),
 			GameState.date_text(t_capture), OrbitSolver._span_text(t_capture - t_burn)]

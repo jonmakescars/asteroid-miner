@@ -105,6 +105,7 @@ func _build_ui() -> void:
 	scroll.set_anchors_preset(Control.PRESET_FULL_RECT)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	add_child(scroll)
+	TouchScroll.attach(scroll)   # (0.3.103) a finger that starts on a slider or a box scrolls the screen
 	var margin := MarginContainer.new()
 	margin_box = margin
 	margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL

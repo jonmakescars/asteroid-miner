@@ -11,6 +11,7 @@ const DEFAULTS := {
 	"milkyway_brightness": 1.0,   # the star background itself comes in step 12d
 	"star_brightness": 1.0,
 	"parallax_strength": 0.5,
+	"scroll_sensitivity": 0.35,    # vertical scrolling sensitivity (0.3.104): a drag counts as vertical when its horizontal share is at most this (0.35 = 65 % vertical / 35 % horizontal)
 	"pan_parallax": 1.0,           # how much the sky follows the dragging of the map (on top of the parallax strength)
 	"milkyway_black_level": 0.20,  # brightness of the Milky Way image that counts as black (cuts the grey haze)
 	"text_scale": 1.0,        # menu and panel text

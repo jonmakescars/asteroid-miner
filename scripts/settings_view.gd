@@ -36,6 +36,7 @@ func _ready() -> void:
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	column.add_child(scroll)
+	TouchScroll.attach(scroll)   # (0.3.103)
 	var rows := VBoxContainer.new()
 	rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	rows.add_theme_constant_override("separation", 14)
@@ -50,6 +51,9 @@ func _ready() -> void:
 			"How far the stars follow the movement of the map and slightly its zoom. 0 keeps the background fixed.")
 	_add_slider(rows, "pan_parallax", "Background movement when panning", 0.0, 1.0, 0.05,
 			"How much the sky follows dragging the map. It also depends on the zoom: none when zoomed out as far as the view of the body goes, full when zoomed in as far as possible. 0 = never.")
+	_add_section(rows, "Touch")
+	_add_slider(rows, "scroll_sensitivity", "Vertical scrolling sensitivity", 0.1, 0.9, 0.05,
+			"When a finger starts on a slider or a text box and drags, this decides if the screen scrolls or the slider moves. The value is the largest share of sideways movement that still counts as scrolling: 0.35 = 65 % vertical and 35 % horizontal. Higher scrolls more easily (0.9 is the most), lower needs a straighter up or down drag (0.1: 90 % vertical).")
 	_add_section(rows, "Text size")
 	_add_slider(rows, "text_scale", "Menu and panel text", 0.7, 2.0, 0.05,
 			"The menus, the panels and the ship design screen; this screen follows at once.")

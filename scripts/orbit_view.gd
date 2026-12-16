@@ -168,6 +168,8 @@ var buy_button: Button
 var shield_button: Button
 var aero_row: HFlowContainer
 var orbit_separator: HSeparator        # (0.3.93) a thin line between the aerobraking controls and the orbit controls
+var planner_top_separator: HSeparator   # (0.3.96) a thin line above the planner items
+var planner_end_separator: HSeparator   # (0.3.96) and one under them
 var limits_separator: HSeparator      # (0.3.94) a thin line above the ship controls
 var limits_row: HFlowContainer         # (0.3.79) the two limits of the aerobraking planner: the shield and the health the passes leave
 var shield_limit_slider: HSlider
@@ -184,6 +186,7 @@ var tradeoff_row: HFlowContainer   # (0.3.58) the slider between the least fuel 
 var tradeoff_slider: HSlider
 var tradeoff_label: Label
 var tradeoff_dragging := false
+var tradeoff_committed := -1.0   # (0.3.103) the position of the time-vs-fuel slider that the route on screen was calculated for
 var _slider_recalc := false   # (0.3.61) the calculation was asked for by the slider
 var plan_slider := -1.0            # the position the player set (0 least fuel, 1 least time), -1: the planner starts at the knee of the curve
 var aero_check: CheckButton
@@ -195,6 +198,7 @@ var altitude_spin: SpinBox
 var altitude_minus: Button
 var altitude_plus: Button
 var altitude_dragging := false
+var altitude_committed := -1.0   # (0.3.103) the aerobraking altitude that the plan on screen has (km)
 var orbit_row: HFlowContainer
 var orbit_control: OrbitControl
 var orbit_title: Label
@@ -298,6 +302,8 @@ func _build_ui() -> void:
 	tradeoff_slider.drag_started.connect(func() -> void: tradeoff_dragging = true)
 	tradeoff_slider.drag_ended.connect(func(_changed: bool) -> void:
 		tradeoff_dragging = false
+		if absf(tradeoff_slider.value - tradeoff_committed) < 0.0005:
+			return   # (0.3.103) let go where it was (a scroll that began on the slider, or a touch that moved nothing): no new calculation
 		_on_tradeoff_released())   # (0.3.58) the route is worked out again with the exchange rate of the new position
 	tradeoff_row.add_child(tradeoff_slider)
 	var time_end := Label.new()
@@ -367,6 +373,9 @@ func _build_ui() -> void:
 	altitude_slider.drag_started.connect(func() -> void: altitude_dragging = true)
 	altitude_slider.drag_ended.connect(func(_changed: bool) -> void:
 		altitude_dragging = false
+		if absf(altitude_slider.value - altitude_committed) < 0.05:
+			return   # (0.3.103) the altitude did not change: nothing to calculate
+		altitude_committed = altitude_slider.value
 		_apply_aero(aero_check.button_pressed, _passes_value(), altitude_slider.value))
 	altitude_slider.value_changed.connect(func(value: float) -> void:
 		if syncing_aero:
@@ -458,6 +467,15 @@ func _build_ui() -> void:
 	bar.box.add_child(limits_separator)
 	bar.box.move_child(limits_separator, orbit_row.get_index() + 1)
 	bar.box.move_child(limits_row, limits_separator.get_index() + 1)
+	# (0.3.96, Jon) a line above and under the planner items, so it is clear where the menu starts and ends
+	planner_top_separator = HSeparator.new()
+	planner_top_separator.visible = false
+	bar.box.add_child(planner_top_separator)
+	bar.box.move_child(planner_top_separator, aero_row.get_index())
+	planner_end_separator = HSeparator.new()
+	planner_end_separator.visible = false
+	bar.box.add_child(planner_end_separator)
+	bar.box.move_child(planner_end_separator, limits_row.get_index() + 1)
 	ops_row = bar.add_row()
 	refuel_button = _add_button(ops_row, "Refuel", _on_refuel)
 	buy_button = _add_button(ops_row, "Buy propellant", _on_buy)
@@ -915,15 +933,32 @@ func _on_target_changed() -> void:
 
 ## (0.3.18) The target orbit of the planner while the route is not calculated: the orbit chosen for this destination (or the default one;
 ## when the destination is the body the ship is at, the orbit the ship is on now), with the altitudes put in order.
+## (0.3.107) The orbit the ship is on round the body target_id (an orbit segment of that body's frame), or {} when it is not on a closed orbit round it:
+## parked there, or in flight on a closed orbit in its space (after an abort, after an aerobraking capture, on the capture orbit before the first apoapsis).
+func _present_orbit_segment(target_id: String) -> Dictionary:
+	var parked := GameState.parked_leg()
+	if not parked.is_empty():
+		return parked["segment"] if str(parked["parent"]) == target_id else {}
+	var state := Trajectory.ship_state(GameState.plan_base_jd(time_jd))   # (0.3.109) during an aerobraking pass: the orbit after the pass
+	if str(state["frame"]) != target_id:
+		return {}
+	var flown := Trajectory.segment_from_state(state)
+	return flown if float(flown["eccentricity"]) < 0.999 else {}
+
+
 func _draft_orbit(target_id: String) -> Dictionary:
 	var orbit := FlightPlanner.default_target_orbit(target_id)
-	var parked := GameState.parked_leg()
-	if not parked.is_empty() and str(parked["parent"]) == target_id:
-		var segment: Dictionary = parked["segment"]
+	var segment := _present_orbit_segment(target_id)
+	if not segment.is_empty():
 		var a := float(segment["semi_major_axis_km"])
 		var e := float(segment["eccentricity"])
 		var radius := float(bodies[target_id]["radius_km"])
-		orbit = {"rp_alt_km": a * (1.0 - e) - radius, "ra_alt_km": a * (1.0 + e) - radius, "offset_deg": 0.0, "dir": Kepler.direction(segment)}
+		# (0.3.106) The axis offset is the one of the present orbit (the longitude of its periapsis), so that changing only one apsis keeps the orientation.
+		var axis := 0.0
+		if e > 0.0001:
+			axis = wrapf(float(segment["longitude_of_ascending_node_deg"]) + float(segment["argument_of_periapsis_deg"]), -180.0, 180.0)
+		var low_limit := OrbitControl.MIN_FRACTION * radius   # (an orbit that dips below the surface starts at the lowest periapsis the control accepts)
+		orbit = {"rp_alt_km": maxf(a * (1.0 - e) - radius, low_limit), "ra_alt_km": a * (1.0 + e) - radius, "offset_deg": axis, "dir": Kepler.direction(segment)}
 	orbit.merge(GameState.target_orbits.get(target_id, {}), true)
 	orbit["dir"] = -1 if int(orbit.get("dir", 1)) < 0 else 1
 	var pair := OrbitControl.normalise(float(orbit["rp_alt_km"]), float(orbit["ra_alt_km"]), "rp")
@@ -982,17 +1017,28 @@ func _plan_with_delay(make_plan: Callable, rough_dv_kms: float = -1.0) -> Dictio
 	var delay := MIN_LAUNCH_DELAY_DAYS + turn
 	if rough_dv_kms >= 0.0:
 		delay += GameState.burn_days(rough_dv_kms)
-	var result: Dictionary = make_plan.call(time_jd + delay, -1.0, false)
+	# (0.3.109) Before and during an aerobraking pass the new course starts after the pass (the ship runs on rails: its state after the pass is known),
+	# so the maneuver can be set up beforehand and the time can be warped through the pass.
+	var base := _plan_base(delay)
+	var result: Dictionary = make_plan.call(base + delay, -1.0, false)
 	for _attempt in 2:
 		if result.has("error"):
 			break
 		var burn := GameState.burn_days(float(result.get("dv_departure", 0.0)))
 		var needed := MIN_LAUNCH_DELAY_DAYS + turn + 0.5 * burn
-		if float(result["t_dep"]) >= time_jd + needed - LAUNCH_DELAY_TOLERANCE_DAYS:
+		base = _plan_base(needed)
+		if float(result["t_dep"]) >= base + needed - LAUNCH_DELAY_TOLERANCE_DAYS:
 			break
 		delay = needed
-		result = make_plan.call(time_jd + delay, -1.0, false)
+		result = make_plan.call(base + delay, -1.0, false)
 	return result
+
+
+## (0.3.109) The time the first burn is counted from: now, or the end of an aerobraking pass that the ship is in or that the first burn would fall into.
+func _plan_base(delay: float) -> float:
+	var base := GameState.plan_base_jd(time_jd)
+	var start := GameState.plan_base_jd(base + delay)
+	return base if start == base + delay else start
 
 
 
@@ -1021,6 +1067,8 @@ func _open_route_draft() -> void:
 	# A new orbit around the body the ship is at starts from the current orbit, not from an earlier choice.
 	if not parked.is_empty() and target_id == str(parked["parent"]):
 		GameState.target_orbits.erase(target_id)
+	elif parked.is_empty() and not _present_orbit_segment(target_id).is_empty():
+		GameState.target_orbits.erase(target_id)   # (0.3.107) in flight on an orbit round the body: the same (the draft starts from the present orbit)
 	# Between the burns of a running plan the plan and its later legs stay while the planner is open (B-055); in flight (a course change)
 	# the plan the ship is following stays saved until the new one is launched.
 	if not plan.is_empty() and plan["committed"] and GameState.saved_plan.is_empty():
@@ -1045,8 +1093,10 @@ func _calculate_on_open() -> void:
 	if route_draft.is_empty() or _plan_thread != null:
 		return
 	var target_id := str(route_draft["target_id"])
-	if target_id == GameState.ship_body() or target_id == GameState.ship_frame():
+	if (target_id == GameState.ship_body() or target_id == GameState.ship_frame()) and not GameState.ship_in_transit():
 		return
+	if not _present_orbit_segment(target_id).is_empty():
+		return   # (0.3.108) in flight on a closed orbit round the body the draft starts as the present orbit too (as for a parked ship): not calculated at once
 	_on_calculate()
 
 
@@ -1073,6 +1123,12 @@ func _flyby_available() -> bool:
 		return false
 	var state := Trajectory.ship_state(time_jd)
 	if target_id != str(state["frame"]):
+		return true
+	# (0.3.99, Jon) A ship in flight (after a launch and an abort, for example) that is still moving in towards the body can always be given a fly-by
+	# (a burn that sets the periapsis); before only an open course or a periapsis inside the atmosphere counted.
+	if OrbitSolver.days_to_periapsis(state) < 0.0:
+		return false   # (0.3.100) the ship is moving away from the body (an escape): there is no pass ahead
+	if GameState.ship_in_transit():
 		return true
 	return OrbitSolver.state_is_flyby_candidate(state)
 
@@ -1166,6 +1222,7 @@ func _sync_flyby_aero() -> void:
 	altitude_slider.min_value = 0.0
 	altitude_slider.max_value = top - 1.0
 	altitude_slider.set_value_no_signal(clampf(rp, 0.0, top - 1.0))
+	altitude_committed = altitude_slider.value
 	altitude_spin.min_value = 0.0
 	altitude_spin.max_value = (top - 1.0) * factor
 	altitude_spin.set_value_no_signal(clampf(rp, 0.0, top - 1.0) * factor)
@@ -1189,7 +1246,7 @@ func _open_course_blocks(target_id: String) -> bool:
 ## (0.3.19) True when the course change to this destination is planned by FlightPlanner (from the state of the ship in flight).
 func _flight_planner_ok(target_id: String) -> bool:
 	return GameState.ship_in_transit() and target_id != "" \
-			and FlightPlanner.handles(target_id, time_jd + MIN_LAUNCH_DELAY_DAYS)
+			and FlightPlanner.handles(target_id, GameState.plan_base_jd(time_jd) + MIN_LAUNCH_DELAY_DAYS)
 
 
 ## (0.3.18) "Calculate Route": works out the launch window and the burns for the target orbit that is set.
@@ -1273,7 +1330,7 @@ func _make_plan(keep_aero_off: bool, on_done := Callable()) -> void:
 		# (the Moon, other planets) the old planner (CourseChange) is used on the main thread, as before.
 		var new_planner := _flight_planner_ok(target_id)
 		var course_work := func() -> Dictionary:
-			var rough_dv := FlightPlanner.rough_burn_kms(target_id, time_jd + MIN_LAUNCH_DELAY_DAYS + GameState.half_turn_days()) if new_planner else -1.0
+			var rough_dv := FlightPlanner.rough_burn_kms(target_id, GameState.plan_base_jd(time_jd) + MIN_LAUNCH_DELAY_DAYS + GameState.half_turn_days()) if new_planner else -1.0
 			var make_course := func(start: float, _fixed: float, _quick: bool) -> Dictionary:
 				if not new_planner:
 					return {"error": "A course to %s cannot be planned from where the ship is." % str(bodies[target_id]["name"])}
@@ -1642,6 +1699,7 @@ func _sync_aero() -> void:
 		altitude_slider.min_value = 0.0   # (0.3.43) the slider always runs from 0 to the limit of the atmosphere
 		altitude_slider.max_value = h_max
 		altitude_slider.set_value_no_signal(h)
+		altitude_committed = altitude_slider.value
 		altitude_spin.min_value = h_min * UnitFormat.length_factor()
 		altitude_spin.max_value = h_max * UnitFormat.length_factor()
 		altitude_spin.set_value_no_signal(h * UnitFormat.length_factor())
@@ -1659,6 +1717,7 @@ func _sync_aero() -> void:
 		altitude_slider.min_value = 0.0   # (0.3.43) the slider always runs from 0 to the limit of the atmosphere
 		altitude_slider.max_value = float(aero["h_max_km"])
 		altitude_slider.set_value_no_signal(float(aero["h_km"]))
+		altitude_committed = altitude_slider.value
 		altitude_spin.min_value = float(aero["h_min_km"]) * UnitFormat.length_factor()
 		altitude_spin.max_value = float(aero["h_max_km"]) * UnitFormat.length_factor()
 		altitude_spin.set_value_no_signal(float(aero["h_km"]) * UnitFormat.length_factor())
@@ -1687,6 +1746,9 @@ func _make_limit_slider(start: float, lowest: float) -> HSlider:
 	slider.drag_started.connect(func() -> void: limits_dragging = true)
 	slider.drag_ended.connect(func(_changed: bool) -> void:
 		limits_dragging = false
+		if absf(shield_limit_slider.value - AeroBraking.min_shield_after * 100.0) < 0.5 and absf(health_limit_slider.value - AeroBraking.min_health_after * 100.0) < 0.5:
+			_update_limit_labels()
+			return   # (0.3.103) the limits are the ones the planner has: no new calculation
 		_apply_limits())
 	slider.value_changed.connect(func(_value: float) -> void:
 		_update_limit_labels()
@@ -2038,10 +2100,14 @@ func _update_ui() -> void:
 	var aero_wanted: bool = planner_row.visible and ((not plan.is_empty() and not plan["committed"] \
 			and bool(plan.get("aero", {}).get("available", false))) or _draft_aero_open() or _aero_unavailable_open())   # (0.3.22) also before the first calculation
 	rescue_row.visible = planner_row.visible and _rescue_available()
-	flyby_row.visible = planner_row.visible and _flyby_available()   # (0.3.88)
-	if not flyby_row.visible and flyby_check.button_pressed:
+	# (0.3.100, Jon) The box is there while the planner is open; where the ship is on a path that cannot make a fly-by (moving away from the body, for
+	# example) it is greyed out and locked off (before it was hidden, or ticked and closed the planner).
+	var flyby_possible := _flyby_available()
+	flyby_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not bool(plan["committed"])))   # (0.3.88)
+	flyby_check.disabled = not flyby_possible
+	if not flyby_possible and flyby_check.button_pressed:
 		flyby_check.set_pressed_no_signal(false)
-	var flyby_on := flyby_row.visible and flyby_check.button_pressed
+	var flyby_on := flyby_row.visible and flyby_possible and flyby_check.button_pressed
 	orbit_control.set_flyby(flyby_on)   # (0.3.90) the apoapsis is greyed out, the periapsis may go to the centre of the body
 	# (0.3.92) The visibility of the two rows is worked out first and set once: 0.3.90 set it to false and then to true again on every refresh, and hiding
 	# a control cancels the touch on it (the altitude slider let go after a moment, the keyboard of the altitude box closed, the Aerobrake box did not switch).
@@ -2056,6 +2122,8 @@ func _update_ui() -> void:
 	orbit_row.visible = planner_row.visible and (not route_draft.is_empty() or (not plan.is_empty() and not plan["committed"]))
 	orbit_separator.visible = aero_row.visible and orbit_row.visible
 	limits_separator.visible = limits_row.visible and (orbit_row.visible or aero_row.visible)
+	planner_top_separator.visible = aero_row.visible   # (0.3.97, Jon) only above the aerobraking controls
+	planner_end_separator.visible = limits_row.visible   # (0.3.97, Jon) and under the ship controls, only while the planner is open
 	_update_rescue_lock()
 	shield_button.visible = at_yard and GameState.shield_used_mj_m2 > 0.0
 	shield_button.disabled = GameState.shield_replace_problem() != ""
@@ -2100,6 +2168,7 @@ func _sync_tradeoff() -> void:
 		var info: Dictionary = plan["tradeoff"]
 		if not tradeoff_dragging:
 			tradeoff_slider.set_value_no_signal(float(info.get("slider", 0.5)))
+			tradeoff_committed = tradeoff_slider.value
 		tradeoff_slider.editable = _plan_thread == null
 		tradeoff_row.modulate = Color(1, 1, 1, 1)
 		tradeoff_label.text = cost_text

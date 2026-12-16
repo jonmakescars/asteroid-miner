@@ -32,6 +32,8 @@ var direction := 1   # 1 counter-clockwise, -1 clockwise
 var _syncing := false
 var _direction_switch: CheckButton
 var _rp_slider: HSlider
+var _rp_slider_shown := -1.0   # (0.3.105) the slider positions that set_orbit gave the sliders (rounded to the slider step)
+var _ra_slider_shown := -1.0
 var _rp_spin: SpinBox
 var _ra_slider: HSlider
 var _ra_spin: SpinBox
@@ -89,8 +91,17 @@ func _init() -> void:
 	_offset_slider.value_changed.connect(func(value: float) -> void:
 		if not _syncing:
 			_offset_spin.set_value_no_signal(value))
-	_rp_slider.drag_ended.connect(func(_c: bool) -> void: _commit("rp", _from_slider(_rp_slider.value)))
-	_ra_slider.drag_ended.connect(func(_c: bool) -> void: _commit("ra", _from_slider(_ra_slider.value)))
+	# (0.3.105) A slider let go where it was shown is no change: its position is rounded to the slider step, which alone would give an altitude 0.1 to 0.2 km off.
+	_rp_slider.drag_ended.connect(func(_c: bool) -> void:
+		if absf(_rp_slider.value - _rp_slider_shown) < 0.0005:
+			set_orbit(rp_alt, ra_alt, offset_deg, direction)
+			return
+		_commit("rp", _from_slider(_rp_slider.value)))
+	_ra_slider.drag_ended.connect(func(_c: bool) -> void:
+		if absf(_ra_slider.value - _ra_slider_shown) < 0.0005:
+			set_orbit(rp_alt, ra_alt, offset_deg, direction)
+			return
+		_commit("ra", _from_slider(_ra_slider.value)))
 	_offset_slider.drag_ended.connect(func(_c: bool) -> void: _commit("offset", _offset_slider.value))
 	_direction_switch = CheckButton.new()
 	_direction_switch.custom_minimum_size = Vector2(0, 40)
@@ -178,6 +189,8 @@ func set_orbit(rp_alt_km: float, ra_alt_km: float, offset: float, way := 1) -> v
 	_ra_spin.set_value_no_signal(ra_alt * _unit)
 	_rp_slider.set_value_no_signal(_to_slider(rp_alt))
 	_ra_slider.set_value_no_signal(_to_slider(ra_alt))
+	_rp_slider_shown = _rp_slider.value
+	_ra_slider_shown = _ra_slider.value
 	_offset_spin.set_value_no_signal(offset_deg)
 	_offset_slider.set_value_no_signal(offset_deg)
 	var circular := is_circular(rp_alt, ra_alt)
@@ -254,5 +267,8 @@ func _commit(which: String, value: float) -> void:
 			offset = value
 		"dir":
 			way = -1 if value < 0.0 else 1
+	if absf(rp - rp_alt) < 0.0001 and absf(ra - ra_alt) < 0.0001 and absf(offset - offset_deg) < 0.001 and way == direction:
+		set_orbit(rp_alt, ra_alt, offset_deg, direction)   # (0.3.103) nothing changed (a slider let go where it was): the boxes and sliders show the orbit again, no new plan
+		return
 	set_orbit(rp, ra, offset, way)
 	orbit_changed.emit(rp, ra, offset, way)

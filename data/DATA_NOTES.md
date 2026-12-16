@@ -1276,3 +1276,110 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - `OrbitControl.hide_arrows`: Godot 4.4 and later draw separate up/down icons per state, so the 0.3.94 override of "updown" did nothing. All nine icons are emptied and `buttons_width`, `field_and_buttons_separation` and `buttons_vertical_separation` are 0.
 - Changed files: `scripts/orbit_control.gd`, `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
 - Build label: "Alpha v0.3.95 Testing".
+
+## 0.3.96 - Separator lines round the planner items; checklist for the old untested items (0.3.66 to 0.3.71)
+- Test of 0.3.95 (Jon, 11 December): tests 1 to 3 ok. Request: a separator above and under the planner menu items, so it is clear where the menu starts and ends.
+- `OrbitView`: `planner_top_separator` (above the planner row) and `planner_end_separator` (under the ship controls), both shown with the planner row.
+- The bug doc section has a checklist for the items of 0.3.66 to 0.3.71 that were never tested (partial aerobraking, absolute shield floors, Moon to Earth and in-flight grids, hull acceleration limit, orbit changes on a decaying orbit, no scrolling of sliders, whole units in the ship design). No other code changed.
+- Changed files: `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.96 Testing".
+
+## 0.3.97 - Separator lines moved; in-flight planner calculated on open
+- Test of 0.3.96 (Jon, 11 December): tests 2, 3, 5, 7, 8 ok. Test 1: the line goes above the aerobraking controls only (not above the whole planner), and the line under the planner only while the planner is open: `planner_top_separator` now sits above `aero_row` and is shown with it, `planner_end_separator` is shown with the ship controls.
+- Test 4: Mars to Phobos and Deimos have no time versus fuel slider (every other pair works). Not changed yet: Jon wants the slider for every pair, including transfers inside one space (planned for 0.3.98).
+- Test 6 (an aborted Moon to Earth return, planner opened in the space of Earth with Earth as the target): the slider was locked at first, aerobraking showed in the draft and disappeared after Calculate Route, then the slider was there. Causes found: (1) `_calculate_on_open` did not calculate for a target that is the body the ship is at, so the draft showed the placeholder controls and a locked slider; now it also calculates in flight (`GameState.ship_in_transit()`), where the draft starts from the default target orbit anyway. (2) The in-flight plan for the body the ship is at ("here") has no aerobraking in the new planner (`FlightPlanner.plan` sets `aero_skip`, as noted in the code since 0.3.21), so Calculate Route dropped the draft's aerobraking controls. With the calculation on open the controls no longer show first; aerobraking for a capture at the body the ship is at is not built yet (open item).
+- Changed files: `scripts/orbit_view.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.97 Testing".
+
+## 0.3.98 - Aerobraking for a capture at the body the ship is at (in flight)
+- Test of 0.3.97 (Jon, 11 December): tests 1 to 3 ok; aerobraking does not show for the aborted Moon to Earth return in the space of Earth; Jon wants it.
+- `FlightPlanner.plan` kept `TransferSolver.aero_aim_rp` at -1 for the case "here" (a new orbit round the body the ship is at) and `_dispatch_course` marked every such plan `aero_skip`. Now the case "here" takes the aerobraking radius like every other course: `aim_rp` is the periapsis radius of the passes in the second calculation of `AeroBraking.plan_with_aero` (the reset to -1 stays for the fly-by and the rescue burn only).
+- `_plan_here`: in the second calculation (`aero_aim_rp` > 0) the result is `_aim_and_capture` aimed at the radius of the passes (`_newton` with `aim_rp`; `TransferSolver._assemble` then leaves the ship on the arrival course, `AeroBraking.apply` adds the passes and the burns after them). In the first calculation the cheaper of the orbit change from the state and the aim and capture is kept as before (the aim and capture now needs to be cheaper by more than 1 m/s), and it is tried for a ship that is moving in on a closed orbit too where the body has an atmosphere (before: only on an open course). `aero_skip` is set only where the plan is an orbit change from the state (no `new_solver`).
+- Where the orbit change is the cheaper plan there is no aerobraking, as before. Not testable here (GDScript cannot be run): the numbers and the legs of such a plan are new.
+- Changed files: `scripts/flight_planner.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.98 Testing".
+
+## 0.3.99 - Fly-by offered in flight on a closed course; console line for the arrival side
+- Test of 0.3.98 (Jon, 11 December): tests 1, 2, 4, 5 ok (the in-flight slider is locked there because the planner found only one candidate); Test 3: the CCW/CW switch recalculates a fly-by of Earth planned from the Moon and a normal Moon to Earth return, but the displayed route stays CCW; after a launch and an abort after the burn the fly-by option was not shown any more.
+- Fly-by option: `OrbitView._flyby_available` only accepted a ship in the space of the target body on an open course or on an orbit with its periapsis inside the atmosphere (`OrbitSolver.state_is_flyby_candidate`, 0.3.88). The coast after a burn from the Moon is a closed ellipse whose periapsis is above the atmosphere, so the option vanished. Now a ship in flight (`GameState.ship_in_transit()`) that has its periapsis ahead (`OrbitSolver.days_to_periapsis(state)`, new, wraps `_days_to_periapsis`) is a candidate too; `flyby_plan_from_state` already handles a closed course (`open_course`).
+- CCW/CW route: not fixed. The arrival side of the Moon to Earth plans (`up`) comes from the Lambert guess at the point `rot90(r1) * rp_t * sgn` and the Newton step that follows only holds the periapsis radius and time, so the side may not follow the switch; I could not reproduce it. `TransferSolver._assemble` now writes a console line "arrival at ...: the course passes it counter-clockwise/clockwise, the wanted orbit is ..." for every plan, to see what the solver made when the switch is changed.
+- Changed files: `scripts/orbit_view.gd`, `scripts/orbit_solver.gd`, `scripts/transfer_solver.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.99 Testing".
+
+## 0.3.100 - Signed aim for the side of the arrival; fly-by box greyed out where impossible; slider starts at the least fuel
+- Test of 0.3.99 (Jon, 11 December): Test 1 ok; Test 2: ticking Fly-By on an Earth escape closed the planner; Test 3: CW still showed a CCW approach from the Moon to Earth (console log: target orbit sense -1, stage 2 "miss 6155 km ... 0.0 km").
+- CW approach (`TransferSolver._newton`, new `aim_sense`): stage 2 held only the radius of the periapsis, which an approach on either side satisfies, so a rough Lambert guess ended on the natural counter-clockwise side whatever the switch said. With `aim_sense` (+1/-1, set by the Moon to Earth plans in `_plan_inner` and `FlightPlanner._plan_up`, 0 elsewhere) the first residual is the signed periapsis: sign of the angular momentum at the periapsis times its radius minus `aim_sense` times the wanted radius, so a course on the wrong side is a miss of about twice the radius and the Newton steps must move to the right side. The Jacobian hint key carries the side; a solution that ends on the wrong side anyway is dropped (console: "stage 2 ended on the wrong side of ..."), so the option is left out as one that cannot be aimed. A clockwise approach from the Moon costs more fuel than the natural one. Untested.
+- Fly-by box (`OrbitView`): shown while the planner is open; greyed out and locked off (`flyby_check.disabled`, unticked) where `_flyby_available()` is false. `_flyby_available()` is now false for a ship in the space of the target body that has no periapsis ahead (moving away on an escape: the plan used to fail and the planner closed), and true for a ship in flight with a periapsis ahead.
+- The time versus fuel slider starts at the least fuel (position 0) instead of the knee of the curve (`PlanOptions.choose`: the default -1 now means 0). The player's own position still counts; with only one option there is no choice, as before.
+- Changed files: `scripts/transfer_solver.gd`, `scripts/flight_planner.gd`, `scripts/orbit_view.gd`, `scripts/plan_options.gd`, `scripts/menu_view.gd`, `data/DATA_NOTES.md`.
+- Build label: "Alpha v0.3.100 Testing".
+
+## 0.3.101 - Time vs. fuel slider for the Phobos/Deimos phasing
+- The phasing stage of a rendezvous with Phobos or Deimos (FlightPlanner._phasing_options) now offers every phasing orbit (1 to 8 revolutions) as an option with its fuel cost and its duration, and PlanOptions.choose picks the one the slider asks for (fewer revolutions: faster, more: cheaper). Before, it always took the cheapest.
+- The plan gets "tradeoff" from stage 2 when stage 1 has none (plan["tradeoff_from_follow"] marks it so it is dropped when the follow-up is made again).
+- Not done: a direct Hohmann rendezvous from a circular Mars orbit has one fuel cost whatever the time, so it has no slider; grid search for eccentric ship orbits is not part of this build.
+- Changed files: scripts/flight_planner.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.101 Testing
+
+## 0.3.102 - The slider of the Phobos/Deimos phasing is shown (fix of 0.3.101)
+- 0.3.101 test: the phasing chose between 15 ways (log: "phasing: 15 ways ... chosen 8 revolutions") but the planner said "only one option": stage 1 (an orbit change into the rendezvous orbit, or the departure from Phobos) has a time-vs-fuel record of a single option (OrbitSolver), and update_follow_up only took the record of the phasing when stage 1 had none.
+- FlightPlanner.update_follow_up now takes the record of the phasing whenever stage 1's record has fewer than two options (and the phasing's has two or more). The record of stage 1 is kept in plan["tradeoff_stage1"] and comes back when the phasing is made again.
+- New log line "rendezvous stage 2: ..." with the times (days from now) at which stage 1 ends, the phasing burn is and the phasing ends, to find out why the time grew with each recalculation (0.3.101 test).
+- Changed files: scripts/flight_planner.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.102 Testing
+
+## 0.3.103 - Time-vs-fuel slider for the direct Phobos/Deimos route, touch scrolling over controls, no re-plan for unchanged sliders
+- FlightPlanner.plan_rendezvous_direct now tries transfer ellipses with the far end at 1.0 to 3.0 times the start/target radius (DIRECT_FACTORS; 1.0 is the old Hohmann) and finds for each the first moment the moon is at the arrival point. Faster transfers cost more fuel. The options go through PlanOptions.choose, so the slider works for the first transfer from a circular Mars orbit; the default (least fuel) is the old behaviour. Log line "direct rendezvous: N ways ...".
+- New scripts/touch_scroll.gd (TouchScroll.attach(scroll)): a vertical finger drag that starts on a slider, a text box or a number box scrolls the ScrollContainer; a horizontal drag on a slider still moves it; a tap on a text box still opens the keyboard. Attached in top_bar.gd (planner), ship_design_view.gd and settings_view.gd.
+- Sliders no longer re-plan when released with an unchanged value (time-vs-fuel slider, altitude slider, shield/health limit sliders, orbit control commit). The check compares with the value last applied, not with Godot's drag_ended flag.
+- Changed files: scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/orbit_control.gd, scripts/touch_scroll.gd (new), scripts/top_bar.gd, scripts/ship_design_view.gd, scripts/settings_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.103 Testing
+
+## 0.3.104 - Vertical scrolling sensitivity (setting) for touch scrolling over controls
+- 0.3.103 test: a small sideways movement before the drag was judged vertical stayed in the slider value.
+- touch_scroll.gd: the slider is set back to its old value on every movement while the screen scrolls and again on release. A drag counts as vertical when its horizontal share |dx| / (|dx| + |dy|) is at most the setting; the 12 px decision distance is unchanged.
+- New setting "scroll_sensitivity" ("Vertical scrolling sensitivity", Settings > Touch): 0.1 to 0.9 in steps of 0.05, default 0.35 (65 % vertical / 35 % horizontal). Higher scrolls more easily (0.9: even 90 % sideways counts as vertical), lower needs a straighter drag (0.1: 90 % vertical).
+- Changed files: scripts/touch_scroll.gd, scripts/user_settings.gd, scripts/settings_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.104 Testing
+
+## 0.3.105 - Touch scrolling: three fixes from the 0.3.104 tests
+- Periapsis/apoapsis sliders (orbit_control.gd): a slider let go at the position it was shown at changed the altitude by 0.1 to 0.2 km, because the slider position is rounded to the slider step (log scale, 0.001) and the altitude was calculated back from it. The positions given by set_orbit are now remembered (_rp_slider_shown, _ra_slider_shown); a release within 0.0005 of them is no change.
+- touch_scroll.gd: a vertical drag is a scroll also at the top or bottom limit of the panel (before, nothing happened there and the slider took the drag).
+- touch_scroll.gd: a drag that starts on a text or number box no longer opens the keyboard: the touch events themselves (not only the mouse events made from them) are kept from a box that is not being edited, and the release of a scroll is kept from a box that already had the focus.
+- Changed files: scripts/touch_scroll.gd, scripts/orbit_control.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.105 Testing
+
+## 0.3.106 - The orientation of the ship's present orbit is kept when the planner is opened for the body the ship is at
+- OrbitView._draft_orbit: when the destination is the body the ship is parked at, the draft target orbit now takes its axis offset from the present orbit (longitude of the periapsis = longitude_of_ascending_node_deg + argument_of_periapsis_deg, wrapped to -180..180; 0 for an orbit that is circular within e < 0.0001). Before, the offset was 0, so changing only one apsis also turned the ellipse (or the player had to guess the axis offset). An orbit stored earlier for this body (GameState.target_orbits) still takes precedence, as before.
+- "Aerobraking without a heat shield" (design doc item) was already done in 0.3.42 and 0.3.80: the controls are shown, aerobraking is off by default for a ship without a shield, and the plan warns with the expected damage. No code change.
+- Changed files: scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.106 Testing
+
+## 0.3.107 - The orientation of the present orbit is also kept for a ship in flight on a closed orbit
+- OrbitView._draft_orbit: when the ship is not parked (an orbit leg) but its state (Trajectory.ship_state) is in the space of the destination body on a closed orbit (eccentricity below 0.999: after an abort, on the capture orbit before the first apoapsis, ...), the draft target orbit starts from that orbit (Trajectory.segment_from_state) with its periapsis, apoapsis, direction and axis offset. A periapsis below the surface starts at the lowest value the orbit control accepts (OrbitControl.MIN_FRACTION).
+- OrbitView._open_route_draft: the orbit stored earlier for the body is dropped also in this case (as for a parked ship), so the present orbit is the start. Open (hyperbolic) courses are as before.
+- Changed files: scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.107 Testing
+
+## 0.3.108 - The planner opens with the present orbit also after an aerobraking capture (0.3.107 test 1)
+- Cause: for a ship in flight the route was calculated at once when the planner opened (_calculate_on_open), and the orbit control showed the target orbit of that plan, which was made with the default orbit of the body (400 km circular), not the present orbit. The draft orbit of 0.3.107 was only used until that calculation.
+- OrbitView._present_orbit_segment(target_id) (new): the orbit segment the ship is on round the body (parked, or in flight on a closed orbit in its space, e < 0.999), used by _draft_orbit and _open_route_draft.
+- OrbitView._calculate_on_open: not calculated at once when the ship is in flight on a closed orbit round the destination (as for a parked ship): the draft shows the present orbit (periapsis, apoapsis, direction, axis offset) and Calculate Route is pressed after setting the orbit. Before the capture (a hyperbola) the defaults are still shown and calculated at once.
+- Changed files: scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.108 Testing
+
+## 0.3.109 - No new course inside an aerobraking pass
+- New GameState.in_aero_pass_now(): true while the ship turns for an aerobraking pass or flies it (the pass windows of manoeuvre_windows, lead included).
+- OrbitView._open_route_draft: with the ship in flight inside such a window the planner does not open a draft; the message says that a new course cannot be planned until the pass is over, and that a mission can still be aborted (the pass is finished first). This closes the item "a course change during an aerobraking pass" (open since 0.2.7).
+- The design doc item "Remove stage 1b (_reaim) from TransferSolver" was already done in 0.3.10 (see that entry): nothing to change.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.109 Testing
+
+## 0.3.110 - The planner can be opened at any time, also during an aerobraking pass; the new course starts after the pass
+- Jon (16 December): the block of 0.3.109 is removed. The ship runs on rails, so its state after a pass is known (also after an abort: the pass is flown, the plan is cancelled from the next burn). The maneuver can be set up before or during the pass and the time warped through it.
+- GameState.in_aero_pass_now() (0.3.109) is replaced by GameState.plan_base_jd(jd): jd itself, or the end of the aerobraking pass (manoeuvre_windows with is_pass, the turn lead included) that the ship is in at jd.
+- OrbitView._plan_with_delay: the first burn is counted from _plan_base(delay) instead of time_jd: the end of the pass when the ship is in it or the first burn would fall into it; the check "the burn fits" uses the same base. The rough burn estimate and FlightPlanner.handles(...) use plan_base_jd(time_jd) as well.
+- OrbitView._present_orbit_segment: during a pass the draft orbit is the orbit after the pass (ship_state at plan_base_jd(time_jd)).
+- The message "A new course cannot be planned until the pass is over" is gone.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.3.110 Testing

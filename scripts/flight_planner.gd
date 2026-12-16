@@ -189,10 +189,10 @@ static func plan(target_id: String, t_burn: float, target_orbit: Dictionary, par
 	var side := -sgn
 	# (0.3.21) With aerobraking (AeroBraking.plan_with_aero) the arrival is aimed at the periapsis of the passes: the solvers get that
 	# radius in place of the periapsis of the target orbit, and TransferSolver._assemble the orbit's own one (aero_orbit_rp).
-	var aim_rp := TransferSolver.aero_aim_rp if TransferSolver.aero_aim_rp > 0.0 and kind != "here" else rp_t
+	var aim_rp := TransferSolver.aero_aim_rp if TransferSolver.aero_aim_rp > 0.0 else rp_t   # (0.3.98: also for "here", the capture at the body the ship is at)
 	TransferSolver.aero_orbit_rp = rp_t
-	if kind == "here":
-		TransferSolver.aero_aim_rp = -1.0   # (an orbit change round the body the ship is at has no aerobraking in the new planner yet)
+	if kind == "here" and (flyby_mode or rescue_mode):
+		TransferSolver.aero_aim_rp = -1.0   # (a fly-by and a rescue burn have no aerobraking of their own)
 	TransferSolver._log("in-flight plan to %s from the state in the space of %s at t=%.4f: r %.1f km, v %.5f km/s; target orbit rp %.1f km, ra %.1f km" % [
 			target_id, frame, t_burn, Trajectory._len(state["r"]), Trajectory._len(state["v"]), rp_t, ra_t])
 	if flyby_mode and kind == "here":
@@ -334,8 +334,9 @@ static func _dispatch_course(kind: String, state: Dictionary, target_id: String,
 			return gridded
 	match kind:
 		"here":
-			result = _plan_here(state, target_id, orbit, rp_t, ra_t, sgn)
-			result["aero_skip"] = true
+			result = _plan_here(state, target_id, orbit, aim_rp, rp_t, ra_t, sgn)
+			# (0.3.98) Only the capture on the way in (the periapsis aimed at the atmosphere, then the passes) takes aerobraking; an orbit change from the state keeps none.
+			result["aero_skip"] = not bool(result.get("new_solver", false))
 		"sun":
 			result = _plan_in_sun(state, target_id, orbit, aim_rp, ra_t, sgn, side)
 		"down":
@@ -561,6 +562,12 @@ static func update_follow_up(plan: Dictionary) -> void:
 		return
 	plan.erase("follow_up")
 	plan.erase("follow_up_error")
+	if bool(plan.get("tradeoff_from_follow", false)):
+		plan.erase("tradeoff")   # (0.3.101) the slider of an earlier phasing
+		plan.erase("tradeoff_from_follow")
+		if plan.has("tradeoff_stage1"):
+			plan["tradeoff"] = plan["tradeoff_stage1"]   # (0.3.102) the record stage 1 had (one option) comes back
+			plan.erase("tradeoff_stage1")
 	var captures: Array = plan.get("capture_legs", [])
 	if captures.is_empty() or str(plan.get("outcome", "ok")) != "ok" or str(captures[captures.size() - 1]["kind"]) != "orbit":
 		return
@@ -571,6 +578,18 @@ static func update_follow_up(plan: Dictionary) -> void:
 		plan["follow_up_error"] = str(follow["error"])
 		return
 	plan["follow_up"] = follow
+	# (0.3.102) The slider of the phasing is used when stage 1 gives no choice of its own: no record, or one with fewer than two options (the orbit
+	# change into the rendezvous orbit has a record of a single option, and 0.3.101 left the slider locked because of it).
+	var stage1_options := ((plan.get("tradeoff", {}) as Dictionary).get("front", []) as Array).size()
+	var follow_options := ((follow.get("tradeoff", {}) as Dictionary).get("front", []) as Array).size()
+	if stage1_options < 2 and follow_options >= 2:
+		if plan.has("tradeoff"):
+			plan["tradeoff_stage1"] = plan["tradeoff"]
+		plan["tradeoff"] = (follow["tradeoff"] as Dictionary).duplicate(true)
+		plan["tradeoff_from_follow"] = true
+	TransferSolver._log("rendezvous stage 2: stage 1 ends and the ship is free at +%.4f d, the phasing burn is at +%.4f d, the phasing ends at +%.4f d (from now); options: stage 1 %d, phasing %d; slider from the phasing: %s" % [
+			t_free - GameState.time_jd, float(follow["t_dep"]) - GameState.time_jd, GameState._plan_finish_time(follow) - GameState.time_jd,
+			stage1_options, follow_options, str(bool(plan.get("tradeoff_from_follow", false)))])
 	plan["via_moon_dv"] = float(follow["dv_departure"]) + float(follow["dv_arrival"])
 	plan["via_wait_days"] = float(follow["t_dep"]) - t_free
 	plan["via_total_days"] = GameState._plan_finish_time(follow) - float(plan["t_dep"])
@@ -616,6 +635,7 @@ static func _moon_forward(moon_id: String, t_a: float, t_b: float, way: int) -> 
 ## the reserve). Returns {"cost", "dv", "n", "t_days" (one revolution), "a", "other" (the other apsis)} or {}.
 static func _phasing_options(gm: float, r_s: float, min_peri: float, delta: float, n_p: float, way: int, moon_id: String, t1: float) -> Dictionary:
 	var best := {}
+	var all_options: Array = []   # (0.3.101) every phasing orbit that can be flown, for the choice between time and fuel
 	var v_c := sqrt(gm / r_s)
 	for n in range(1, PHASE_MAX_REVS + 1):
 		for j in [n - 1, n]:
@@ -635,8 +655,18 @@ static func _phasing_options(gm: float, r_s: float, min_peri: float, delta: floa
 			elif other > PHASE_APO_MAX_FACTOR * r_s:
 				continue
 			var dv := absf(v_c - sqrt(maxf(gm * (2.0 / r_s - 1.0 / a_ph), 0.0)))
+			var candidate := {"cost": 2.0 * dv, "dv": dv, "n": n, "t_days": t_days, "a": a_ph, "other": other}
+			all_options.append({"dv": 2.0 * dv, "days": t_days * float(n), "way": candidate})
 			if best.is_empty() or 2.0 * dv < float(best["cost"]) - 1.0e-9:
-				best = {"cost": 2.0 * dv, "dv": dv, "n": n, "t_days": t_days, "a": a_ph, "other": other}
+				best = candidate
+	# (0.3.101) With a moon (the real plan, not the estimate of the reserve) the slider chooses between the revolutions: fewer are faster, more are cheaper.
+	if moon_id != "" and all_options.size() > 1:
+		var chosen := PlanOptions.choose(all_options, 1.0e9)
+		if not chosen.is_empty():
+			TransferSolver._log("phasing: %d ways (burns and days): %s; chosen %d revolutions" % [all_options.size(), str(PlanOptions.last.get("front", [])), int((chosen["way"] as Dictionary)["n"])])
+			return chosen["way"]
+	if moon_id != "":
+		PlanOptions.last = {}
 	return best
 
 
@@ -677,6 +707,7 @@ static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionar
 	if best.is_empty():
 		return {"error": "No phasing orbit to meet %s was found." % str(moon["name"])}
 	var revs := int(best["n"])
+	var tradeoff: Dictionary = PlanOptions.last.duplicate(true)   # (0.3.101) what _phasing_options chose between (empty if there was one way)
 	var t2 := t1 + float(revs) * float(best["t_days"])
 	var a_ph := float(best["a"])
 	var other := float(best["other"])
@@ -718,6 +749,8 @@ static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionar
 				revs, "" if revs == 1 else "s", OrbitSolver._span_text(t2 - t1), dv * 1000.0],
 	}
 	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	if not tradeoff.is_empty():
+		plan["tradeoff"] = tradeoff
 	OrbitSolver.add_flight_legs(plan)
 	AeroBraking._use_propulsive_capture(plan)
 	(plan["capture_legs"] as Array)[0]["t_start"] = t2
@@ -830,8 +863,7 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 		return {"error": "the ship runs against the moon"}
 	if absf(r0 - r_s) < 1.0:
 		return {"error": "the ship is already in the rendezvous orbit"}
-	var a_h := 0.5 * (r0 + r_s)
-	var half_days := PI * sqrt(a_h * a_h * a_h / gm) / Trajectory.DAY_S
+	var up := r_s > r0
 	var n_ship := deg_to_rad(absf(float(segment["mean_motion_deg_per_day"])))
 	var n_moon := deg_to_rad(absf(float(moon_segment["mean_motion_deg_per_day"])))
 	var rate := absf(n_ship - n_moon)
@@ -839,47 +871,40 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 	if rate > 1.0e-9:
 		horizon = minf(horizon, 1.1 * TAU / rate)
 	var t_first := t_start + GameState.half_turn_days() + 120.0 / Trajectory.DAY_S
-	var samples := 720
-	var step := horizon / float(samples)
-	var found := -1.0
-	var f_prev := 0.0
-	var t_prev := t_first
-	for k in samples + 1:
-		var t := t_first + step * float(k)
-		var f := _direct_gap(segment, moon_id, way, half_days, t)
-		if k > 0 and absf(f) + absf(f_prev) < PI and (f_prev <= 0.0) != (f <= 0.0):
-			var lo := t_prev
-			var hi := t
-			var f_lo := f_prev
-			for _i in 40:
-				var mid := 0.5 * (lo + hi)
-				var f_mid := _direct_gap(segment, moon_id, way, half_days, mid)
-				if (f_lo <= 0.0) == (f_mid <= 0.0):
-					lo = mid
-					f_lo = f_mid
-				else:
-					hi = mid
-			found = 0.5 * (lo + hi)
-			break
-		f_prev = f
-		t_prev = t
-	if found < 0.0:
+	var min_peri := _phase_min_periapsis(host)
+	# (0.3.103) The choice between time and fuel: the transfer ellipse is tangent at the burn point and reaches the circular orbit of the moon at
+	# its other side (factor 1: the Hohmann transfer, the cheapest) or beyond it (a larger factor: a faster flight, a bigger burn at the end).
+	# For each ellipse the burn time is searched at which the ship arrives at the moon's place; the options go to the slider.
+	var all_options: Array = []
+	for factor in DIRECT_FACTORS:
+		var r_other := r_s * float(factor) if up else r_s / float(factor)
+		if not up and r_other < min_peri:
+			continue
+		var conic := _direct_conic(gm, r0, r_other, r_s, up)
+		var t_found := _direct_meeting(segment, moon_id, way, float(conic["tof"]), float(conic["sweep"]), t_first, horizon)
+		if t_found < 0.0:
+			continue
+		var candidate := conic.duplicate()
+		candidate["t1"] = t_found
+		candidate["factor"] = float(factor)
+		all_options.append({"dv": float(conic["dv1"]) + float(conic["dv2"]), "days": t_found + float(conic["tof"]) - t_start, "way": candidate})
+	if all_options.is_empty():
 		return {"error": "no time was found at which the transfer meets the moon"}
-	var t1 := found
-	var t2 := t1 + half_days
+	var chosen := PlanOptions.choose(all_options, GameState.dv_left_kms())
+	var pick: Dictionary = chosen["way"]
+	var tradeoff: Dictionary = PlanOptions.last.duplicate(true)
+	TransferSolver._log("direct rendezvous: %d ways (burns and days): %s; chosen factor %.2f" % [all_options.size(), str(tradeoff.get("front", [])), float(pick["factor"])])
+	var t1 := float(pick["t1"])
+	var tof := float(pick["tof"])
+	var sweep := float(pick["sweep"])
+	var t2 := t1 + tof
 	var theta1 := Kepler.position_at(segment, t1).angle()
-	var up := r_s > r0
-	var v_c0 := sqrt(gm / r0)
-	var v_c1 := sqrt(gm / r_s)
-	var v_t0 := sqrt(gm * (2.0 / r0 - 1.0 / a_h))
-	var v_t1 := sqrt(gm * (2.0 / r_s - 1.0 / a_h))
-	var dv1 := absf(v_t0 - v_c0)
-	var dv2 := absf(v_c1 - v_t1)
-	var rp_m := minf(r0, r_s)
-	var ra_m := maxf(r0, r_s)
+	var dv1 := float(pick["dv1"])
+	var dv2 := float(pick["dv2"])
+	var a_t := 0.5 * (float(pick["rp"]) + float(pick["ra"]))
 	var axis_deg := rad_to_deg(theta1) + (0.0 if up else 180.0)   # (up: the burn is at the periapsis of the transfer ellipse, down: at its apoapsis)
-	var middle := AeroBraking._ellipse(gm, rp_m, ra_m, t1, axis_deg, 0.0 if up else 180.0, way)
-	var theta2 := theta1 + float(way) * PI
+	var middle := AeroBraking._ellipse(gm, float(pick["rp"]), float(pick["ra"]), t1, axis_deg, 0.0 if up else 180.0, way)
+	var theta2 := theta1 + float(way) * sweep
 	var orbit := {"rp_alt_km": r_s - radius, "ra_alt_km": r_s - radius + OrbitControl.EPS, "offset_deg": 0.0, "dir": way}
 	var plan := {
 		"origin_id": host_id,
@@ -888,7 +913,7 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 		"frame": host_id,
 		"t_dep": t1,
 		"t_arr": t2,
-		"flight_days": half_days,
+		"flight_days": tof,
 		"dv_departure": dv1,
 		"dv_arrival": dv2,
 		"transfer_segment": middle,
@@ -900,7 +925,7 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 		"ra_t": r_s + OrbitControl.EPS,
 		"offset_deg": 0.0,
 		"dv_circularize": 0.0,
-		"arrival_energy": -gm / (2.0 * a_h),
+		"arrival_energy": -gm / (2.0 * a_t),
 		"capture_phase_deg": rad_to_deg(theta2),
 		"capture_anomaly": 0.0,
 		"gm_target": gm,
@@ -911,9 +936,11 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 		"rendezvous_id": moon_id,
 		"via_moon_orbit": moon_orbit,   # (the orbit control shows the moon's orbit: its altitude is the offset of the rendezvous point)
 		"burn_note": "Rendezvous with %s on one transfer: burn in %s (%.0f m/s), arrival %s later at the moon's place, second burn %.0f m/s into the circular orbit %s." % [
-				str(moon["name"]), OrbitSolver._span_text(t1 - GameState.time_jd), dv1 * 1000.0, OrbitSolver._span_text(half_days), dv2 * 1000.0,
+				str(moon["name"]), OrbitSolver._span_text(t1 - GameState.time_jd), dv1 * 1000.0, OrbitSolver._span_text(tof), dv2 * 1000.0,
 				"above" if up else "below"],
 	}
+	if not tradeoff.is_empty():
+		plan["tradeoff"] = tradeoff
 	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
 	OrbitSolver.add_flight_legs(plan)
 	AeroBraking._use_propulsive_capture(plan)
@@ -921,11 +948,75 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 	return plan
 
 
-## The angle (radians, -PI to PI) by which the moon is ahead of the point where a ship that burns at t ends its half revolution (t + half_days),
-## in the direction of travel: zero when the transfer meets the moon.
-static func _direct_gap(segment: Dictionary, moon_id: String, way: int, half_days: float, t: float) -> float:
-	var theta_end := Kepler.position_at(segment, t).angle() + float(way) * PI
-	var theta_moon := GameState.body_rel(moon_id, t + half_days).angle()
+const DIRECT_FACTORS := [1.0, 1.05, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0, 2.5, 3.0]   # (0.3.103) the other apsis of a direct transfer as a multiple of (up) or a divisor of (down) the radius of the rendezvous orbit
+
+
+## (0.3.103) The true anomaly nu (radians) as a mean anomaly, on an ellipse of eccentricity e.
+static func _mean_anomaly_of(e: float, nu: float) -> float:
+	var big_e := 2.0 * atan2(sqrt(1.0 - e) * sin(0.5 * nu), sqrt(1.0 + e) * cos(0.5 * nu))
+	return big_e - e * sin(big_e)
+
+
+## (0.3.103) A transfer ellipse from the circular orbit of radius r0 (tangent there: its periapsis when the ship goes up, its apoapsis when it goes down),
+## whose other apsis is at r_other, to the circular orbit of radius r_s: the burn dv1 at the start, the flight time tof (days), the angle sweep (radians)
+## that the ship flies, and the burn dv2 at the end that turns the arrival velocity (it has a radial part unless the arrival is at the apsis) into the
+## circular velocity. Returns {dv1, dv2, tof, sweep, rp, ra}.
+static func _direct_conic(gm: float, r0: float, r_other: float, r_s: float, up: bool) -> Dictionary:
+	var rp := minf(r0, r_other)
+	var ra := maxf(r0, r_other)
+	var a := 0.5 * (rp + ra)
+	var e := (ra - rp) / (ra + rp)
+	var p := a * (1.0 - e * e)
+	var cos_nu := -1.0
+	if e > 1.0e-9:
+		cos_nu = clampf((p / r_s - 1.0) / e, -1.0, 1.0)
+	var nu_s := acos(cos_nu)
+	var nu_dep := 0.0 if up else PI
+	var nu_arr := nu_s if up else TAU - nu_s
+	var m_dep := wrapf(_mean_anomaly_of(e, nu_dep), 0.0, TAU)
+	var m_arr := wrapf(_mean_anomaly_of(e, nu_arr), 0.0, TAU)
+	var tof := wrapf(m_arr - m_dep, 0.0, TAU) / sqrt(gm / (a * a * a)) / Trajectory.DAY_S
+	var h := sqrt(gm * p)
+	var v_t := h / r_s
+	var v_r := sqrt(maxf(gm * (2.0 / r_s - 1.0 / a) - v_t * v_t, 0.0))
+	var dv1 := absf(sqrt(gm * (2.0 / r0 - 1.0 / a)) - sqrt(gm / r0))
+	var dv2 := sqrt(v_r * v_r + (sqrt(gm / r_s) - v_t) * (sqrt(gm / r_s) - v_t))
+	return {"dv1": dv1, "dv2": dv2, "tof": tof, "sweep": nu_arr - nu_dep, "rp": rp, "ra": ra}
+
+
+## (0.3.103) The first burn time t (from t_first, over the horizon) at which a ship that flies `sweep` radians in the direction `way` in `tof` days
+## arrives at the moon's place; -1 if there is none. The search steps along the time and then halves the interval where the gap changes sign.
+static func _direct_meeting(segment: Dictionary, moon_id: String, way: int, tof: float, sweep: float, t_first: float, horizon: float) -> float:
+	var samples := 480
+	var step := horizon / float(samples)
+	var f_prev := 0.0
+	var t_prev := t_first
+	for k in samples + 1:
+		var t := t_first + step * float(k)
+		var f := _direct_gap(segment, moon_id, way, tof, sweep, t)
+		if k > 0 and absf(f) + absf(f_prev) < PI and (f_prev <= 0.0) != (f <= 0.0):
+			var lo := t_prev
+			var hi := t
+			var f_lo := f_prev
+			for _i in 40:
+				var mid := 0.5 * (lo + hi)
+				var f_mid := _direct_gap(segment, moon_id, way, tof, sweep, mid)
+				if (f_lo <= 0.0) == (f_mid <= 0.0):
+					lo = mid
+					f_lo = f_mid
+				else:
+					hi = mid
+			return 0.5 * (lo + hi)
+		f_prev = f
+		t_prev = t
+	return -1.0
+
+
+## The angle (radians, -PI to PI) by which the moon is ahead of the point where a ship that burns at t ends its flight of `tof` days (it flies `sweep`
+## radians in the direction of travel): zero when the transfer meets the moon.
+static func _direct_gap(segment: Dictionary, moon_id: String, way: int, tof: float, sweep: float, t: float) -> float:
+	var theta_end := Kepler.position_at(segment, t).angle() + float(way) * sweep
+	var theta_moon := GameState.body_rel(moon_id, t + tof).angle()
 	return wrapf(float(way) * (theta_moon - theta_end), -PI, PI)
 
 
@@ -1175,32 +1266,40 @@ static func _cost(result: Dictionary) -> float:
 
 
 # ---------------------------------------------------------------- the space of the target
-static func _plan_here(state: Dictionary, target_id: String, orbit: Dictionary, rp_t: float, ra_t: float, sgn: float) -> Dictionary:
+static func _plan_here(state: Dictionary, target_id: String, orbit: Dictionary, aim_rp: float, rp_t: float, ra_t: float, sgn: float) -> Dictionary:
+	if TransferSolver.aero_aim_rp > 0.0:
+		# (0.3.98) The second calculation of a plan with aerobraking: the periapsis is aimed at the radius of the passes (aim_rp) and the ship stays on the arrival
+		# hyperbola or ellipse (TransferSolver._assemble does not add the capture burn).
+		return _aim_and_capture(state, target_id, orbit, aim_rp, rp_t, ra_t, sgn)
 	var change := OrbitSolver.plan_from_state(state, orbit, rp_t, ra_t)
 	var mu := Trajectory.gm_of(target_id)
 	var el := Trajectory.elements(state["r"], state["v"], mu)
-	var inbound := is_inf(float(el["period"])) and Trajectory._dot(state["r"], state["v"]) < 0.0
+	var moving_in: bool = Trajectory._dot(state["r"], state["v"]) < 0.0
+	var has_atmosphere: bool = GameState.bodies[target_id].get("atmosphere") is Dictionary
+	# (0.3.98) On the way in on an open course as before; on a closed orbit that is moving in only where the body has an atmosphere (aerobraking
+	# is then possible: aim the periapsis at the atmosphere, and the cheaper of the two plans is kept as before).
+	var inbound := moving_in and (is_inf(float(el["period"])) or has_atmosphere)
 	if not inbound:
 		TransferSolver._log("orbit change from the state: %s" % ("failed (%s)" % str(change["error"]) if change.has("error") else "%.4f km/s" % _cost(change)))
 		return change
 	# On the way in: a small burn that aims the periapsis, and the capture burn there.
-	var aimed := _aim_and_capture(state, target_id, orbit, rp_t, ra_t, sgn)
+	var aimed := _aim_and_capture(state, target_id, orbit, rp_t, rp_t, ra_t, sgn)
 	TransferSolver._log("aim and capture: %s; orbit change: %s" % [
 			("failed (%s)" % str(aimed["error"])) if aimed.has("error") else "%.4f km/s" % _cost(aimed),
 			("failed (%s)" % str(change["error"])) if change.has("error") else "%.4f km/s" % _cost(change)])
 	if aimed.has("error"):
 		return change
-	if change.has("error") or _cost(aimed) < _cost(change):
+	if change.has("error") or _cost(aimed) < _cost(change) - 0.001:   # (0.3.98: 1 m/s margin, so that noise does not turn an orbit change into a wait for the periapsis)
 		return aimed
 	return change
 
 
-static func _aim_and_capture(state: Dictionary, target_id: String, orbit: Dictionary, rp_t: float, ra_t: float, sgn: float) -> Dictionary:
+static func _aim_and_capture(state: Dictionary, target_id: String, orbit: Dictionary, aim_rp: float, rp_t: float, ra_t: float, sgn: float) -> Dictionary:
 	var peri := TransferSolver._peri_info([{"frame": target_id, "t0": float(state["t"]), "r0": state["r"], "v0": state["v"]}], target_id)
 	if peri.is_empty():
 		return {"error": "no periapsis ahead"}
 	var end_jd := float(peri["t"]) + PERI_END_MARGIN_DAYS
-	var solved := TransferSolver._newton(state, [0.0, 0.0], target_id, rp_t, end_jd)
+	var solved := TransferSolver._newton(state, [0.0, 0.0], target_id, aim_rp, end_jd)
 	if solved.is_empty():
 		return {"error": "the periapsis could not be aimed"}
 	var ctx := {"origin": target_id, "target": target_id, "frame": target_id, "up": false, "sibling": false, "orbit": orbit,
@@ -1593,7 +1692,9 @@ static func _plan_up(state: Dictionary, target_id: String, orbit: Dictionary, rp
 		var burn_state := {"frame": origin, "t": float(escape["t"]), "r": rv[0], "v": rv[1]}
 		var t_arr := t0 + tof
 		var end_jd := t_arr + TransferSolver.FLIGHT_MARGIN_UP_DAYS
+		TransferSolver.aim_sense = sgn   # (0.3.100) the course passes Earth on the side of the wanted orbit
 		var solved := TransferSolver._newton(burn_state, escape["dv"], target_id, rp_t, end_jd)
+		TransferSolver.aim_sense = 0.0
 		if solved.is_empty():
 			continue
 		var ctx := {"origin": origin, "target": target_id, "frame": target_id, "up": true, "sibling": false, "orbit": orbit, "rp_t": rp_t, "ra_t": ra_t,

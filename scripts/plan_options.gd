@@ -9,7 +9,7 @@ extends RefCounted
 ## (2) the slider sets an exchange rate: cost = delta v + lambda x days, lambda on a log scale; since 0.3.59 the scale runs from the rate at
 ##     which the cheapest option wins to the rate at which the fastest one wins (lambda_range), so every position of the slider is useful;
 ## (3) options the ship cannot afford (delta v above what is on board, with the margin of 5 %) are left out, not scored badly;
-## (4) the slider starts at the knee of the curve, where more time stops saving much fuel.
+## (4) the slider starts at the least fuel (0.3.100; before: at the knee of the curve, where more time stops saving much fuel).
 
 const LAMBDA_MIN := 1.0e-5      # km/s per day at the fuel end: a month costs 0.3 m/s
 const LAMBDA_MAX := 0.1         # km/s per day at the time end: 100 m/s is worth one day
@@ -155,7 +155,7 @@ static func choose(options: Array, dv_limit: float) -> Dictionary:
 		last = {"front": _summary(front_list), "index": 0, "slider": -1.0, "lambda": 0.0}
 		return front_list[0]
 	if s < 0.0:
-		s = position_for(front_list, knee(front_list))
+		s = 0.0   # (0.3.100, Jon) the slider starts at the least fuel, not at the knee of the curve (position_for(front_list, knee(front_list)) before)
 	var lam_now := lambda_at(front_list, s)
 	var index := pick(front_list, lam_now)
 	last = {"front": _summary(front_list), "index": index, "slider": s, "lambda": lam_now}

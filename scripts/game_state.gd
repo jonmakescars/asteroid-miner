@@ -538,6 +538,22 @@ static func can_abort_mission() -> bool:
 	return _next_burn_start() > 0.0   # (with no burn left in the plan there is nothing to cancel)
 
 
+## (0.3.109) The earliest moment a new course can start from the course the ship is on at jd: jd itself, or, while the ship turns for an aerobraking pass
+## or flies it at jd, the end of that pass (the ship runs on rails: the state after the pass is known, and the planner can be used before and during it).
+static func plan_base_jd(jd: float) -> float:
+	var base := jd
+	for _n in 8:
+		var moved := false
+		for window: Dictionary in manoeuvre_windows():
+			if bool(window.get("is_pass", false)) and base >= float(window["t0"]) - float(window["lead"]) and base <= float(window["t1"]):
+				base = float(window["t1"]) + 1.0 / 86400.0
+				moved = true
+				break
+		if not moved:
+			break
+	return base
+
+
 ## (0.3.82) The burn (not a pass) the ship is turning for or flying now: its window, with the index of its leg; {} if there is none.
 static func _burn_window_now() -> Dictionary:
 	for window: Dictionary in manoeuvre_windows():

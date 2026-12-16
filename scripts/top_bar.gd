@@ -49,6 +49,7 @@ func setup(current_scene: String, view_text: String) -> void:
 	add_child(scroll)
 	scroll.get_v_scroll_bar().custom_minimum_size.x = 16
 	scroll.gui_input.connect(_on_scroll_input)
+	TouchScroll.attach(scroll)   # (0.3.103) a finger that starts on a slider or a box can scroll the bar too
 	box = VBoxContainer.new()
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	box.add_theme_constant_override("separation", STATUS_ITEM_GAP)
