@@ -12,6 +12,7 @@ signal view_pressed
 const SCREENS := [
 	["Map", "res://main.tscn"],
 	["Ship design", "res://ship_design.tscn"],
+	["Bodies", "res://body_index.tscn"],
 	["Settings", "res://settings.tscn"],
 	["Menu", "res://menu.tscn"],
 ]

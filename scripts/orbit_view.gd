@@ -41,6 +41,7 @@ const MIN_SUN_FIT := 0.25          # the most it can be zoomed out: this fractio
 const PAN_DELAY_MS := 250          # one-finger dragging is blocked this long after a zoom
 const DRAG_START_PX := 12.0        # a finger that moves this far is dragging the view, not tapping
 const SNAP_OUT := 0.6667           # zooming out until the view is 50% wider than a body's own view switches to the view of the body it orbits
+const SHIP_TAP_REACH_PX := 48.0   # (0.4.2) about a finger width: a tap this close to another ship selects it
 const TAP_REACH_PX := 26.0         # a tap this close to a body (besides its size) counts as a tap on it
 const VIEW_HYSTERESIS := 1.15     # the auto view switches outwards at this multiple of the distance it switched in at
 
@@ -161,6 +162,7 @@ var aero_auto_button: Button   # (0.3.42) greyed out with the rest of the aerobr
 var abort_dialog: ConfirmationDialog
 var abort_was_paused := false   # (0.3.86) whether the game was paused when the abort dialog opened
 var lost_overlay: ShipLostOverlay
+var event_dialog: EventDialog   # (0.4.2) the dialog for an event of a ship that is not selected
 var skip_button: Button
 var refuel_button: Button
 var deploy_button: Button
@@ -564,6 +566,12 @@ func _gui_input(event: InputEvent) -> void:
 	if dragged or Time.get_ticks_msec() - gesture_ms < 350:
 		dragged = false
 		return
+	var tapped_ship := _other_ship_at(click.position)
+	if tapped_ship >= 0:
+		# (0.4.2) A tap on another ship in the space the view is in selects it (the selected ship is not in the list: a tap on it zooms as before).
+		if GameState.switch_ship(tapped_ship):
+			_goto("res://main.tscn")
+			return
 	var hit := _body_at(click.position)
 	# A body so big that it fills the bottom of the screen must not swallow the taps for the time controls there.
 	if hit != "" and hit != SHIP_FOCUS and click.position.y >= size.y * 0.67 \
@@ -616,6 +624,47 @@ func _view_centre() -> Vector2:
 ## Where a body is on the screen.
 func _screen_of(id: String) -> Vector2:
 	return _to_screen(GameState.body_rel_to(cam_body, id, time_jd) - cam_offset, _view_centre(), cam_scale)
+
+
+## (0.4.2) The index of the ship (not the selected one) under a tap, or -1. Only ships in the same space as the view (the body the camera is about) count:
+## a tap on Earth in the solar system view does not select a ship that orbits Earth.
+func _other_ship_at(point: Vector2) -> int:
+	if cam_body == "" or anim_target != "":
+		return -1
+	var best := -1
+	var best_distance := INF
+	for marker: Dictionary in GameState.other_ship_markers(cam_body, time_jd):
+		if str(marker["context"]) != cam_body:
+			continue
+		var p := _to_screen((marker["pos"] as Vector2) - cam_offset, _view_centre(), cam_scale)
+		var distance := p.distance_to(point)
+		if distance <= SHIP_TAP_REACH_PX and distance < best_distance:
+			best = int(marker["index"])
+			best_distance = distance
+	return best
+
+
+## (0.4.2) Shows the first event of a ship that is not selected, if there is one and no dialog is open.
+func _update_event_dialog() -> void:
+	if is_instance_valid(event_dialog) or GameState.event_dialogs.is_empty():
+		return
+	event_dialog = EventDialog.new()
+	add_child(event_dialog)
+	event_dialog.setup(GameState.event_dialogs[0] as Dictionary)
+	event_dialog.closed.connect(_on_event_closed)
+	event_dialog.jump.connect(_on_event_jump)
+
+
+func _on_event_closed() -> void:
+	GameState.event_dialogs.pop_front()
+	event_dialog.queue_free()
+
+
+func _on_event_jump() -> void:
+	var event: Dictionary = GameState.event_dialogs.pop_front()
+	event_dialog.queue_free()
+	if GameState.switch_ship(int(event["ship"])):
+		_goto("res://main.tscn")
 
 
 ## The body under a tap, or "" (the nearest one if several are close).
@@ -2022,6 +2071,7 @@ func _process(delta: float) -> void:
 		lost_overlay = ShipLostOverlay.new()
 		add_child(lost_overlay)
 		lost_overlay.play(str(event["text"]), bool(event["burn"]) and UserSettings.flag("animations"))
+	_update_event_dialog()
 	_update_auto_frame()
 	_update_context_zoom()
 	_update_camera(delta)
@@ -2517,6 +2567,7 @@ func _draw_map() -> void:
 			_draw_scene(id, _screen_of(id), cam_scale)
 	line_alpha = 1.0
 	marker_alpha = 1.0
+	_draw_other_ships(centre)
 	if GameState.ship_lost:
 		return   # the ship and its course are gone
 	_draw_ship_orbit(half_extent)
@@ -2585,6 +2636,17 @@ func _draw_map() -> void:
 		draw_colored_polygon(PackedVector2Array([p + Vector2(0, -7), p + Vector2(6, 5), p + Vector2(-6, 5)]), triangle)
 	if ship_marker_ok:
 		draw_string(ThemeDB.fallback_font, p + Vector2(10, 22), GameState.ship_name, HORIZONTAL_ALIGNMENT_LEFT, -1, UserSettings.map_text_px(16), Color.WHITE)
+
+
+## (0.4.1) The ships that are not selected: a small grey triangle and the name.
+func _draw_other_ships(centre: Vector2) -> void:
+	var grey := Color(0.6, 0.65, 0.75)
+	for marker: Dictionary in GameState.other_ship_markers(cam_body, time_jd):
+		var p := _to_screen((marker["pos"] as Vector2) - cam_offset, centre, cam_scale)
+		if not (is_finite(p.x) and is_finite(p.y)) or absf(p.x) >= SHIP_MARKER_MAX_PX or absf(p.y) >= SHIP_MARKER_MAX_PX:
+			continue
+		draw_colored_polygon(PackedVector2Array([p + Vector2(0, -6), p + Vector2(5, 4), p + Vector2(-5, 4)]), grey)
+		draw_string(ThemeDB.fallback_font, p + Vector2(10, 22), str(marker["name"]), HORIZONTAL_ALIGNMENT_LEFT, -1, UserSettings.map_text_px(14), grey)
 
 
 ## More points for a line that is much bigger than the screen, so that its corners do not show.

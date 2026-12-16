@@ -93,6 +93,12 @@ static var ship_context_id := ""                        # the body whose space t
 static var facilities: Dictionary = {}
 static var budget_eur := 0.0
 
+# (0.4.1) Several ships. ships has one entry per ship, {"state": Dictionary}. The variables above (legs, plan, ... ship_context_id) are the working copy
+# of the active ship (the selected one); its entry is brought up to date only when the ship is switched (switch_ship). The time, the budget and the
+# facilities are shared by all ships.
+static var ships: Array = []
+static var active_ship := 0
+
 # Per-screen choices that are kept when switching screens.
 static var view_frame_index := 0
 static var view_target_id := "moon"
@@ -168,6 +174,252 @@ static func reset_mission() -> void:
 	facilities = {}
 	for entry in start_facilities:
 		create_facility(str(entry["type"]), str(entry["body"]))
+	# (0.4.1) The two starting ships: the first in the parking orbit round Earth (above), the second in a circular orbit round the Moon.
+	active_ship = 0
+	load_ship_design()
+	var first := _capture_ship()
+	ships = [{"state": first}, {"state": _second_ship_state(first)}]
+	event_list = []
+	event_list_valid = false
+	event_dialogs = []
+
+
+## (0.4.1) The state of the second starting ship: the design of the first, in a circular orbit round the Moon, with full tanks and nothing planned.
+static func _second_ship_state(first: Dictionary) -> Dictionary:
+	var second: Dictionary = first.duplicate()
+	var moon_gm := float(bodies["moon"]["gm_km3_s2"])
+	var radius := float(bodies["moon"]["radius_km"]) + float(bodies["moon"]["default_orbit_altitude_km"])
+	var segment := TransferPlanner.circular_segment(radius, moon_gm, start_jd, 0.0)
+	second["legs"] = [{"parent": "moon", "segment": segment, "t_start": start_jd, "label": "Orbit around Moon", "kind": "orbit"}]
+	second["plan"] = {}
+	second["saved_plan"] = {}
+	second["route_draft"] = {}
+	second["target_orbits"] = {}
+	second["message"] = ""
+	second["abort_pending_t"] = -1.0
+	second["ship_lost"] = false
+	second["lost_event"] = {}
+	second["cargo"] = []
+	second["ship_name"] = "%s 2" % str(first["ship_name"])
+	second["ship_fuel_kg"] = float(first["ship_fuel_capacity_kg"])
+	second["ship_burned"] = false
+	second["shield_used_mj_m2"] = 0.0
+	second["ship_health"] = 1.0
+	second["ship_context_id"] = ""
+	return second
+
+
+## (0.4.1) Everything that belongs to the active ship, as a dictionary (the containers are not copied: the working copy is replaced, not changed, when
+## another ship is made active).
+static func _capture_ship() -> Dictionary:
+	return {
+		"legs": legs, "plan": plan, "saved_plan": saved_plan, "route_draft": route_draft, "target_orbits": target_orbits, "message": message,
+		"abort_pending_t": abort_pending_t, "ship_lost": ship_lost, "lost_event": lost_event, "ship_name": ship_name, "cargo": cargo,
+		"ship_dv_kms": ship_dv_kms, "ship_payload_kg": ship_payload_kg, "ship_fuel_capacity_kg": ship_fuel_capacity_kg, "ship_ve_ms": ship_ve_ms,
+		"ship_thrust_kn": ship_thrust_kn, "ship_dry_kg": ship_dry_kg, "ship_shield_cm": ship_shield_cm, "ship_shield_area_m2": ship_shield_area_m2,
+		"shield_used_mj_m2": shield_used_mj_m2, "ship_g_limit": ship_g_limit, "ship_health": ship_health, "ship_fuel_kg": ship_fuel_kg,
+		"ship_burned": ship_burned, "ship_dv_source": ship_dv_source, "ship_context_id": ship_context_id,
+	}
+
+
+static func _restore_ship(state: Dictionary) -> void:
+	legs = state["legs"]
+	plan = state["plan"]
+	saved_plan = state["saved_plan"]
+	route_draft = state["route_draft"]
+	target_orbits = state["target_orbits"]
+	message = str(state["message"])
+	abort_pending_t = float(state["abort_pending_t"])
+	ship_lost = bool(state["ship_lost"])
+	lost_event = state["lost_event"]
+	ship_name = str(state["ship_name"])
+	cargo = state["cargo"]
+	ship_dv_kms = float(state["ship_dv_kms"])
+	ship_payload_kg = float(state["ship_payload_kg"])
+	ship_fuel_capacity_kg = float(state["ship_fuel_capacity_kg"])
+	ship_ve_ms = float(state["ship_ve_ms"])
+	ship_thrust_kn = float(state["ship_thrust_kn"])
+	ship_dry_kg = float(state["ship_dry_kg"])
+	ship_shield_cm = float(state["ship_shield_cm"])
+	ship_shield_area_m2 = float(state["ship_shield_area_m2"])
+	shield_used_mj_m2 = float(state["shield_used_mj_m2"])
+	ship_g_limit = float(state["ship_g_limit"])
+	ship_health = float(state["ship_health"])
+	ship_fuel_kg = float(state["ship_fuel_kg"])
+	ship_burned = bool(state["ship_burned"])
+	ship_dv_source = str(state["ship_dv_source"])
+	ship_context_id = str(state["ship_context_id"])
+
+
+## (0.4.1) Makes another ship the active (selected) one: the working copy of the ship that was active is stored, and the one of the new ship is loaded.
+## The planners' own settings of the screen that was open (the aerobraking request, the fly-by, the slider) belong to the ship that was open and are reset.
+static func switch_ship(index: int) -> bool:
+	if index < 0 or index >= ships.size() or index == active_ship:
+		return false
+	(ships[active_ship] as Dictionary)["state"] = _capture_ship()
+	active_ship = index
+	_restore_ship((ships[index] as Dictionary)["state"])
+	AeroBraking.request = {"mode": "auto"}
+	AeroBraking.reserve_kms = 0.0
+	FlightPlanner.flyby_mode = false
+	PlanOptions.slider = -1.0
+	PlanOptions.last = {}
+	event_list_valid = false
+	for _n in 3:
+		_tick_ship()   # (the events that happened to this ship while it was not selected are carried out)
+	return true
+
+
+## (0.4.1) One line of data per ship for the body index: {index, name, body (the body of the orbit or the frame of the flight), in_flight, label, lost, active}.
+static func ship_summaries() -> Array:
+	var out: Array = []
+	for i in ships.size():
+		var state: Dictionary = _capture_ship() if i == active_ship else (ships[i] as Dictionary)["state"]
+		var ship_legs: Array = state["legs"]
+		var leg: Dictionary = ship_legs[_leg_index_in(ship_legs, time_jd)]
+		out.append({"index": i, "name": str(state["ship_name"]), "body": str(leg["parent"]), "in_flight": str(leg["kind"]) != "orbit",
+				"label": str(leg["label"]), "lost": bool(state["ship_lost"]), "active": i == active_ship})
+	return out
+
+
+## (0.4.1) The ships that are not the active one, as {name, pos} with the position (km) relative to the body frame_id, for the markers on the map.
+static func other_ship_markers(frame_id: String, jd: float) -> Array:
+	var out: Array = []
+	for i in ships.size():
+		if i == active_ship:
+			continue
+		var state: Dictionary = (ships[i] as Dictionary)["state"]
+		if bool(state["ship_lost"]):
+			continue
+		var ship_legs: Array = state["legs"]
+		var leg: Dictionary = ship_legs[_leg_index_in(ship_legs, jd)]
+		out.append({"name": str(state["ship_name"]), "pos": leg_rel_with_offsets(leg, frame_id, jd), "index": i, "context": str(leg["parent"])})
+	return out
+
+
+# ---------------------------------------------------------------- (0.4.2) events of the other ships
+# The ships that are not selected stay on rails. One list holds what is going to happen to them: {t (jd), ship (index), kind, text}. The time loop only looks
+# at its first entry (and at the first one that pauses the game); when time reaches an entry, the ship is brought up to date (_tick_ship, with the ship swapped in
+# as the working copy for a moment), a dialog entry is made for the map, and the game pauses if the setting for that kind says so.
+const EVENT_HORIZON_DAYS := 120.0   # the list looks this far ahead and is made again after that (or when ships are switched)
+const EVENT_PAUSE_SETTING := {
+	"loss": "pause_event_loss", "atmosphere": "pause_event_atmosphere", "burn": "pause_event_burn",
+	"arrival": "pause_event_arrival", "context": "pause_event_context",
+}
+static var event_list: Array = []
+static var event_list_valid := false
+static var event_list_until := 0.0
+static var event_dialogs: Array = []   # events waiting for the dialog of the map: {ship, name, kind, t, text}
+
+
+## Makes the stored state of another ship the working copy; returns the working copy that was there (to be given to _leave_ship).
+static func _enter_ship(index: int) -> Dictionary:
+	var saved := _capture_ship()
+	_restore_ship((ships[index] as Dictionary)["state"])
+	return saved
+
+
+static func _leave_ship(index: int, saved: Dictionary) -> void:
+	(ships[index] as Dictionary)["state"] = _capture_ship()
+	_restore_ship(saved)
+
+
+static func _event(t: float, index: int, kind: String, text: String) -> Dictionary:
+	return {"t": t, "ship": index, "kind": kind, "text": text}
+
+
+## What is going to happen to one ship that is not selected, within the horizon.
+static func _events_of_ship(index: int) -> Array:
+	var out: Array = []
+	var saved := _enter_ship(index)
+	var name := ship_name
+	if not ship_lost:
+		var lost_at := _loss_time()
+		if lost_at > time_jd:
+			out.append(_event(lost_at, index, "loss", "%s is lost." % name))
+		var running := running_plan()
+		if not running.is_empty() and bool(running.get("committed", false)):
+			var outcome := str(running.get("outcome", "ok"))
+			if not outcome in ["crash", "burn_up"]:
+				var end_t := _plan_finish_time(running)
+				if end_t > time_jd:
+					out.append(_event(end_t, index, "loss" if outcome == "too_slow" else "arrival",
+							"%s: the manoeuvre to %s ends." % [name, str(running.get("target_name", ""))]))
+		var entry := _next_atmosphere_entry()
+		var decay_entry := _next_decay_entry(time_jd + EVENT_HORIZON_DAYS)
+		if decay_entry > 0.0 and (entry < 0.0 or decay_entry < entry):
+			entry = decay_entry
+		if entry > time_jd:
+			out.append(_event(entry, index, "atmosphere", "%s reaches an atmosphere." % name))
+		for window: Dictionary in manoeuvre_windows():
+			if bool(window.get("is_pass", false)):
+				continue
+			if float(window["t0"]) > time_jd:
+				out.append(_event(float(window["t0"]), index, "burn", "%s starts a burn: %s." % [name, str(window["label"])]))
+				break
+		if abort_pending_t > time_jd:
+			out.append(_event(abort_pending_t, index, "burn", "%s: the cancelled burn would start now, the mission is aborted." % name))
+		var context_t := _next_context_entry(time_jd + EVENT_HORIZON_DAYS)
+		if context_t > time_jd:
+			out.append(_event(context_t, index, "context", "%s enters the space of a smaller body." % name))
+	_leave_ship(index, saved)
+	return out
+
+
+static func _ensure_event_list() -> void:
+	if event_list_valid and time_jd < event_list_until:
+		return
+	event_list = []
+	for i in ships.size():
+		if i != active_ship:
+			event_list.append_array(_events_of_ship(i))
+	event_list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["t"]) < float(b["t"]))
+	event_list_valid = true
+	event_list_until = time_jd + EVENT_HORIZON_DAYS
+
+
+## The time of the first event that pauses the game (by the settings), or -1.
+static func _next_pause_event_t() -> float:
+	if ships.size() < 2:
+		return -1.0
+	_ensure_event_list()
+	for event: Dictionary in event_list:
+		if UserSettings.flag(str(EVENT_PAUSE_SETTING[str(event["kind"])])):
+			return float(event["t"])
+	return -1.0
+
+
+## Carries out the events whose time has come.
+static func _process_events() -> void:
+	if ships.size() < 2:
+		return
+	_ensure_event_list()
+	while not event_list.is_empty() and float((event_list[0] as Dictionary)["t"]) <= time_jd:
+		_fire_event(event_list[0] as Dictionary)
+		event_list_valid = false   # (the other entries of that ship are out of date now)
+		_ensure_event_list()
+
+
+static func _fire_event(event: Dictionary) -> void:
+	var index := int(event["ship"])
+	var kept_paused := paused
+	var kept_warp := warp_index
+	var saved := _enter_ship(index)
+	for _n in 3:
+		_tick_ship()
+	var kind := str(event["kind"])
+	var text := str(event["text"])
+	if kind == "context" and bodies.has(ship_context_id):
+		text = "%s enters the space of %s." % [ship_name, str(bodies[ship_context_id]["name"])]
+	elif (kind == "loss" or kind == "arrival") and message != "":
+		text = message
+	var name := ship_name
+	_leave_ship(index, saved)
+	paused = kept_paused   # (the loss of a ship pauses the working ship; whether the game pauses is decided by the setting)
+	warp_index = kept_warp
+	event_dialogs.append({"ship": index, "name": name, "kind": kind, "t": float(event["t"]), "text": text})
+	if UserSettings.flag(str(EVENT_PAUSE_SETTING[kind])):
+		paused = true
 
 
 ## Reads the ship's name, delta-v and tank data from the ship design screen's saved design.
@@ -177,7 +429,8 @@ static func load_ship_design() -> void:
 		if typeof(parsed) == TYPE_DICTIONARY and parsed.has("total_dv_ms"):
 			ship_dv_kms = float(parsed["total_dv_ms"]) / 1000.0
 			ship_dv_source = "from the ship design screen"
-			ship_name = str(parsed.get("name", ship_name))
+			if active_ship == 0:
+				ship_name = str(parsed.get("name", ship_name))   # (0.4.1) the other ships keep their own names
 			ship_payload_kg = float(parsed.get("payload_kg", ship_payload_kg))
 			if parsed.has("propellant_kg") and parsed.has("ve_eff_ms"):
 				ship_fuel_capacity_kg = float(parsed["propellant_kg"])
@@ -356,8 +609,19 @@ static func advance(delta: float) -> void:
 			time_jd = maxf(time_jd, abort_pending_t)   # stop exactly where the cancelled burn would start
 		elif lost_at > 0.0 and time_jd + step >= lost_at:
 			time_jd = maxf(time_jd, lost_at)   # stop exactly where the ship blows up
+		elif _next_pause_event_t() > 0.0 and time_jd + step >= _next_pause_event_t():
+			time_jd = maxf(time_jd, _next_pause_event_t())   # (0.4.2) stop exactly at an event of another ship that pauses the game
 		else:
 			time_jd += step
+	_tick_ship()
+	_process_events()
+	_update_facilities()
+
+
+## (0.4.2) What happens to the working ship because time has passed: a cancelled burn takes effect, the context, the decay of the orbit, the running
+## plan (fuel, the end of the plan, the loss of the ship) and the end of a free flight on a body. Called for the active ship every frame and, through
+## _fire_event, for another ship when something happens to it.
+static func _tick_ship() -> void:
 	if abort_pending_t > 0.0 and time_jd >= abort_pending_t:
 		_finish_abort()
 	update_ship_context(time_jd)
@@ -410,7 +674,6 @@ static func advance(delta: float) -> void:
 			message = str(tail["hit_text"])   # (0.3.73) burned up in an atmosphere
 		_lose_ship(message, bool(tail.get("hit_burn", false)))
 		warp_index = 0
-	_update_facilities()
 
 
 ## (0.3.88) The end of a fly-by plan (its one burn): the plan is over and the ship flies on from the state it has, pulled by the bodies it passes
@@ -1299,9 +1562,14 @@ static func _ancestors(id: String) -> Array:
 
 
 static func leg_index_at(jd: float) -> int:
+	return _leg_index_in(legs, jd)
+
+
+## (0.4.1) The index of the leg of a list of legs (of any ship) that is flown at jd.
+static func _leg_index_in(leg_list: Array, jd: float) -> int:
 	var chosen := 0
-	for i in legs.size():
-		if float(legs[i]["t_start"]) <= jd:
+	for i in leg_list.size():
+		if float((leg_list[i] as Dictionary)["t_start"]) <= jd:
 			chosen = i
 	return chosen
 

@@ -68,6 +68,12 @@ func _ready() -> void:
 	_add_section(rows, "Colours")
 	_add_check(rows, "colour_blind", "Colour-blind-friendly colours",
 			"Replaces the orange and red of warnings and the green and blue of the ship orbit and the planned course.")
+	_add_section(rows, "Events of other ships")
+	_add_check(rows, "pause_event_loss", "Pause when a ship is lost", "Applies to ships that are not selected. A dialog with the event is shown in any case; it has a button to jump to the ship.")
+	_add_check(rows, "pause_event_atmosphere", "Pause when a ship reaches an atmosphere")
+	_add_check(rows, "pause_event_burn", "Pause when a ship starts a burn")
+	_add_check(rows, "pause_event_arrival", "Pause when a ship finishes a manoeuvre")
+	_add_check(rows, "pause_event_context", "Pause when a ship enters the space of a smaller body")
 	_add_section(rows, "Labels")
 	_add_check(rows, "show_body_names", "Show body names")
 	_add_check(rows, "show_moon_orbits", "Show the orbits of moons")

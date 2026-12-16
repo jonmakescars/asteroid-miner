@@ -1383,3 +1383,24 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - The message "A new course cannot be planned until the pass is over" is gone.
 - Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
 - Build label: Alpha v0.3.110 Testing
+
+## 0.4.1 - Several ships: data model, ship list in the body index
+- GameState: `ships` (one {"state": ...} per ship) and `active_ship`. The existing per-ship variables (legs, plan, fuel, design values ...) stay the working copy of the selected ship; `_capture_ship()` / `_restore_ship()` copy them into / out of a ship's record, `switch_ship(index)` stores the old ship, loads the new one and resets the planners' own settings (aerobraking request, fly-by mode, slider, last options).
+- `reset_mission()` creates two ships: ship 1 in the circular parking orbit round Earth, "<name> 2" in a circular orbit round the Moon (default altitude 100 km), same design, full tanks, nothing planned.
+- `ship_summaries()` (name, body, in flight, lost, selected) and `other_ship_markers(frame, jd)` (positions of the other ships) for the screens.
+- `load_ship_design()` only takes the name from the design file for ship 1; the design screen edits only the selected ship's values for now (one design file for all).
+- New screen body_index.tscn / scripts/body_index_view.gd ("Bodies" in the top bar and the menu): bodies in a tree (sun, planets by orbit size, moons below), ships listed under the body they orbit ("(in flight)" while not on an orbit), a ship button selects it and opens the map.
+- OrbitView._draw_other_ships: the other ships as grey triangles with their names.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/top_bar.gd, scripts/menu_view.gd, scripts/body_index_view.gd (new), body_index.tscn (new), data/DATA_NOTES.md
+- Build label: Alpha v0.4.1 Testing
+
+## 0.4.2 - Event list for the ships that are not selected, event dialog, tap to select a ship
+- GameState.advance: the part that applies the passing of time to the working ship is now `_tick_ship()` (unchanged code, moved), so it can also be run for another ship.
+- Event list (`event_list`, made by `_ensure_event_list`, valid for 120 days or until a ship is switched/an event fired): entries {t, ship, kind, text} for every ship that is not selected, made with the existing finders with the ship swapped in as the working copy for a moment (`_enter_ship` / `_leave_ship`): loss (`_loss_time`), end of the running plan (arrival, or loss for "too_slow"), atmosphere entry (`_next_atmosphere_entry`, `_next_decay_entry`), the next burn window (not aerobraking passes), a cancelled burn taking effect (`abort_pending_t`), entering the space of a smaller body (`_next_context_entry`).
+- `_process_events()` (end of every advance): entries whose time has come are carried out with `_fire_event`: the ship is brought up to date with `_tick_ship()` (3 times), a dialog entry is added to `event_dialogs`, and the game pauses if the setting for the kind says so. The time step stops exactly at the first entry that pauses the game (`_next_pause_event_t`). `paused` and `warp_index` of the working ship are restored after the tick (a lost ship pauses only through the setting).
+- switch_ship: the newly selected ship is brought up to date (`_tick_ship` x3) and the event list is made again.
+- Settings (Events of other ships): pause_event_loss (on), pause_event_atmosphere (on), pause_event_burn, pause_event_arrival, pause_event_context (off). The dialog is shown for every event.
+- New EventDialog (scripts/event_dialog.gd): title (ship, date), text, Close and "Jump to ship" (switches ship and reloads the map; also closes the dialog). OrbitView shows the first entry of `event_dialogs`.
+- Tap to select: OrbitView._other_ship_at: a tap within 48 px of another ship's marker selects it, only if the ship is in the same space as the camera (its leg's parent is the camera body); the selected ship is not in the list, so a tap on it zooms as before.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/user_settings.gd, scripts/settings_view.gd, scripts/menu_view.gd, scripts/event_dialog.gd (new), data/DATA_NOTES.md
+- Build label: Alpha v0.4.2 Testing

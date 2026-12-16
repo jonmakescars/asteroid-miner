@@ -30,6 +30,11 @@ const DEFAULTS := {
 	"show_new_course": true,   # (0.3.1, a test) draws the course of the new trajectory core in orange next to the old lines
 	"frame_cap": 60.0,         # frames per second: 30.0 or 60.0
 	"camera_blocks_center": false,   # a least width of the gap in the top bar (front camera); off since 0.2.26; takes effect when a screen is opened
+	"pause_event_loss": true,         # (0.4.2) events of ships that are not selected: does the game pause? (a dialog is shown in any case)
+	"pause_event_atmosphere": true,
+	"pause_event_burn": false,
+	"pause_event_arrival": false,
+	"pause_event_context": false,
 	"lighting_shader": true,   # false: bodies and ship are drawn flat, without light and shadow
 }
 
