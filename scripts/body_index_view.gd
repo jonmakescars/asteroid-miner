@@ -40,7 +40,7 @@ func _ready() -> void:
 	_add_body(rows, "sun", 0, summaries)
 
 	var back_button := Button.new()
-	back_button.text = "Back to the map"
+	back_button.text = "Back"
 	back_button.custom_minimum_size = Vector2(200, 48)
 	back_button.pressed.connect(_on_back)
 	column.add_child(back_button)
@@ -66,6 +66,8 @@ func _add_body(rows: VBoxContainer, id: String, depth: int, summaries: Array) ->
 			text += " (in flight)"
 		if bool(summary["lost"]):
 			text += " (lost)"
+		if str(summary["docked_with"]) != "":
+			text += " (docked with %s)" % str(summary["docked_with"])
 		if bool(summary["active"]):
 			text += "  - selected"
 		button.text = text
@@ -77,7 +79,7 @@ func _add_body(rows: VBoxContainer, id: String, depth: int, summaries: Array) ->
 		rows.add_child(ship_row)
 	var children: Array = []
 	for other_id: String in GameState.bodies:
-		if str(GameState.bodies[other_id].get("parent", "")) == id:
+		if str(GameState.bodies[other_id].get("parent", "")) == id and str(GameState.bodies[other_id].get("type", "")) != "ship":
 			children.append(other_id)
 	children.sort_custom(func(a: String, b: String) -> bool: return _orbit_size(a) < _orbit_size(b))
 	for child_id: String in children:
@@ -96,5 +98,8 @@ func _select_ship(index: int) -> void:
 	get_tree().change_scene_to_file(MAP_SCENE)
 
 
+## Back: to the screen the list was opened from (the orbit map or the menu).
 func _on_back() -> void:
-	get_tree().change_scene_to_file(MAP_SCENE)
+	var target := UserSettings.bodies_return
+	UserSettings.bodies_return = MAP_SCENE
+	get_tree().change_scene_to_file(target)

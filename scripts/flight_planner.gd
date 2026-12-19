@@ -396,6 +396,7 @@ static func destinations(origin_id: String) -> Array:
 	for id in children["sun"]:
 		if id != origin_id and not result.has(id):
 			result.append(id)
+	result.append_array(GameState.ship_target_ids(origin_id))   # (0.4.7) the other ships in a circular orbit round this body
 	# The moons of the other planets (on the way to them the ship aerobrakes at the planet, see _plan_via_planet).
 	for planet in children["sun"]:
 		if str(planet) == origin_id or str(planet) == str(origin_parent):
@@ -600,6 +601,8 @@ const RENDEZVOUS_MOONS := ["phobos", "deimos"]
 const PHASE_MAX_REVS := 8             # the phasing orbit is flown at most this many times (the more, the smaller the burns)
 const PHASE_PERI_MARGIN_KM := 100.0   # a lower phasing orbit keeps its periapsis this far above the top of the atmosphere
 const PHASE_APO_MAX_FACTOR := 3.0     # a higher phasing orbit reaches at most this many times the radius of the rendezvous orbit
+const SAME_ORBIT_KM := 3.0            # (0.4.10) a ship whose orbit differs from the target ship's by less than this (km, the rendezvous point is 1 km inside the target) phases in its own orbit; with a larger difference the direct transfer ends at the target
+const PHASE_CIRCULAR_KM := 2.0        # (0.4.10) the ship that phases must be in a circular orbit, to within this difference of the apsides (km)
 const PHASE_RESERVE_SHARE := 1.1      # the propellant kept back for stage 2 during aerobraking: the worst phasing cost + 10 %
 
 
@@ -611,7 +614,7 @@ const PHASE_RESERVE_SHARE := 1.1      # the propellant kept back for stage 2 dur
 ## into a faster (lower) or slower (higher) orbit that is flown N times, and a burn back into the circular orbit at the same point at the
 ## time the moon is there. At a Lagrange point the station keeping is free (not implemented yet: the ship drifts away from the point).
 static func rendezvous_ok(moon_id: String) -> bool:
-	return RENDEZVOUS_MOONS.has(moon_id)
+	return RENDEZVOUS_MOONS.has(moon_id) or GameState.is_ship_target(moon_id)   # (0.4.7) another ship in a circular orbit is a target like the moons
 
 
 static func _phase_min_periapsis(host: Dictionary) -> float:
@@ -692,7 +695,7 @@ static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionar
 	var radius := float(host["radius_km"])
 	var a := float(segment["semi_major_axis_km"])
 	var e := float(segment["eccentricity"])
-	if not OrbitControl.is_circular(a * (1.0 - e), a * (1.0 + e)):
+	if 2.0 * a * e >= PHASE_CIRCULAR_KM:
 		return {"error": "The rendezvous with %s needs the ship in a circular orbit round %s." % [str(moon["name"]), str(host["name"])]}
 	var way := Kepler.direction(segment)
 	var moon_segment: Dictionary = (moon["orbit_segments"] as Array)[0]
@@ -775,9 +778,11 @@ static func _rendezvous_setup(moon_id: String, target_orbit: Dictionary) -> Dict
 	moon_orbit["dir"] = -1 if int(moon_orbit.get("dir", 1)) < 0 else 1
 	var offset_km := maxf(pair.x, 1.0)   # (the altitude of the orbit of the moon is the distance of the rendezvous point from it, towards the host)
 	var r_s := float((moon["orbit_segments"] as Array)[0]["semi_major_axis_km"]) - offset_km
-	if r_s < _phase_min_periapsis(host):
+	if r_s < _phase_min_periapsis(host) and not GameState.is_ship_target(moon_id):   # (0.4.14) a ship that is already there can be met in a low orbit
 		return {"error": "The rendezvous point is too low above %s." % str(host["name"])}
 	var host_orbit := {"rp_alt_km": r_s - radius, "ra_alt_km": r_s - radius + OrbitControl.EPS, "offset_deg": 0.0, "dir": GameState.natural_orbit_dir(host_id)}
+	if GameState.is_ship_target(moon_id):
+		host_orbit["dir"] = Kepler.direction((moon["orbit_segments"] as Array)[0])   # (0.4.12) the rendezvous orbit runs the way the target ship does
 	var reserve := rendezvous_reserve_kms(host, moon, r_s)
 	TransferSolver._log("rendezvous with %s: orbit round %s at %.0f km, reserve for the phasing %.0f m/s" % [moon_id, host_id, r_s, reserve * 1000.0])
 	return {"host_id": host_id, "moon_orbit": moon_orbit, "r_s": r_s, "host_orbit": host_orbit, "reserve": reserve}
@@ -794,14 +799,51 @@ static func _add_via_fields(stage1: Dictionary, moon_id: String, setup: Dictiona
 
 
 static func plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
+	if not GameState.is_ship_target(moon_id):
+		return _plan_rendezvous_route(origin_id, segment, moon_id, t_start, target_orbit)
+	# (0.4.13) A target ship in a decaying orbit (passes through the atmosphere lower its orbit): the plan aims at the orbit it will have when the
+	# rendezvous happens. The route is worked out with the orbit now, then again with the orbit at the end of that route (twice), and carries a warning.
+	var decay := GameState.ship_target_decay(moon_id)
+	var result := {}
+	var aim_t := t_start
+	for _round in (3 if bool(decay["decaying"]) else 1):
+		(GameState.bodies[moon_id] as Dictionary)["orbit_segments"] = [GameState.ship_target_segment_at(moon_id, aim_t)]
+		result = _plan_rendezvous_route(origin_id, segment, moon_id, t_start, target_orbit)
+		if result.has("error") or result.has("fallback"):
+			break
+		aim_t = float(result["t_arr"])
+		var follow: Variant = result.get("follow_up")
+		if follow is Dictionary and not (follow as Dictionary).is_empty():
+			aim_t = maxf(aim_t, float((follow as Dictionary)["t_arr"]))
+	if bool(decay["decaying"]) and not result.has("error") and not result.has("fallback"):
+		var warning := "%s is in a decaying orbit: the atmosphere lowers it. The plan aims at the orbit it will have at the rendezvous." % str(GameState.bodies[moon_id]["name"])
+		if float(decay["lost_at"]) > 0.0:
+			warning += " It will be lost on %s." % GameState.date_text(float(decay["lost_at"]))
+		result["warning"] = (str(result.get("warning", "")) + " " + warning).strip_edges()
+	return result
+
+
+static func _plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
 	var setup := _rendezvous_setup(moon_id, target_orbit)
 	if setup.has("error"):
 		return setup
 	var host_id := str(setup["host_id"])
 	var r_s := float(setup["r_s"])
 	var host_orbit: Dictionary = setup["host_orbit"]
-	if origin_id == host_id:
+	if origin_id == host_id and GameState.is_ship_target(moon_id) and absf(float(segment["semi_major_axis_km"]) - r_s) < SAME_ORBIT_KM:
+		# (0.4.8) A ship in nearly the same orbit as the target ship: a transfer would hardly change the orbit, so the ship phases in the orbit it is in
+		# (a lower and faster or a higher and slower orbit that is flown N times, the slider chooses between the revolutions).
+		var phasing := plan_rendezvous(host_id, moon_id, segment, t_start)
+		if phasing.has("error"):
+			TransferSolver._log("ship rendezvous in the same orbit failed: %s" % str(phasing["error"]))
+		else:
+			phasing["via_moon_orbit"] = setup["moon_orbit"]
+		return phasing
+	var ship_target := GameState.is_ship_target(moon_id)
+	if origin_id == host_id and not ship_target:
 		# (0.3.33) A ship in a circular orbit round the planet: one transfer, timed so that it arrives at the moon's place (no phasing stage).
+		# (0.4.11) Not for a target ship: its orbit is close, so the timed transfer waits days for the right geometry (0.02 to 1.2 km/s and no real choice
+		# of time found in the 0.4.10 tests); the transfer into its orbit and the phasing there take hours and a few m/s.
 		var direct := plan_rendezvous_direct(host_id, moon_id, segment, t_start, r_s, setup["moon_orbit"])
 		if not direct.has("error"):
 			return direct
@@ -821,6 +863,11 @@ static func plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_i
 			return plan_parked(host_id, t_start, host_orbit))
 	AeroBraking.reserve_kms = 0.0
 	if stage1.has("error") or stage1.has("fallback"):
+		if ship_target and origin_id == host_id:
+			TransferSolver._log("transfer and phasing to the ship failed (%s): the direct transfer instead" % str(stage1.get("error", "fallback")))
+			var direct_ship := plan_rendezvous_direct(host_id, moon_id, segment, t_start, r_s, setup["moon_orbit"])
+			if not direct_ship.has("error"):
+				return direct_ship
 		return stage1
 	_add_via_fields(stage1, moon_id, setup)
 	return stage1

@@ -1404,3 +1404,108 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - Tap to select: OrbitView._other_ship_at: a tap within 48 px of another ship's marker selects it, only if the ship is in the same space as the camera (its leg's parent is the camera body); the selected ship is not in the list, so a tap on it zooms as before.
 - Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/user_settings.gd, scripts/settings_view.gd, scripts/menu_view.gd, scripts/event_dialog.gd (new), data/DATA_NOTES.md
 - Build label: Alpha v0.4.2 Testing
+
+## 0.4.3 - Fixes for the event dialog, tap reach setting
+- EventDialog is a full-screen Control (dimmed, blocks taps to the map) with a CenterContainer holding the panel; before, the panel sat in the top left corner.
+- The game always pauses while a dialog is open: `_fire_event` pauses (and remembers paused/warp in `event_resume_*` when the first dialog arrives); `GameState.finish_event_dialog(jumped)` pops the dialog and, after the last one, resumes as before (same warp after Close, real time after a jump; stays paused if it was paused). The settings pause_event_* now mean "stop and show a dialog for this kind" (off = silent); all default to on.
+- Event list: the end of a decaying orbit (the decay step marked "lost") is a loss event, so a ship on a decaying orbit is lost at the right time without being selected.
+- New setting ship_tap_reach (Settings > Touch, 10 to 80 px, default 48) used by OrbitView._other_ship_at.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/user_settings.gd, scripts/settings_view.gd, scripts/menu_view.gd, scripts/event_dialog.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.3 Testing
+
+## 0.4.4 - Event dialog centred and opaque, tap reach range
+- EventDialog: the control, the shade and the CenterContainer use set_anchors_and_offsets_preset(FULL_RECT) (set_anchors_preset alone left them at size 0 in the top left corner); the panel has an opaque StyleBoxFlat (dark blue, border, rounded corners).
+- ship_tap_reach: range 40 to 200 px, default 50 (was 10 to 80, 48).
+- Changed files: scripts/event_dialog.gd, scripts/user_settings.gd, scripts/settings_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.4 Testing
+
+## 0.4.5 - Starting conditions as settings
+- Settings > Starting conditions (take effect when the game is reset, i.e. at "Reset game" and at the first start): starting budget in billion EUR (start_budget_billion_eur, default 1000 = the old 1e12; start_budget_eur of settings.json is no longer used), number of starting ships (start_ship_count, 1 to 4, default 2) and the start body of each (start_ship_1..4: earth, moon, mars, phobos, deimos, ceres; defaults earth, moon, mars, earth).
+- GameState.reset_mission: ship 1 starts in `_start_leg(_start_body(1))`; ships 2.. are made by `_start_ship_state(first, body, number)` (copy of ship 1's design, full tanks, "<name> <number>", circular orbit at the body's default_orbit_altitude_km). `_second_ship_state` was renamed and generalised. The starting facilities still come from data/settings.json.
+- Changed files: scripts/game_state.gd, scripts/user_settings.gd, scripts/settings_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.5 Testing
+
+## 0.4.6 - Budget text box, Bodies screen fixes
+- Settings > Starting conditions: the starting budget is a text box (`_add_number_box`, 0 to 1000, value is multiplied by 1 billion EUR; saved on Enter or when the box is left, text that is not a number goes back to the saved value).
+- The menu loads the game data (`GameState.load_data()`) when it opens; the Bodies screen showed an empty list when it was the first screen opened after the start.
+- The Bodies screen has a "Back" button returning to the screen it was opened from (`UserSettings.bodies_return`, set by the top bar and the menu), like Settings.
+- Changed files: scripts/settings_view.gd, scripts/user_settings.gd, scripts/top_bar.gd, scripts/menu_view.gd, scripts/body_index_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.6 Testing
+
+## 0.4.7 - Another ship as a rendezvous target
+- A ship that is not selected and sits in a circular orbit round a body (last leg, kind "orbit") is a rendezvous target for the selected ship at the same body. `GameState.refresh_ship_targets()` (called when the destination picker is filled and when Calculate Route is pressed) makes an entry for it in `bodies` ("ship_<index>", type "ship": a copy of the Phobos data with the ship's name, host and circular orbit segment, radius 0.5 km, default orbit altitude `SHIP_OFFSET_KM` = 1 km = the docking tolerance). The entry is not in `children` (not drawn, not in the body list); it stays ("stale") when the ship moves on so that plans made with it keep working, but is no longer offered.
+- `FlightPlanner.rendezvous_ok` is true for ship targets, so the Phobos/Deimos rendezvous planner is used unchanged: a direct transfer timed to meet the ship (slider time against fuel), or transfer into the orbit and phasing. `destinations()` lists the ship targets of the body ("Rendezvous with <ship>").
+- Ships of type "ship" are skipped in the context loops (update_ship_context, smallest_view, _next_context_entry), the landing check of the ship design screen and the body list.
+- Lock: `GameState.ship_locked_by(index)`: the target ship of a committed rendezvous plan (or its follow-up) cannot launch a new plan until the rendezvous is over; the launch is refused with a message. Aborting the rendezvous ends the lock.
+- Not in this build: the docked state and undocking (0.4.8), events and elliptical or in-flight targets (later).
+- Changed files: scripts/game_state.gd, scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/ship_design_view.gd, scripts/body_index_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.7 Testing
+
+## 0.4.8 - Ship rendezvous: fixes from the 0.4.7 tests
+- Target not offered after arrival (found in 0.4.7): a ship that is not selected keeps a plan that ended while it was not selected until it is selected again, and `refresh_ship_targets` took that for a ship still busy. New `GameState._plan_finished_in(state)`: a plan counts as running only if committed and not yet at its finish time, or if it has a follow-up still to launch.
+- Only ships that orbit the same body the same way as the selected ship are offered (`ship_target_ids`).
+- Ships in nearly the same orbit (radius differs by less than `FlightPlanner.SAME_ORBIT_SHARE` = 2 %): the transfer of the direct planner hardly changes the orbit and gave one option, so `plan_rendezvous_route` uses the phasing planner (`plan_rendezvous`) in the orbit the ship is in: lower/faster or higher/slower orbit flown N times (1 to 8), the time/fuel slider chooses between the revolutions. Larger differences keep the direct transfer with its factors.
+- Lock dialog: `ship_locked_by` returns the index of the incoming ship. The dialog says "Awaiting rendezvous with <ship>." with "Close" (nothing happens) and "Go to <ship>" (selects that ship, time runs at normal speed, the main screen is reloaded).
+- Changed files: scripts/game_state.gd, scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.8 Testing
+
+## 0.4.9 - Ship rendezvous: fixes from the 0.4.8 tests
+- Error loop in the planner (found in 0.4.8): with "Rendezvous with <ship>" selected the planner draft's target id was a ship target ("ship_N"), which `OrbitView._frame_id` returned as the view, so the camera was set to a body that has no entry in `children` and every frame raised an error (map not drawn until Cancel). `_frame_id` now returns the body the target ship orbits.
+- Target ship not offered (found in 0.4.8, cause not certain): the target had to be circular to 10 m (`OrbitControl.is_circular`), too strict after an orbit change. A target ship now counts as circular when its apsides differ by less than twice the docking tolerance (2 km). The planning ship is still checked to 10 m.
+- Diagnosis: whenever another ship is not offered, `refresh_ship_targets` writes one line to the console ("ship target N (<name>) not offered: lost, leg kind, last leg, plan finished, apsis gap").
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.9 Testing
+
+## 0.4.10 - Ship rendezvous: fixes from the 0.4.9 tests
+- Target not offered until selected once (found in 0.4.9): `refresh_ship_targets` now brings every other ship up to the present first (`_enter_ship`, `_tick_ship` x3, `_leave_ship`, as `switch_ship` does on selection), so a plan that ended while the ship was not selected is closed before the check.
+- Ships at 2900 km and 3000 km (found in 0.4.9): phasing in the ship's own orbit ends at the ship's own radius, 100 km from the target, and gave one option. `FlightPlanner.SAME_ORBIT_KM` (3 km, was 2 % of the radius): the own-orbit phasing is only used when the orbits differ by less than that; larger differences use the direct transfer, which ends at the target.
+- The ship that phases must be circular to within `PHASE_CIRCULAR_KM` (2 km between the apsides, was 10 m); this also applies to Phobos/Deimos stage 2.
+- If the own-orbit phasing fails the reason is written to the console ("ship rendezvous in the same orbit failed: ...") to find the Test 6 failure of 0.4.9 (ship 1 could not calculate, not reproduced).
+- Changed files: scripts/game_state.gd, scripts/flight_planner.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.10 Testing
+
+## 0.4.11 - Ship rendezvous: fixes from the 0.4.10 tests
+- Ship not offered until selected once (found in 0.4.9 and 0.4.10, cause found now): the destination picker is only filled again when the body the ship orbits changes (`picker_origin`), so it kept the list from the moment of arrival. `OrbitView._process` now calls `GameState.refresh_ship_targets()` about once a second (planner closed, ship in orbit, more than one ship) and fills the picker again when the list of target ships changed (`ship_targets_seen`).
+- Rendezvous with a ship at a different altitude (found in 0.4.10: more than 4 days, 0.02 to 1.2 km/s, no real choice of time): for a target ship `plan_rendezvous_route` no longer uses the timed direct transfer first. Stage 1 is the transfer into the target's orbit (`plan_parked_here`), stage 2 the phasing there (1 to 8 revolutions, the slider chooses). If stage 1 fails the direct transfer is tried and the reason is written to the console. Phobos and Deimos keep the direct transfer. Orbits less than 3 km apart still use the phasing alone.
+- Changed files: scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.11 Testing
+
+## 0.4.12 - Docked state, fixes from the 0.4.11 tests
+- Docking: when the last plan of a rendezvous with a ship ends (not a stage 1 with the phasing still to come) `GameState._dock_after_rendezvous` docks the ship that arrived with its target: its last orbit leg takes over the orbit segment of the target ship (the two are at the same place and stay together, the 1 km offset of the rendezvous point is dropped), `docked_with` (new per-ship value, stored with the ship) is set on the arriving ship, and the message "Docked with <ship>." is made. The ships stay separate ships.
+- `docked_partner(index)` gives the ship that ship `index` is docked with (either holds the flag); `undock(index)` ends it ("Undocked from <ship>."), the ships stay on the same orbit.
+- A docked ship cannot launch a manoeuvre: the launch opens the dialog "Ship is docked" with "Undock" (the planner stays open) and "Close". A new "Undock" button in the planner row of the map is visible while the selected ship is docked.
+- The Bodies list shows "(docked with <ship>)" behind the ship.
+- Fixes from the 0.4.11 tests: the cost text beside the time/fuel slider adds the second stage of a rendezvous (it showed stage 1 only, the same at both ends); the direction filter for target ships is removed (a ship that orbits the other way is offered again; the rendezvous orbit runs the way the target does).
+- Not in this build: moving docked ships together (a docked ship cannot manoeuvre), propellant transfer, docking events, elliptical or in-flight targets.
+- Changed files: scripts/game_state.gd, scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/body_index_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.12 Testing
+
+## 0.4.13 - Docking: events, loss, decaying targets
+- Docking event: for a ship that is not selected the end of a rendezvous with a ship (last plan, no follow-up) is the event "dock" ("<ship> docks with <target>.") instead of "arrival". New setting `pause_event_dock` (default on, Settings > Events of other ships: "Dialog when a ship docks with another ship"), same dialog with Close and Go to ship.
+- Loss: the ships are lost or survive independently. `docked_partner` gives -1 when either of the two is lost, so the docked state ends with the loss of one of them (the flag stays in the data but has no effect).
+- Decaying target: `refresh_ship_targets` stores `base_segment` (the orbit now) and `decay_steps` (the passes still to come: t, ra, lost) in the entry of the target ship; `ship_target_segment_at(id, jd)` gives the orbit at jd with the formulas of the time passage; `ship_target_decay(id)` says whether it decays and when it is lost. `FlightPlanner.plan_rendezvous_route` for a ship target works out the route with the orbit now, then with the orbit at the end of that route (three rounds in all, only for a decaying target), and adds a warning to the plan ("... is in a decaying orbit ... will be lost on <date>"). The docking takes over the orbit of the target at the time of docking (`ship_target_segment_at(id, time_jd)`).
+- Saving: there is no saving of the game yet. The docked state (`docked_with`) is part of the per-ship data (`_capture_ship`/`_restore_ship`), the same dictionary that a later save writes; nothing else is needed.
+- "Undock and launch": the second button of the dialog "Ship is docked" undocks the ship and goes on with the launch (before it only undocked and returned to the planner).
+- Not in this build: elliptical and in-flight target ships (they need a new intercept planner; own build), undocking an unselected ship (decided against).
+- Changed files: scripts/game_state.gd, scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/user_settings.gd, scripts/settings_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.13 Testing
+
+## 0.4.14 - Docking groups, dock dialog, low orbits (fixes from the 0.4.13 tests)
+- Several ships can dock with one ship (later a station): `GameState.docked_group(index)` gives all ships linked to it, directly or through others (a lost ship is no part of it and breaks the chain). The Bodies list shows all of them ("docked with A, B"), also on the ship that the others docked to (it listed only the first). `docked_names(index)` gives the text, `docked_partner` the first of the group. `undock(index)` ends only the links of that ship (its own `docked_with` and the flags of ships that point at it); the others stay docked with each other.
+- Dock dialog (0.4.13 test 2: no dialog when two ships docked at the Moon while the selected ship was in LEO, cause not found): `_dock_after_rendezvous` now makes the dialog itself when a ship that is not selected docks while it is brought up to date by something other than its event (`entered_index`, `firing_event`; setting `pause_event_dock`). When `_fire_event` brings the ship up to date it makes the dialog as before.
+- Low orbits (0.4.13 test 6: no route to a ship at 200 km or 165 km round the Earth): `_rendezvous_setup` refused a rendezvous point below the lowest periapsis (atmosphere + 100 km); that check is for the Phobos/Deimos orbit and no longer applies to a target ship. The lower phasing orbits still keep above the atmosphere. Cause not certain.
+- Changed files: scripts/game_state.gd, scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.14 Testing
+
+## 0.4.15 - Direct docking partners, dock diagnostics
+- The docking text (Bodies list, planner dialog "is docked with ...") lists only the ships that a ship is docked with directly: `GameState.docked_direct(index)`; `docked_names` uses it. A ship docked to a hub shows the hub; the hub shows all ships docked to it. `docked_group`/`docked_partner` (whole cluster) stay for the checks (undock button, launch refusal).
+- Diagnostics for the missing dock dialog (0.4.14 test 2: ships 1 and 2 dock while ship 3 is selected and in flight, no dialog; cause not found): console lines `[Dock] t=... active=... entered=... firing=...` when a ship's plan end is listed as an event (with rendezvous id, whether it counts as docking, whether a follow-up stage is pending), when an event fires, and at the docking step. No change in behaviour.
+- Changed files: scripts/game_state.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.15 Testing
+
+## 0.4.16 - Dock event timing (B-081), propellant transfer between docked ships (design step 5)
+- B-081, found with the [Dock] lines of 0.4.15: `_fire_event` brought the ship up to the present with its 3 ticks. When two events of one ship lie close together (the last burn of a phasing and the docking 2 s later) and the game had run past both, the first event carried the ship through the second; the docking then had no event and no dialog (the dock dialog only appeared with the burn dialog on, because that stopped the game at the burn). Now the ticks run at the time of the event (`time_jd` is set to the event time for them and restored after), and the next event of the ship follows in the `_process_events` loop. The `[Dock]` console lines of 0.4.15 stay for now.
+- Propellant transfer (design step 5, refuelling at a rendezvous): the button "Transfer propellant" in the planner row is shown while the selected ship is docked with another ship (directly). The dialog has a picker for the partner (only with several partners), a slider for the propellant of the selected ship and a text with both ships' propellant in kg and km/s and the amount that moves. The other ship gets the rest of the two, so nothing is lost or made; the slider range keeps both ships between empty and full (`GameState.ship_fuel_capacity_kg`, one tank size for all ships for now). Free and immediate; the partner can be a ship that is not selected (its stored state is changed). `GameState.fuel_of(index)`, `transfer_propellant(index, partner, new_kg)`; a tank that is not set yet counts as full.
+- Not in this build: transfer of cargo or equipment (comes with the economy items), a transfer time or a cost, different tank sizes per ship (with the per-ship design).
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.16 Testing

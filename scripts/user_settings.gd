@@ -11,6 +11,13 @@ const DEFAULTS := {
 	"milkyway_brightness": 1.0,   # the star background itself comes in step 12d
 	"star_brightness": 1.0,
 	"parallax_strength": 0.5,
+	"start_ship_count": 2,          # (0.4.5) starting conditions, used when the game is reset
+	"start_ship_1": "earth",
+	"start_ship_2": "moon",
+	"start_ship_3": "mars",
+	"start_ship_4": "earth",
+	"start_budget_billion_eur": 1000.0,
+	"ship_tap_reach": 50.0,        # (0.4.3) how close (px) a tap must be to another ship's marker to select it
 	"scroll_sensitivity": 0.35,    # vertical scrolling sensitivity (0.3.104): a drag counts as vertical when its horizontal share is at most this (0.35 = 65 % vertical / 35 % horizontal)
 	"pan_parallax": 1.0,           # how much the sky follows the dragging of the map (on top of the parallax strength)
 	"milkyway_black_level": 0.20,  # brightness of the Milky Way image that counts as black (cuts the grey haze)
@@ -30,11 +37,12 @@ const DEFAULTS := {
 	"show_new_course": true,   # (0.3.1, a test) draws the course of the new trajectory core in orange next to the old lines
 	"frame_cap": 60.0,         # frames per second: 30.0 or 60.0
 	"camera_blocks_center": false,   # a least width of the gap in the top bar (front camera); off since 0.2.26; takes effect when a screen is opened
-	"pause_event_loss": true,         # (0.4.2) events of ships that are not selected: does the game pause? (a dialog is shown in any case)
+	"pause_event_loss": true,         # (0.4.2) events of ships that are not selected: stop the game and show a dialog (0.4.3: all on by default)
 	"pause_event_atmosphere": true,
-	"pause_event_burn": false,
-	"pause_event_arrival": false,
-	"pause_event_context": false,
+	"pause_event_burn": true,
+	"pause_event_arrival": true,
+	"pause_event_dock": true,   # (0.4.13)
+	"pause_event_context": true,
 	"lighting_shader": true,   # false: bodies and ship are drawn flat, without light and shadow
 }
 
@@ -47,6 +55,7 @@ static var _palette := {
 	"course": [Color(0.4, 0.9, 1.0), Color(0.34, 0.71, 0.91)],
 }
 
+static var bodies_return := "res://main.tscn"   # (0.4.6) the screen the Back button of the Bodies screen goes to
 static var settings_return := "res://menu.tscn"   # the screen the Back button of the Settings screen goes to
 static var _values: Dictionary = {}
 static var _loaded := false

@@ -52,8 +52,19 @@ func _ready() -> void:
 	_add_slider(rows, "pan_parallax", "Background movement when panning", 0.0, 1.0, 0.05,
 			"How much the sky follows dragging the map. It also depends on the zoom: none when zoomed out as far as the view of the body goes, full when zoomed in as far as possible. 0 = never.")
 	_add_section(rows, "Touch")
+	_add_slider(rows, "ship_tap_reach", "Ship selection tap reach (px)", 40.0, 200.0, 1.0,
+			"How close to another ship's marker on the map a tap must be to select that ship (only in the space the ship is in). Higher is easier to hit.")
 	_add_slider(rows, "scroll_sensitivity", "Vertical scrolling sensitivity", 0.1, 0.9, 0.05,
 			"When a finger starts on a slider or a text box and drags, this decides if the screen scrolls or the slider moves. The value is the largest share of sideways movement that still counts as scrolling: 0.35 = 65 % vertical and 35 % horizontal. Higher scrolls more easily (0.9 is the most), lower needs a straighter up or down drag (0.1: 90 % vertical).")
+	_add_section(rows, "Starting conditions")
+	_add_note(rows, "These take effect when the game is reset (Reset game in the menu). The starting ships all use the ship design of the ship design screen and begin in a circular orbit at the default altitude of the body.")
+	_add_number_box(rows, "start_budget_billion_eur", "Starting budget (billion EUR)", 0.0, 1000.0,
+			"Type a number and confirm it (Enter or leave the box). 1000 (the largest value) = 1,000,000,000,000 EUR; the value is multiplied by 1 billion.")
+	var bodies_for_start := [["earth", "Earth"], ["moon", "Moon"], ["mars", "Mars"], ["phobos", "Phobos"], ["deimos", "Deimos"], ["ceres", "Ceres"]]
+	_add_choice(rows, "start_ship_count", "Number of starting ships", [[1, "1"], [2, "2"], [3, "3"], [4, "4"]])
+	for n in range(1, 5):
+		_add_choice(rows, "start_ship_%d" % n, "Ship %d starts at" % n, bodies_for_start,
+				"Ships beyond the number above are not created." if n == 4 else "")
 	_add_section(rows, "Text size")
 	_add_slider(rows, "text_scale", "Menu and panel text", 0.7, 2.0, 0.05,
 			"The menus, the panels and the ship design screen; this screen follows at once.")
@@ -69,11 +80,12 @@ func _ready() -> void:
 	_add_check(rows, "colour_blind", "Colour-blind-friendly colours",
 			"Replaces the orange and red of warnings and the green and blue of the ship orbit and the planned course.")
 	_add_section(rows, "Events of other ships")
-	_add_check(rows, "pause_event_loss", "Pause when a ship is lost", "Applies to ships that are not selected. A dialog with the event is shown in any case; it has a button to jump to the ship.")
-	_add_check(rows, "pause_event_atmosphere", "Pause when a ship reaches an atmosphere")
-	_add_check(rows, "pause_event_burn", "Pause when a ship starts a burn")
-	_add_check(rows, "pause_event_arrival", "Pause when a ship finishes a manoeuvre")
-	_add_check(rows, "pause_event_context", "Pause when a ship enters the space of a smaller body")
+	_add_check(rows, "pause_event_loss", "Dialog when a ship is lost", "Applies to ships that are not selected. The game stops exactly at the event and shows a dialog with a button to jump to the ship; Close goes on at the time flow it had, Jump to ship at real time. When a kind is off, nothing is shown and the game does not stop for it.")
+	_add_check(rows, "pause_event_atmosphere", "Dialog when a ship reaches an atmosphere")
+	_add_check(rows, "pause_event_burn", "Dialog when a ship starts a burn")
+	_add_check(rows, "pause_event_arrival", "Dialog when a ship finishes a manoeuvre")
+	_add_check(rows, "pause_event_dock", "Dialog when a ship docks with another ship")
+	_add_check(rows, "pause_event_context", "Dialog when a ship enters the space of a smaller body")
 	_add_section(rows, "Labels")
 	_add_check(rows, "show_body_names", "Show body names")
 	_add_check(rows, "show_moon_orbits", "Show the orbits of moons")
@@ -184,6 +196,38 @@ func _add_slider(parent: Control, key: String, label_text: String, low: float, h
 		var snapped_value := snappedf(value, step)
 		UserSettings.set_value(key, snapped_value)
 		value_label.text = "%.2f" % snapped_value)
+	_add_note(block, note)
+
+
+## (0.4.6) A row with a text box for a number; the value is kept when the box is confirmed or left, between low and high.
+func _add_number_box(parent: Control, key: String, label_text: String, low: float, high: float, note := "") -> void:
+	var block := VBoxContainer.new()
+	block.add_theme_constant_override("separation", 4)
+	parent.add_child(block)
+	var row := HBoxContainer.new()
+	block.add_child(row)
+	var label := Label.new()
+	label.text = label_text
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(label)
+	var edit := LineEdit.new()
+	edit.custom_minimum_size = Vector2(200, 44)
+	edit.alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	edit.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER_DECIMAL
+	row.add_child(edit)
+	var show_current := func() -> void:
+		edit.text = String.num(UserSettings.number(key), 2)
+	show_current.call()
+	_refreshers.append(show_current)
+	var commit := func() -> void:
+		var text := edit.text.strip_edges().replace(",", ".")
+		if text.is_valid_float():
+			UserSettings.set_value(key, clampf(text.to_float(), low, high))
+		show_current.call()   # (a text that is not a number goes back to the saved value)
+	edit.text_submitted.connect(func(_text: String) -> void:
+		commit.call()
+		edit.release_focus())
+	edit.focus_exited.connect(func() -> void: commit.call())
 	_add_note(block, note)
 
 

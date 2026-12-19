@@ -363,7 +363,7 @@ func _refresh() -> void:
 	var liftoff_mass := float(analysis["total_mass_kg"])
 	var liftoff_thrust := float(stages[0]["thrust_kn"]) if not stages.is_empty() else 0.0
 	for body_id in GameState.bodies:
-		if not GameState.has_hard_surface(body_id):
+		if str(GameState.bodies[body_id].get("type", "")) == "ship" or not GameState.has_hard_surface(body_id):
 			continue
 		var gravity := GameState.surface_gravity_ms2(body_id)
 		var twr := ShipCalc.liftoff_twr(liftoff_thrust, liftoff_mass, gravity)

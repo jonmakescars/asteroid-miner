@@ -2,7 +2,7 @@ extends Control
 ## Start menu: opens the prototype screens.
 
 const MOBILE_UI_SCALE := 2.0
-const BUILD_LABEL := "Alpha v0.4.2 Testing"   # shown in the menu; update it with every new build
+const BUILD_LABEL := "Alpha v0.4.16 Testing"   # shown in the menu; update it with every new build
 const MENU_SCENE_PATH := "res://menu.tscn"
 const ENTRIES := [
 	["Orbit map", "res://main.tscn"],
@@ -19,7 +19,9 @@ func _ready() -> void:
 	RenderingServer.set_default_clear_color(Color(0.02, 0.02, 0.05))
 	UserSettings.apply_text_scale(self)
 	UserSettings.apply_display()
+	GameState.load_data()   # (0.4.6) the game data (bodies, ships) is loaded when the menu opens, so that every screen reached from here can use it
 	UserSettings.settings_return = MENU_SCENE_PATH
+	UserSettings.bodies_return = MENU_SCENE_PATH   # (0.4.6) Back in the Bodies screen returns to the menu when it was opened from here
 	var centre := CenterContainer.new()
 	centre.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(centre)

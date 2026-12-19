@@ -88,6 +88,8 @@ func setup(current_scene: String, view_text: String) -> void:
 			var button := _add_button(row, screen[0], func() -> void:
 				if path == "res://settings.tscn":
 					UserSettings.settings_return = current_scene   # (the Back button of Settings then returns here)
+				elif path == "res://body_index.tscn":
+					UserSettings.bodies_return = current_scene   # (0.4.6, the same for the Bodies screen)
 				navigate.emit(path))
 			if path == "res://ship_design.tscn":
 				design_button = button   # (visible all the time, see set_design_visible)

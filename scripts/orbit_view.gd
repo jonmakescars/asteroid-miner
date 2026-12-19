@@ -41,7 +41,6 @@ const MIN_SUN_FIT := 0.25          # the most it can be zoomed out: this fractio
 const PAN_DELAY_MS := 250          # one-finger dragging is blocked this long after a zoom
 const DRAG_START_PX := 12.0        # a finger that moves this far is dragging the view, not tapping
 const SNAP_OUT := 0.6667           # zooming out until the view is 50% wider than a body's own view switches to the view of the body it orbits
-const SHIP_TAP_REACH_PX := 48.0   # (0.4.2) about a finger width: a tap this close to another ship selects it
 const TAP_REACH_PX := 26.0         # a tap this close to a body (besides its size) counts as a tap on it
 const VIEW_HYSTERESIS := 1.15     # the auto view switches outwards at this multiple of the distance it switched in at
 
@@ -104,6 +103,8 @@ var _plan_state: Dictionary = {}    # {"done" (set by the thread), "aero_was_off
 var _calc_overlay: CalcOverlay = null
 var destination_ids: Array = []  # what the destination picker currently offers
 var picker_origin := ""         # the body the picker was filled for
+var ship_targets_seen := ""     # (0.4.11) the ships the picker offers as targets, as text: the picker is filled again when it changes
+var ship_targets_timer := 0.0
 
 const AU_KM := 149597870.7
 const SKY_LAYERS: Array = [["sky_milkyway", "milkyway_brightness"], ["sky_stars", "star_brightness"]]
@@ -157,6 +158,16 @@ var abort_button: Button
 var keep_button: Button
 var warning_label: Label
 var launch_dialog: ConfirmationDialog
+var lock_dialog: ConfirmationDialog   # (0.4.8) the notice that a ship has to stay in its orbit for another ship's rendezvous
+var lock_ship := -1   # the incoming ship that the dialog offers to jump to
+var lock_undock := false   # (0.4.12) the dialog is the one of a docked ship: its button undocks
+var undock_button: Button
+var transfer_button: Button   # (0.4.16) propellant transfer between docked ships
+var transfer_dialog: ConfirmationDialog
+var transfer_partner_picker: OptionButton
+var transfer_slider: HSlider
+var transfer_label: Label
+var transfer_partners: Array = []
 var abort_mission_button: Button
 var aero_auto_button: Button   # (0.3.42) greyed out with the rest of the aerobraking controls when aerobraking does not apply
 var abort_dialog: ConfirmationDialog
@@ -249,6 +260,9 @@ func _build_ui() -> void:
 	skip_button = _add_button(row, "Skip to Departure & Launch", _on_skip)
 	abort_button = _add_button(row, "Abort launch", _on_abort)
 	keep_button = _add_button(row, "Keep current course", _on_keep_course)
+	undock_button = _add_button(row, "Undock", func() -> void:   # (0.4.12)
+		GameState.undock(GameState.active_ship))
+	transfer_button = _add_button(row, "Transfer propellant", _open_transfer_dialog)   # (0.4.16)
 	abort_mission_button = _add_button(row, "Abort mission", func() -> void:
 		abort_dialog.dialog_text = _abort_dialog_text()   # (0.3.82)
 		abort_was_paused = paused   # (0.3.86) the game stops while the dialog is open, so the abort acts on the moment of the press
@@ -271,6 +285,33 @@ func _build_ui() -> void:
 	launch_dialog.dialog_autowrap = true
 	launch_dialog.wrap_controls = true
 	add_child(launch_dialog)
+	transfer_dialog = ConfirmationDialog.new()   # (0.4.16)
+	transfer_dialog.title = "Transfer propellant"
+	transfer_dialog.ok_button_text = "Transfer"
+	transfer_dialog.cancel_button_text = "Close"
+	transfer_dialog.confirmed.connect(_on_transfer_confirmed)
+	var transfer_box := VBoxContainer.new()
+	transfer_partner_picker = OptionButton.new()
+	transfer_partner_picker.item_selected.connect(func(_i: int) -> void: _setup_transfer_slider())
+	transfer_box.add_child(transfer_partner_picker)
+	transfer_label = Label.new()
+	transfer_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	transfer_label.custom_minimum_size = Vector2(420, 0)
+	transfer_box.add_child(transfer_label)
+	transfer_slider = HSlider.new()
+	transfer_slider.custom_minimum_size = Vector2(420, 40)
+	transfer_slider.step = 1.0
+	transfer_slider.value_changed.connect(func(_v: float) -> void: _update_transfer_label())
+	transfer_box.add_child(transfer_slider)
+	transfer_dialog.add_child(transfer_box)
+	add_child(transfer_dialog)
+	lock_dialog = ConfirmationDialog.new()
+	lock_dialog.title = "Awaiting rendezvous"
+	lock_dialog.cancel_button_text = "Close"
+	lock_dialog.confirmed.connect(_on_lock_jump)
+	lock_dialog.dialog_autowrap = true
+	lock_dialog.wrap_controls = true
+	add_child(lock_dialog)
 	rescue_row = bar.add_row()
 	rescue_check = CheckButton.new()
 	rescue_check.text = "Rescue burn: raise the orbit out of the atmosphere"
@@ -638,7 +679,7 @@ func _other_ship_at(point: Vector2) -> int:
 			continue
 		var p := _to_screen((marker["pos"] as Vector2) - cam_offset, _view_centre(), cam_scale)
 		var distance := p.distance_to(point)
-		if distance <= SHIP_TAP_REACH_PX and distance < best_distance:
+		if distance <= UserSettings.number("ship_tap_reach") and distance < best_distance:
 			best = int(marker["index"])
 			best_distance = distance
 	return best
@@ -656,14 +697,16 @@ func _update_event_dialog() -> void:
 
 
 func _on_event_closed() -> void:
-	GameState.event_dialogs.pop_front()
+	GameState.finish_event_dialog(false)
 	event_dialog.queue_free()
 
 
 func _on_event_jump() -> void:
-	var event: Dictionary = GameState.event_dialogs.pop_front()
+	var event: Dictionary = GameState.event_dialogs[0]
 	event_dialog.queue_free()
-	if GameState.switch_ship(int(event["ship"])):
+	var switched := GameState.switch_ship(int(event["ship"]))
+	GameState.finish_event_dialog(true)
+	if switched:
 		_goto("res://main.tscn")
 
 
@@ -944,13 +987,14 @@ func _fill_destinations(keep_id: String) -> void:
 	picker_origin = _picker_key()
 	target_picker.clear()
 	destination_ids = []
+	GameState.refresh_ship_targets()   # (0.4.7)
 	if GameState.ship_body() != "":
 		destination_ids = FlightPlanner.destinations(GameState.ship_body())
 	else:
 		destination_ids = FlightPlanner.inflight_destinations()
 	var here := GameState.ship_body() if GameState.ship_body() != "" else GameState.ship_frame()
 	for id in destination_ids:
-		target_picker.add_item(("Orbit around " if id == here else "To ") + str(bodies[id]["name"]))
+		target_picker.add_item(("Orbit around " if id == here else ("Rendezvous with " if GameState.is_ship_target(str(id)) else "To ")) + str(bodies[id]["name"]))
 	var index := destination_ids.find(keep_id)
 	target_picker.select(maxi(index, 0))
 
@@ -1302,6 +1346,7 @@ func _flight_planner_ok(target_id: String) -> bool:
 func _on_calculate() -> void:
 	if _plan_thread != null:
 		return
+	GameState.refresh_ship_targets()   # (0.4.7) the orbits of the other ships now
 	if route_draft.is_empty():
 		# (0.3.23) A route that is calculated already: calculate it again (a new launch window, or the aerobraking settings that were
 		# changed since). The aerobraking settings of the plan stay as they are: off stays off (a player who keeps the shield for later is
@@ -1573,6 +1618,76 @@ func _control_body_id() -> String:
 
 
 ## Launches; if the plan will end badly (crash, burn-up, too slow, escape) the player must confirm first.
+## (0.4.8) "Go to <ship>" in the lock dialog: the planner closes, the incoming ship is selected and time runs in real time.
+func _on_lock_jump() -> void:
+	if lock_undock:
+		GameState.undock(GameState.active_ship)   # (0.4.13) "Undock and launch": the launch goes on (it was confirmed before the dialog came up)
+		_do_launch()
+		return
+	if GameState.switch_ship(lock_ship):
+		paused = false
+		warp_index = 0
+		_goto("res://main.tscn")
+
+
+## (0.4.16) The dialog for moving propellant between this ship and a ship docked with it directly: the slider is the propellant of this ship, the
+## other ship gets the rest of the two (free, immediate; nothing is lost).
+func _open_transfer_dialog() -> void:
+	transfer_partners = GameState.docked_direct(GameState.active_ship)
+	if transfer_partners.is_empty():
+		return
+	transfer_partner_picker.clear()
+	for i: int in transfer_partners:
+		transfer_partner_picker.add_item(GameState.ship_name_at(i))
+	transfer_partner_picker.visible = transfer_partners.size() > 1
+	transfer_partner_picker.select(0)
+	_setup_transfer_slider()
+	var transfer_width := int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0))
+	transfer_dialog.min_size = Vector2i(transfer_width, 0)
+	transfer_dialog.popup_centered(Vector2i(transfer_width, 0))
+
+
+func _setup_transfer_slider() -> void:
+	var partner: int = transfer_partners[transfer_partner_picker.selected]
+	var own := GameState.fuel_of(GameState.active_ship)
+	var total := own + GameState.fuel_of(partner)
+	transfer_slider.min_value = maxf(0.0, total - GameState.ship_fuel_capacity_kg)
+	transfer_slider.max_value = minf(GameState.ship_fuel_capacity_kg, total)
+	transfer_slider.set_value_no_signal(own)
+	_update_transfer_label()
+
+
+func _update_transfer_label() -> void:
+	var partner: int = transfer_partners[transfer_partner_picker.selected]
+	var own := GameState.fuel_of(GameState.active_ship)
+	var total := own + GameState.fuel_of(partner)
+	var level := float(transfer_slider.value)
+	var moved := own - level
+	var lines: PackedStringArray = []
+	lines.append("%s: %.0f kg (%.2f km/s)" % [GameState.ship_name, level, GameState.dv_for_fuel(level)])
+	lines.append("%s: %.0f kg (%.2f km/s)" % [GameState.ship_name_at(partner), total - level, GameState.dv_for_fuel(total - level)])
+	if absf(moved) < 1.0:
+		lines.append("Move the slider to move propellant between the ships.")
+	elif moved > 0.0:
+		lines.append("%.0f kg go from %s to %s." % [moved, GameState.ship_name, GameState.ship_name_at(partner)])
+	else:
+		lines.append("%.0f kg go from %s to %s." % [-moved, GameState.ship_name_at(partner), GameState.ship_name])
+	transfer_label.text = "\n".join(lines)
+
+
+func _on_transfer_confirmed() -> void:
+	var partner: int = transfer_partners[transfer_partner_picker.selected]
+	GameState.transfer_propellant(GameState.active_ship, partner, float(transfer_slider.value))
+	_update_ui()
+
+
+func _popup_lock_dialog() -> void:
+	var lock_width := int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0))
+	lock_dialog.min_size = Vector2i(lock_width, 0)
+	lock_dialog.size = Vector2i(lock_width, 0)
+	lock_dialog.popup_centered(Vector2i(lock_width, 0))
+
+
 func _on_launch() -> void:
 	_confirm_then(_do_launch)
 
@@ -1649,6 +1764,24 @@ func _do_abort_mission() -> void:
 
 func _do_launch() -> void:
 	if plan.is_empty():
+		return
+	var docked_to := GameState.docked_partner(GameState.active_ship)   # (0.4.12) a docked ship has to undock before it manoeuvres
+	if docked_to >= 0:
+		lock_undock = true
+		lock_dialog.title = "Ship is docked"
+		lock_dialog.dialog_text = "%s is docked with %s. Undock before planning a manoeuvre." % [GameState.ship_name, GameState.docked_names(GameState.active_ship)]
+		lock_dialog.ok_button_text = "Undock and launch"
+		_popup_lock_dialog()
+		return
+	var locking_ship := GameState.ship_locked_by(GameState.active_ship)   # (0.4.7) another ship is on its way to a rendezvous with this one
+	if locking_ship >= 0:
+		lock_undock = false
+		lock_ship = locking_ship
+		var incoming_name := GameState.ship_name_at(locking_ship)
+		lock_dialog.title = "Awaiting rendezvous"
+		lock_dialog.dialog_text = "Awaiting rendezvous with %s." % incoming_name
+		lock_dialog.ok_button_text = "Go to %s" % incoming_name
+		_popup_lock_dialog()
 		return
 	var transfer_leg := GameState.transfer_leg_for_plan(plan, GameState.parked_leg())
 	GameState.set_morph_times(plan, transfer_leg)
@@ -2036,7 +2169,10 @@ func _frame_id() -> String:
 	var parent_id := str(legs[index]["parent"])
 	# (0.3.18) With the planner open and no route yet the view shows the body of the target orbit.
 	if (index == 0 or _in_transit()) and not route_draft.is_empty():
-		return str(route_draft["target_id"])
+		var draft_id := str(route_draft["target_id"])
+		if GameState.is_ship_target(draft_id):
+			return str(bodies[draft_id]["parent"])   # (0.4.8) another ship has no view of its own: the view shows the body it orbits
+		return draft_id
 	# Before departure show the system the transfer happens in (for example the Sun for a planet transfer).
 	if index == 0 and not plan.is_empty() and plan["frame"] != parent_id:
 		return str(plan["frame"])
@@ -2077,6 +2213,17 @@ func _process(delta: float) -> void:
 	_update_camera(delta)
 	if picker_origin != _picker_key():
 		_fill_destinations(_selected_target_id())
+	# (0.4.11) The other ships are brought up to date about once a second (a ship that arrived or finished a manoeuvre while it was not
+	# selected is offered as a target without having to select it first); the picker is filled again if the list of ships changed.
+	ship_targets_timer -= delta
+	if ship_targets_timer <= 0.0:
+		ship_targets_timer = 1.0
+		if route_draft.is_empty() and GameState.ship_body() != "" and GameState.ships.size() > 1:
+			GameState.refresh_ship_targets()
+			var seen := str(GameState.ship_target_ids(GameState.ship_body()))
+			if seen != ship_targets_seen:
+				ship_targets_seen = seen
+				_fill_destinations(_selected_target_id())
 	if UserSettings.flag("show_new_course"):
 		Trajectory.update(GameState.time_jd)
 	_update_ui()
@@ -2111,6 +2258,8 @@ func _update_ui() -> void:
 	target_picker.disabled = destination_ids.is_empty() or burn_pending
 	keep_button.visible = not GameState.saved_plan.is_empty()
 	abort_mission_button.visible = GameState.can_abort_mission()   # (0.2.24)
+	undock_button.visible = GameState.docked_partner(GameState.active_ship) >= 0   # (0.4.12)
+	transfer_button.visible = not GameState.docked_direct(GameState.active_ship).is_empty()   # (0.4.16)
 	var draft_bad: bool = not plan.is_empty() and not plan["committed"] and str(plan.get("outcome", "ok")) != "ok"
 	var warnings: PackedStringArray = []
 	if draft_bad:
@@ -2213,7 +2362,14 @@ func _sync_tradeoff() -> void:
 		tradeoff_label.text = "Waiting for mission plan"
 		return
 	var reason := _tradeoff_reason()
-	var cost_text := PlanOptions.describe(float(plan["dv_departure"]) + float(plan["dv_arrival"]), maxf(float(plan["t_arr"]) - time_jd, 0.0))
+	var cost_dv := float(plan["dv_departure"]) + float(plan["dv_arrival"])
+	var cost_end := float(plan["t_arr"])
+	var follow_plan: Variant = plan.get("follow_up")
+	if follow_plan is Dictionary and not (follow_plan as Dictionary).is_empty() and (follow_plan as Dictionary).has("t_arr"):
+		# (0.4.12) A rendezvous in two stages: the cost shown is that of both (it showed stage 1 only, the same at both ends of the slider).
+		cost_dv += float(follow_plan["dv_departure"]) + float(follow_plan["dv_arrival"])
+		cost_end = maxf(cost_end, float(follow_plan["t_arr"]))
+	var cost_text := PlanOptions.describe(cost_dv, maxf(cost_end - time_jd, 0.0))
 	if reason == "":
 		var info: Dictionary = plan["tradeoff"]
 		if not tradeoff_dragging:
