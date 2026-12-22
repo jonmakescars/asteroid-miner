@@ -2,7 +2,7 @@ extends Control
 ## Start menu: opens the prototype screens.
 
 const MOBILE_UI_SCALE := 2.0
-const BUILD_LABEL := "Alpha v0.4.23 Testing"   # shown in the menu; update it with every new build
+const BUILD_LABEL := "Alpha v0.4.25 Testing"   # shown in the menu; update it with every new build
 const MENU_SCENE_PATH := "res://menu.tscn"
 const ENTRIES := [
 	["Orbit map", "res://main.tscn"],
@@ -54,3 +54,9 @@ func _ready() -> void:
 		quit_button.custom_minimum_size = Vector2(320, 56)
 		quit_button.pressed.connect(func() -> void: get_tree().quit())
 		box.add_child(quit_button)
+
+
+## (0.4.24) Android back button: on the main menu the game goes to the Android desktop (the state is saved).
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		AndroidBack.to_background()

@@ -103,3 +103,9 @@ func _on_back() -> void:
 	var target := UserSettings.bodies_return
 	UserSettings.bodies_return = MAP_SCENE
 	get_tree().change_scene_to_file(target)
+
+
+## (0.4.24) Android back button: the same as the Back button.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		_on_back()

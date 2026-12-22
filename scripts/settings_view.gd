@@ -277,3 +277,9 @@ func _on_reset() -> void:
 	UserSettings.reset_all()
 	for refresh: Callable in _refreshers:
 		refresh.call()
+
+
+## (0.4.24) Android back button: ends the editing of a box, then goes back to the screen Settings was opened from.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST and not AndroidBack.end_edit(get_viewport()):
+		_on_back()

@@ -10,6 +10,13 @@ const RADIUS_PX := 26.0
 const TURNS_PER_SECOND := 0.9
 
 var _angle := 0.0
+var _text := TEXT
+
+
+## (0.4.24) The text while the calculation is being cancelled (the Android back button).
+func show_cancelling() -> void:
+	_text = "Cancelling."
+	queue_redraw()
 
 
 func _init() -> void:
@@ -32,5 +39,5 @@ func _draw() -> void:
 	draw_arc(centre, RADIUS_PX, 0.0, TAU, 48, Color(1.0, 1.0, 1.0, 0.2), 4.0, true)
 	draw_arc(centre, RADIUS_PX, _angle, _angle + TAU * 0.28, 24, Color(1.0, 1.0, 1.0, 0.95), 4.0, true)
 	var font := ThemeDB.fallback_font
-	var width := font.get_string_size(TEXT, HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_PX).x
-	draw_string(font, Vector2(centre.x - 0.5 * width, centre.y + RADIUS_PX + 2.0 * FONT_PX), TEXT, HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_PX, Color.WHITE)
+	var width := font.get_string_size(_text, HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_PX).x
+	draw_string(font, Vector2(centre.x - 0.5 * width, centre.y + RADIUS_PX + 2.0 * FONT_PX), _text, HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_PX, Color.WHITE)

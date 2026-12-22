@@ -95,6 +95,10 @@ static var capture_at_apoapsis := false
 ## (0.3.14) The time (Time.get_ticks_msec) after which _solve2 gives up, or 0 for no limit.
 static var _deadline_ms := 0
 
+## (0.4.24, Jon) Set by the map (the Android back button) while a course is calculated on the thread: the long loops of the planners look at it and give
+## up, and the map throws the result away. Reset when the next calculation starts (OrbitView._start_plan_thread).
+static var cancel_requested := false
+
 static var _diag := {"why": "", "best_x": [], "best_n": INF}
 
 
@@ -438,6 +442,9 @@ static func _solve2(measure: Callable, x0: Array, tol: float, max_iter: int, det
 		have_jac = true
 	var it := 0
 	while it < max_iter + 4:
+		if cancel_requested:
+			_diag["why"] = "cancelled"
+			return []
 		if _deadline_ms > 0 and Time.get_ticks_msec() > _deadline_ms:
 			_diag["why"] = "time limit"
 			if tag != "":

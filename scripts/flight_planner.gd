@@ -1003,6 +1003,8 @@ static func _direct_burn(gm: float, ship_segment: Dictionary, target_segment: Di
 	var best := {}
 	var best_dv := INF
 	for k in DIRECT_BURNS:
+		if TransferSolver.cancel_requested:
+			break
 		var g := float(k) / float(DIRECT_BURNS - 1)
 		var t_b := t_first + (last_burn - t_first) * g * g
 		var r1: Array = Kepler.position_xy(ship_segment, t_b)
@@ -1023,18 +1025,23 @@ static func _direct_burn(gm: float, ship_segment: Dictionary, target_segment: Di
 			_count("transfer orbit not an ellipse")
 			continue
 		var floor_r := minf(min_peri, r1n) - 1.0
-		var clear := true
-		for s in 24:
-			var t_s := t_b + (t_end - t_b) * float(s + 1) / 24.0
-			if Trajectory._len(Kepler.position_xy(arc, t_s)) < floor_r:
-				clear = false
-				break
-		if not clear:
+		# (0.4.25, Jon) The arc must stay above the floor all the way: the lowest radius is the periapsis when the arc passes it, else the smaller end.
+		# (24 samples over a transfer of days missed the short pass of a long arc: a route through the Earth, periapsis -4983 km, was offered.)
+		if _arc_min_radius(arc, t_b, t_end) < floor_r:
 			_count("transfer orbit dips too low")
 			continue
 		best_dv = dv_1 + dv_2
 		best = {"t_b": t_b, "dv_1": dv_1, "dv_2": dv_2, "segment": arc}
 	return best
+
+
+## (0.4.25) The lowest radius (km from the centre) of the elliptical arc between t0 and t1: the periapsis radius when the arc passes the periapsis in
+## between (the mean anomaly passes a multiple of 2 pi), else the smaller of the radii at the two ends (the radius is monotonic in between).
+static func _arc_min_radius(arc: Dictionary, t0: float, t1: float) -> float:
+	var low := minf(Trajectory._len(Kepler.position_xy(arc, t0)), Trajectory._len(Kepler.position_xy(arc, t1)))
+	if floorf(Kepler.mean_anomaly_at(arc, t0) / TAU) != floorf(Kepler.mean_anomaly_at(arc, t1) / TAU):
+		low = minf(low, float(arc["semi_major_axis_km"]) * (1.0 - float(arc["eccentricity"])))
+	return low
 
 
 ## (0.4.21, B-088) The options of a direct rendezvous with a decaying target ship: for every orbit the target has before it is lost (`_target_windows`),
@@ -1058,7 +1065,7 @@ static func _direct_options(host_id: String, moon_id: String, segment: Dictionar
 	var used := 0
 	_direct_stats = {}
 	for window: Dictionary in windows:
-		if used >= DIRECT_WINDOWS:
+		if used >= DIRECT_WINDOWS or TransferSolver.cancel_requested:
 			break
 		var lo := maxf(float(window["t0"]), t_first + DIRECT_MIN_TOF_S / Trajectory.DAY_S)
 		var hi := float(window["t1"]) - 1.0 / Trajectory.DAY_S
@@ -1075,6 +1082,8 @@ static func _direct_options(host_id: String, moon_id: String, segment: Dictionar
 			continue
 		used += 1
 		for m in DIRECT_MEETINGS:
+			if TransferSolver.cancel_requested:
+				break
 			var f := float(m) / float(DIRECT_MEETINGS - 1)
 			var t_end := lo + (hi - lo) * f * f
 			var found := _direct_burn(gm, segment, window["segment"], t_end, t_first, own_limit, interface_r, min_peri, way, host_id)

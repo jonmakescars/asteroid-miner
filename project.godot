@@ -12,8 +12,13 @@ config_version=5
 
 config/name="Asteroid Miner"
 run/main_scene="res://menu.tscn"
+config/quit_on_go_back=false
 config/features=PackedStringArray("4.7", "Mobile")
 config/icon="res://icon.svg"
+
+[autoload]
+
+SaveKeeper="*res://scripts/save_keeper.gd"
 
 [display]
 

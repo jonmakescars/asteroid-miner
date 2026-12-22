@@ -99,6 +99,8 @@ var last_tap_point := Vector2.ZERO
 var last_context := ""          # the context of the ship at the last frame (a change of it resets the view, see _update_context_zoom)
 var auto_frame := ""            # the body the "auto" view currently shows (see _update_auto_frame)
 var _plan_thread: Thread = null     # (0.3.17) the thread that calculates a course (null: none)
+var _calc_cancelled := false        # (0.4.24) the Android back button was pressed during the calculation: its result is thrown away
+var _calc_close_planner := false    # ... and the planner closes too (the calculation was the first one of this planner or of this destination)
 var _plan_state: Dictionary = {}    # {"done" (set by the thread), "aero_was_off", "on_done"} of the calculation that is running
 var _calc_overlay: CalcOverlay = null
 var destination_ids: Array = []  # what the destination picker currently offers
@@ -1485,6 +1487,8 @@ func _plan_in_thread(parked: Dictionary, target_id: String) -> bool:
 func _start_plan_thread(work: Callable, aero_was_off: bool, on_done: Callable) -> bool:
 	Trajectory.warm_caches()
 	var state := {"done": false, "aero_was_off": aero_was_off, "on_done": on_done}
+	TransferSolver.cancel_requested = false
+	_calc_cancelled = false
 	var runner := func() -> Variant:
 		var outcome: Variant = work.call()
 		state["done"] = true
@@ -1511,6 +1515,9 @@ func _poll_plan_thread() -> void:
 	if is_instance_valid(_calc_overlay):
 		_calc_overlay.queue_free()
 	_calc_overlay = null
+	if _calc_cancelled:
+		_finish_cancelled_calculation()
+		return
 	var on_done: Callable = _plan_state["on_done"]
 	var aero_was_off := bool(_plan_state["aero_was_off"])
 	_plan_state = {}
@@ -1520,6 +1527,29 @@ func _poll_plan_thread() -> void:
 		_apply_plan_result({"error": "The course calculation failed (see the Godot output)."}, false)
 	if on_done.is_valid():
 		on_done.call()
+
+
+## (0.4.24, Jon) The Android back button during a calculation: the planners look at TransferSolver.cancel_requested and give up; the result is thrown
+## away. When the calculation was the first of the planner (the planner has just been opened, or the destination changed: there is no plan yet) the
+## planner closes; when a plan was on the screen (a recalculation: the slider, the orbit, Calculate Route again) the plan stays and the planner stays open.
+func _finish_cancelled_calculation() -> void:
+	var close_planner := _calc_close_planner
+	_calc_cancelled = false
+	_calc_close_planner = false
+	TransferSolver.cancel_requested = false
+	_plan_state = {}
+	_slider_recalc = false
+	AeroBraking.request = {"mode": "auto"}
+	paused = true
+	if close_planner:
+		_cancel_plan()
+		message = "Calculation cancelled."
+		return
+	if not plan.is_empty():
+		plan_slider = float((plan.get("tradeoff", {}) as Dictionary).get("slider", -1.0))   # the slider goes back to the plan that is shown
+	message = "Calculation cancelled: the plan on the screen is the one from before."
+	_sync_aero()
+	_sync_orbit_control()
 
 
 func _exit_tree() -> void:
@@ -3417,3 +3447,32 @@ func _ship_light(orbited: String) -> float:
 	var softness := radius * (0.02 + 0.6 * clampf(altitude / (3.0 * radius), 0.0, 1.0))
 	var shadow := smoothstep(-softness, softness, radius - off_axis)
 	return lerpf(1.0, SHIP_SHADOW_LIGHT, shadow)
+
+
+## (0.4.24) Android back button: one step back. In this order: a calculation in progress is cancelled (see _finish_cancelled_calculation); the dialog of an event is closed; an open
+## confirmation dialog is closed; a text or number box that is being edited is ended; the planner (a route draft or a plan that is not launched) is
+## cancelled; otherwise the game goes back to the menu.
+func _notification(what: int) -> void:
+	if what != NOTIFICATION_WM_GO_BACK_REQUEST:
+		return
+	if _plan_thread != null:
+		if not _calc_cancelled:
+			_calc_cancelled = true
+			_calc_close_planner = plan.is_empty()   # no plan yet: the planner closes with the calculation
+			TransferSolver.cancel_requested = true
+			if is_instance_valid(_calc_overlay):
+				_calc_overlay.show_cancelling()
+		return
+	if is_instance_valid(event_dialog):
+		_on_event_closed()
+		return
+	for dialog: ConfirmationDialog in [launch_dialog, lock_dialog, transfer_dialog, abort_dialog]:
+		if is_instance_valid(dialog) and dialog.visible:
+			dialog.hide()
+			return
+	if AndroidBack.end_edit(get_viewport()):
+		return
+	if not route_draft.is_empty() or (not plan.is_empty() and not bool(plan["committed"])):
+		_cancel_plan()
+		return
+	_goto("res://menu.tscn")

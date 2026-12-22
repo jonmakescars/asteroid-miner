@@ -146,7 +146,9 @@ static func load_data() -> bool:
 			heat_effect_max_mw_m2 = float(settings.get("heat_effect_max_mw_m2", heat_effect_max_mw_m2))
 		data_loaded = true
 	if not initialized:
-		reset_mission()
+		load_ship_design()   # (0.4.24) the defaults a save is completed from; a saved state replaces everything
+		if not GameSave.load_saved():
+			reset_mission()
 	load_ship_design()
 	return true
 
@@ -188,9 +190,85 @@ static func reset_mission() -> void:
 	event_list_valid = false
 	event_dialogs = []
 	event_resume_set = false
+	GameSave.save()   # (0.4.24) a reset replaces the saved game at once
 
 
 const MAX_START_SHIPS := 4
+
+
+## (0.4.24, Jon) The state that is saved (GameSave): the time, the budget, the facilities, every ship (the active ship's working copy is stored first) and
+## the ship targets of the planner. {} when the state cannot be saved now (another ship is entered for a moment, or a course is being calculated).
+static func export_state() -> Dictionary:
+	if not initialized or entered_index >= 0 or planning_busy or ships.is_empty():
+		return {}
+	var ship_list: Array = []
+	for i in ships.size():
+		var state: Dictionary = _capture_ship() if i == active_ship else ((ships[i] as Dictionary)["state"] as Dictionary)
+		var entry: Dictionary = (ships[i] as Dictionary).duplicate()
+		entry["state"] = state.duplicate(true)
+		ship_list.append(entry)
+	var ship_bodies: Dictionary = {}
+	for id: String in bodies:
+		if str((bodies[id] as Dictionary).get("type", "")) == "ship":
+			ship_bodies[id] = (bodies[id] as Dictionary).duplicate(true)
+	return {
+		"time_jd": time_jd, "budget_eur": budget_eur, "facilities": facilities.duplicate(true), "ships": ship_list, "active_ship": active_ship,
+		"ship_bodies": ship_bodies, "view_target_id": view_target_id, "start_jd": start_jd,
+	}
+
+
+## (0.4.24, Jon) Takes a saved state (see export_state) as the state of the game, paused. Entries that an older save does not have are filled from the
+## state of a new ship (the save is tried even when the game has changed since). False when the save has no ships or no time.
+static func import_state(saved: Dictionary) -> bool:
+	var ship_list: Variant = saved.get("ships", null)
+	if not (ship_list is Array) or (ship_list as Array).is_empty() or not saved.has("time_jd"):
+		return false
+	var defaults := _capture_ship()   # the working copy as it is now (the values of a new game): used for entries the save lacks
+	var restored: Array = []
+	for entry: Variant in ship_list as Array:
+		if not (entry is Dictionary) or not ((entry as Dictionary).get("state", null) is Dictionary):
+			return false
+		var state: Dictionary = (entry as Dictionary)["state"]
+		for key: String in defaults:
+			if not state.has(key):
+				var fill: Variant = defaults[key]
+				if fill is Dictionary:
+					fill = (fill as Dictionary).duplicate(true)
+				elif fill is Array:
+					fill = (fill as Array).duplicate(true)
+				state[key] = fill
+		var legs_value: Variant = state["legs"]
+		if not (legs_value is Array) or (legs_value as Array).is_empty():
+			return false
+		restored.append(entry)
+	time_jd = float(saved["time_jd"])
+	budget_eur = float(saved.get("budget_eur", budget_eur))
+	var facility_value: Variant = saved.get("facilities", null)
+	if facility_value is Dictionary:
+		facilities = facility_value
+	ships = restored
+	active_ship = clampi(int(saved.get("active_ship", 0)), 0, ships.size() - 1)
+	var ship_body_value: Variant = saved.get("ship_bodies", null)
+	if ship_body_value is Dictionary:
+		for id: String in ship_body_value:
+			bodies[id] = (ship_body_value as Dictionary)[id]
+	view_target_id = str(saved.get("view_target_id", view_target_id))
+	initialized = true
+	entered_index = -1
+	firing_event = false
+	_restore_ship((ships[active_ship] as Dictionary)["state"])
+	paused = true
+	warp_index = 0
+	AeroBraking.request = {"mode": "auto"}
+	AeroBraking.reserve_kms = 0.0
+	FlightPlanner.flyby_mode = false
+	PlanOptions.slider = -1.0
+	PlanOptions.last = {}
+	event_list = []
+	event_list_valid = false
+	event_dialogs = []
+	event_resume_set = false
+	return true
 
 
 ## (0.4.5) The body ship number n (1 to MAX_START_SHIPS) starts at, from the settings (Earth if the setting names no body).

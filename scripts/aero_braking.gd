@@ -836,12 +836,15 @@ static func _set_target_outcome(plan: Dictionary) -> void:
 	plan["outcome"] = "ok"
 	plan["outcome_text"] = ""
 	plan["warning"] = ""
-	if rp_alt <= 0.0:
+	# (0.4.24) The end of a rendezvous with a ship is the orbit of that ship, wherever its periapsis is: the ships dock there, and only the decay of
+	# the orbit (the passes through the atmosphere, _ensure_decay) can destroy them. No "burn_up" or "crash" outcome for the plan itself.
+	var ship_meeting := GameState.is_ship_target(str(plan.get("rendezvous_id", "")))
+	if rp_alt <= 0.0 and not ship_meeting:
 		plan["outcome"] = "crash"
 		plan["outcome_text"] = "The periapsis of the target orbit (%.1f %s) is at or below the surface: the ship will crash into the surface of %s and be lost." % [UnitFormat.length(rp_alt), UnitFormat.length_unit(), target["name"]]
 	elif target.get("atmosphere") is Dictionary:
 		var atmosphere: Dictionary = target["atmosphere"]
-		if rp_alt < float(atmosphere["min_periapsis_altitude_km"]):
+		if rp_alt < float(atmosphere["min_periapsis_altitude_km"]) and not ship_meeting:
 			plan["outcome"] = "burn_up"
 			plan["outcome_text"] = "The periapsis of the target orbit (%.1f %s) is deep inside the atmosphere of %s (below %.0f %s): the ship will burn up." % [UnitFormat.length(rp_alt), UnitFormat.length_unit(), target["name"], UnitFormat.length(float(atmosphere["min_periapsis_altitude_km"])), UnitFormat.length_unit()]
 			var burn_aero: Dictionary = plan.get("aero", {})

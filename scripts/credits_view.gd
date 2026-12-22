@@ -56,3 +56,9 @@ func _ready() -> void:
 	back_button.custom_minimum_size = Vector2(160, 48)
 	back_button.pressed.connect(func() -> void: get_tree().change_scene_to_file(MENU_SCENE))
 	column.add_child(back_button)
+
+
+## (0.4.24) Android back button: back to the menu.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		get_tree().change_scene_to_file(MENU_SCENE)

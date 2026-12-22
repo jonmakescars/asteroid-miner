@@ -117,11 +117,32 @@ func _on_release() -> void:
 			get_viewport().set_input_as_handled()   # a box that had the focus already: a scroll is not a tap (no keyboard)
 	if swallowed:
 		if state == PENDING and target != null and is_instance_valid(target) and target is LineEdit:
-			(target as LineEdit).edit()   # a tap: the cursor goes into the box and the keyboard opens
+			_begin_edit(target as LineEdit)   # a tap: the cursor goes into the box and the keyboard opens
 		get_viewport().set_input_as_handled()   # (the press was kept from the box, so is the release)
 	state = IDLE
 	target = null
 	swallowed = false
+
+
+## (0.4.24, B-094) Puts the cursor into the box and opens the keyboard. Found in 0.4.23 (Jon): the first tap in a box after the game started showed the
+## cursor, but nothing could be typed or deleted until a second tap. When the box has the focus but is not editing a frame later (and again 0.2 s
+## later), the focus is taken again and the editing started again, which is what the second tap did.
+func _begin_edit(line: LineEdit) -> void:
+	line.edit()
+	for wait_s in [0.0, 0.2]:
+		if wait_s == 0.0:
+			await get_tree().process_frame
+		else:
+			await get_tree().create_timer(wait_s).timeout
+		if not is_instance_valid(line) or not line.is_inside_tree() or not line.is_visible_in_tree():
+			return
+		if line.is_editing() and line.has_focus():
+			return
+		if not line.has_focus() and wait_s > 0.0:
+			return   # the player went on to something else
+		line.release_focus()
+		line.grab_focus()
+		line.edit()
 
 
 ## The slider, number box (its line edit) or text box under the point, the innermost one; null if there is none.

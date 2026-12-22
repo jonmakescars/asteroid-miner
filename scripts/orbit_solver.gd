@@ -357,8 +357,8 @@ static func plan_from_state(state: Dictionary, orbit: Dictionary, rp_t: float, r
 	var t_end := t_earliest + horizon_days
 	if not open_course and state_dips_into_atmosphere(state):
 		var entry := _level_time(state["r"], state["v"], mu, t_earliest, atmosphere_top_radius(frame), false)
-		if entry > t_earliest + 2.0 * RESCUE_ENTRY_MARGIN_DAYS:
-			t_end = minf(t_end, entry - RESCUE_ENTRY_MARGIN_DAYS)
+		if entry > t_earliest + _rescue_latest_margin_days():
+			t_end = minf(t_end, entry - _rescue_latest_margin_days())
 	var best := _scan(frame, state, mu, rp_t, ra_t, sgn, t_earliest, t_end, TIME_SAMPLES, axis_rad, collect)
 	if best.is_empty():
 		return {"error": "No way to that orbit was found from here."}
@@ -483,7 +483,12 @@ static func _assemble(frame: String, mu: float, best: Dictionary, orbit: Diction
 # ---------------------------------------------------------------- (0.3.50) the rescue burn
 
 const RESCUE_MARGIN_KM := 5.0              # the rescue lifts the periapsis this far above the top of the atmosphere
-const RESCUE_ENTRY_MARGIN_DAYS := 0.002    # (about 3 min) the burn is made this long before the ship reaches the atmosphere
+## (0.4.25, Jon) The same margins as every other manoeuvre (they were about 3 minutes here, so a ship 24 s from the atmosphere was "lost" although a burn
+## in 16 s saves it). The state of a rescue plan is already the earliest burn time (the planners start half a turn + BURN_MARGIN_S from now), so only the
+## margin before the entry is left: the burn starts at the latest BURN_MARGIN_S before the ship reaches the atmosphere; when the earliest burn is later
+## than that, no burn before the pass is possible.
+static func _rescue_latest_margin_days() -> float:
+	return GameState.BURN_MARGIN_S / Trajectory.DAY_S
 const RESCUE_TIME_SAMPLES := 60            # burn times tried between the earliest one and the entry into the atmosphere
 const RESCUE_REFINE_SAMPLES := 20
 const RESCUE_RADIUS_SAMPLES := 40          # new apoapsis radii tried for one burn time
@@ -603,7 +608,7 @@ static func _pass_is_far(state: Dictionary) -> bool:
 		return false
 	var frame := str(state["frame"])
 	var t_entry := _level_time(state["r"], state["v"], Trajectory.gm_of(frame), float(state["t"]), atmosphere_top_radius(frame), false)
-	return t_entry > 0.0 and t_entry - RESCUE_ENTRY_MARGIN_DAYS > float(state["t"])
+	return t_entry > 0.0 and t_entry - _rescue_latest_margin_days() > float(state["t"])
 
 
 ## (0.3.53) The state of the ship at the periapsis of the pass through the atmosphere that it is about to make, on the orbit the pass leaves it on:
@@ -617,11 +622,20 @@ static func _after_pass(state: Dictionary) -> Dictionary:
 	var leg := {"parent": frame, "kind": "orbit", "segment": Trajectory.segment_from_state(state), "t_start": float(state["t"])}
 	GameState._ensure_decay(leg)
 	var steps: Array = (leg["decay"] as Dictionary)["steps"]
+	# (0.4.25) What the decay model works with (B-099: the same orbit gave "lost" for one ship and a survivable pass for another: it is the ballistic
+	# coefficient beta = mass / (1.5 * shield area) of the ship, not the apoapsis, that decides how much of the energy a pass at a low periapsis takes).
+	var beta_now := (GameState.dry_mass_kg() + GameState.ship_fuel_kg) / (AeroBraking.DRAG_COEFFICIENT * GameState.ship_shield_area_m2)
+	var rp_log := float(_apsides(state["r"], state["v"], mu)["rp"]) - Trajectory.radius_of(frame)
+	var head := "rescue, the pass ahead: periapsis %.1f km, ship mass %.1f t (propellant %.1f t), shield %.1f m2, beta %.0f kg/m2" % [rp_log,
+			(GameState.dry_mass_kg() + GameState.ship_fuel_kg) / 1000.0, GameState.ship_fuel_kg / 1000.0, GameState.ship_shield_area_m2, beta_now]
 	if steps.is_empty():
+		TransferSolver._log("%s: the decay model has no steps (the orbit decays too slowly to matter): the pass is ignored" % head)
 		return {}
 	var step: Dictionary = steps[0]
 	if bool(step["lost"]):
+		TransferSolver._log("%s: the pass is not survived (apoapsis after it %.0f km, g %.1f)" % [head, float(step["ra"]), float(step["g"])])
 		return {"lost": true}
+	TransferSolver._log("%s: the pass is survived (apoapsis after it %.0f km, g %.1f, heat %.1f MJ/m2)" % [head, float(step["ra"]), float(step["g"]), float(step["heat"])])
 	var apsides := _apsides(state["r"], state["v"], mu)
 	var rp := float(apsides["rp"])
 	var ra := float(step["ra"])
@@ -677,7 +691,7 @@ static func rescue_plan_from_state(state: Dictionary, shown_orbit: Dictionary) -
 	var passed := false
 	if Trajectory._dot(r0, v0) < 0.0:
 		var t_entry_now := _level_time(r0, v0, mu, t_start, top, false)
-		if t_entry_now >= 0.0 and t_entry_now - RESCUE_ENTRY_MARGIN_DAYS <= t_start:
+		if t_entry_now >= 0.0 and t_entry_now - _rescue_latest_margin_days() <= t_start:
 			var after := _after_pass(state)
 			if bool(after.get("lost", false)):
 				return {"error": "The ship cannot be saved: it does not survive the pass through the atmosphere of %s that it cannot avoid." % str(body["name"])}
@@ -698,7 +712,7 @@ static func rescue_plan_from_state(state: Dictionary, shown_orbit: Dictionary) -
 	var t_entry := _level_time(rv_from[0], rv_from[1], mu, t_from, top, false)
 	if t_entry < 0.0:
 		return {"error": "The orbit does not reach the atmosphere of %s: no rescue burn is needed." % str(body["name"])}
-	var t_to := maxf(t_from, t_entry - RESCUE_ENTRY_MARGIN_DAYS)
+	var t_to := maxf(t_from, t_entry - _rescue_latest_margin_days())
 	var ra_cap := minf(float(apsides["ra"]) * 1.05, 0.9 * Trajectory.soi_of(frame))
 	var best := {}
 	var best_t := t_from

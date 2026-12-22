@@ -455,3 +455,9 @@ func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_
 		"dry_empty_kg": dry_empty,
 		"empty_dv_ms": float(empty_analysis["total_dv_ms"]),
 	}, "\t"))
+
+
+## (0.4.24) Android back button: ends the editing of a box, then goes back to the menu.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST and not AndroidBack.end_edit(get_viewport()):
+		get_tree().change_scene_to_file("res://menu.tscn")
