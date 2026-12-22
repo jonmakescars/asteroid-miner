@@ -33,6 +33,8 @@ static var facility_types: Dictionary = {}  # id -> facility type dictionary
 static var start_facilities: Array = []
 static var start_budget_eur := 0.0
 static var propellant_price_eur_per_kg := 0.0
+## (0.4.20) The one margin (seconds) every manoeuvre keeps beyond the turn of the ship: a burn can start this long after the half turn is done.
+const BURN_MARGIN_S := 5.0
 static var mission_cost_eur := 0.0
 static var shield_cost_eur_per_kg := 0.0
 static var stop_reason := ""   # why the time flow was slowed down last (shown for a while, to find odd stops)
@@ -327,7 +329,7 @@ static func refresh_ship_targets() -> void:
 				var all_steps: Array = (now_leg["decay"] as Dictionary)["steps"]
 				for k in range(int((now_leg["decay"] as Dictionary)["next"]), all_steps.size()):
 					var step_k: Dictionary = all_steps[k]
-					decay_steps.append({"t": float(step_k["t"]), "ra": float(step_k["ra"]), "lost": bool(step_k["lost"])})
+					decay_steps.append({"t": float(step_k["t"]), "t_entry": float(step_k["t_entry"]), "ra": float(step_k["ra"]), "lost": bool(step_k["lost"])})
 			_leave_ship(i, saved)
 		var state: Dictionary = _capture_ship() if i == active_ship else (ships[i] as Dictionary)["state"]
 		var ship_legs: Array = state["legs"]
@@ -337,8 +339,20 @@ static func refresh_ship_targets() -> void:
 		var is_last := _leg_index_in(ship_legs, time_jd) == ship_legs.size() - 1
 		var finished := _plan_finished_in(state)
 		# (0.4.8) A target ship counts as circular when its apsides differ by less than the docking tolerance (the ship that plans must be circular to 10 m).
-		var eligible := i != active_ship and not bool(state["ship_lost"]) and str(leg["kind"]) == "orbit" and is_last and finished \
-				and bodies.has(str(leg["parent"])) and str(leg["parent"]) != "sun" and gap_km < 2.0 * SHIP_OFFSET_KM
+		# (0.4.17) Also a ship in an elliptical orbit, if its periapsis is above the atmosphere (the phasing burns are at its apsides; an orbit that
+		# dips into the atmosphere decays and is not offered, except a circular one as before).
+		var elliptical_ok := false
+		if bodies.has(str(leg["parent"])) and str(leg["parent"]) != "sun":
+			var min_peri: float = FlightPlanner._phase_min_periapsis(bodies[str(leg["parent"])])
+			elliptical_ok = float(segment["semi_major_axis_km"]) * (1.0 - float(segment["eccentricity"])) >= min_peri and decay_steps.is_empty()
+			# (0.4.18) An elliptical orbit that dips into the atmosphere is offered too, while it has passages left (a safe orbit has to fit under its apoapsis).
+			# (0.4.22) Also when the decay is too slow to make any passes (decay_steps empty): a periapsis in the upper atmosphere is enough (found in 0.4.21: p159 a~40000 was not offered).
+			if not elliptical_ok and gap_km >= 2.0 * SHIP_OFFSET_KM:
+				elliptical_ok = float(segment["semi_major_axis_km"]) * (1.0 + float(segment["eccentricity"])) - SHIP_OFFSET_KM >= min_peri + 10.0
+		# (0.4.22) A ship that is docked with the selected ship (directly or through other ships) is no target any more.
+		var in_group := i != active_ship and docked_group(active_ship).has(i)
+		var eligible := i != active_ship and not in_group and not bool(state["ship_lost"]) and str(leg["kind"]) == "orbit" and is_last and finished \
+				and bodies.has(str(leg["parent"])) and str(leg["parent"]) != "sun" and (gap_km < 2.0 * SHIP_OFFSET_KM or elliptical_ok)
 		if i != active_ship and not eligible:
 			TransferSolver._log("ship target %d (%s) not offered: lost %s, leg %s, last leg %s, plan finished %s, apsis gap %.3f km" % [
 					i, str(state["ship_name"]), str(state["ship_lost"]), str(leg["kind"]), str(is_last), str(finished), gap_km])
@@ -365,13 +379,15 @@ static func refresh_ship_targets() -> void:
 ## made. The ships stay separate ships. While docked neither can plan a manoeuvre; "Undock" ends the link (the ships stay on the same orbit).
 static func _dock_after_rendezvous(finished: Dictionary) -> void:
 	var target_id := str(finished.get("rendezvous_id", ""))
-	if not is_ship_target(target_id):
+	if ship_lost or not is_ship_target(target_id):
 		return
 	var tail: Dictionary = legs[legs.size() - 1]
 	if str(tail["kind"]) != "orbit":
 		return
 	tail["segment"] = ship_target_segment_at(target_id, time_jd)
 	tail.erase("decay")
+	tail["dock_t"] = time_jd   # (0.4.19) the orbit of the docked ships from now on: see _decay_group_info
+	tail["dock_segment"] = (tail["segment"] as Dictionary).duplicate(true)
 	docked_with = int(bodies[target_id]["ship_index"])
 	message = "Docked with %s." % str(bodies[target_id]["name"])
 	_dock_log("docking step: %s docks with %s (dialog setting %s)" % [ship_name, str(bodies[target_id]["name"]), str(UserSettings.flag("pause_event_dock"))])
@@ -386,8 +402,13 @@ static func _dock_after_rendezvous(finished: Dictionary) -> void:
 		paused = true
 
 
+## (0.4.19) The index of the ship whose state is in the working variables: the selected ship, or the ship that is entered for a moment (events, catching up).
+static func _cur_index() -> int:
+	return entered_index if entered_index >= 0 else active_ship
+
+
 static func _docked_flag(index: int) -> int:
-	if index == active_ship:
+	if index == _cur_index():
 		return docked_with
 	return int(((ships[index] as Dictionary)["state"] as Dictionary).get("docked_with", -1))
 
@@ -441,7 +462,7 @@ static func docked_names(index: int) -> String:
 
 ## (0.4.16) Propellant of any ship (the stored state for a ship that is not selected). A tank that is not set yet counts as full.
 static func fuel_of(index: int) -> float:
-	var value := ship_fuel_kg if index == active_ship else float(((ships[index] as Dictionary)["state"] as Dictionary)["ship_fuel_kg"])
+	var value := ship_fuel_kg if index == _cur_index() else float(((ships[index] as Dictionary)["state"] as Dictionary)["ship_fuel_kg"])
 	return ship_fuel_capacity_kg if value < 0.0 else value
 
 
@@ -486,15 +507,23 @@ static func _set_docked_flag(index: int, value: int) -> void:
 
 
 static func _lost_flag(index: int) -> bool:
-	if index == active_ship:
+	if index == _cur_index():
 		return ship_lost
 	return bool(((ships[index] as Dictionary)["state"] as Dictionary).get("ship_lost", false))
 
 
 ## Ends the docking of ship `index`: it leaves the ships that it is docked to directly (the others stay docked with each other).
 static func undock(index: int) -> void:
-	if docked_group(index).is_empty():
+	var old_group := docked_group(index)
+	if old_group.is_empty():
 		return
+	# (0.4.19) The ships of the group are brought up to date first (their orbits decay together), then they part with the orbit they have now.
+	var everyone: Array = [index] + old_group
+	for j: int in everyone:
+		if j != _cur_index() and not _lost_flag(j):
+			var kept := _enter_ship(j)
+			_tick_ship()
+			_leave_ship(j, kept)
 	var names: PackedStringArray = []
 	var own := _docked_flag(index)
 	if own >= 0 and own < ships.size():
@@ -504,6 +533,18 @@ static func undock(index: int) -> void:
 		if i != index and _docked_flag(i) == index:
 			names.append(ship_name_at(i))
 			_set_docked_flag(i, -1)
+	# The ship that leaves flies on alone from this orbit; the ships that stay together start from it again.
+	var orbit_now: Dictionary = (_tail_of(index)["segment"] as Dictionary).duplicate(true)
+	for j: int in everyone:
+		var tail := _tail_of(j)
+		tail.erase("decay")
+		if j != index and not docked_group(j).is_empty():
+			tail["segment"] = orbit_now.duplicate(true)
+			tail["dock_t"] = time_jd
+			tail["dock_segment"] = orbit_now.duplicate(true)
+		else:
+			tail.erase("dock_t")
+			tail.erase("dock_segment")
 	message = "Undocked from %s." % ", ".join(names)
 
 
@@ -553,6 +594,37 @@ static func ship_target_decay(id: String) -> Dictionary:
 			lost_at = float(step["t"])
 			break
 	return {"decaying": not steps.is_empty(), "lost_at": lost_at}
+
+
+## (0.4.18) The apoapsis passages of a target ship whose orbit decays (each periapsis pass lowers its apoapsis, see decay_steps): {t, ra, rp, segment (the
+## orbit it has at that passage)}, not before t_min, for every orbit it still has until it is lost (one passage per orbit).
+static func ship_target_passages(id: String, t_min: float) -> Array:
+	var out: Array = []
+	if not is_ship_target(id):
+		return out
+	var body: Dictionary = bodies[id]
+	var segments: Array = [(body["base_segment"] as Dictionary).duplicate(true)]
+	var starts: Array = [time_jd]
+	for step: Dictionary in body.get("decay_steps", []):
+		if bool(step["lost"]):
+			break
+		starts.append(float(step["t"]))
+		segments.append(ship_target_segment_at(id, float(step["t"])))
+	for k in segments.size():
+		var segment: Dictionary = segments[k]
+		var t_apo := FlightPlanner._anomaly_time(segment, 180.0, float(starts[k]))
+		var valid_until := float(starts[k + 1]) if k + 1 < starts.size() else 1.0e12
+		if t_apo >= valid_until or t_apo < t_min:
+			continue
+		var a := float(segment["semi_major_axis_km"])
+		var e := float(segment["eccentricity"])
+		out.append({"t": t_apo, "ra": a * (1.0 + e), "rp": a * (1.0 - e), "segment": segment})
+		# (0.4.22) An orbit that does not decay (no passes: the decay is too slow) is the same at every apoapsis: the next orbits are passages too.
+		if body.get("decay_steps", []).is_empty():
+			var period := FlightPlanner._period_days(float(bodies[str(body["parent"])]["gm_km3_s2"]), a)
+			for n in range(1, 8):
+				out.append({"t": t_apo + period * float(n), "ra": a * (1.0 + e), "rp": a * (1.0 - e), "segment": segment})
+	return out
 
 
 ## The ship targets round a body that the planner offers (not stale).
@@ -641,6 +713,8 @@ static var event_resume_warp := 0
 ## Makes the stored state of another ship the working copy; returns the working copy that was there (to be given to _leave_ship).
 static func _enter_ship(index: int) -> Dictionary:
 	var saved := _capture_ship()
+	if entered_index < 0 and active_ship >= 0 and active_ship < ships.size():
+		(ships[active_ship] as Dictionary)["state"] = saved   # (0.4.19) the stored state of the selected ship is up to date while another ship is entered
 	_restore_ship((ships[index] as Dictionary)["state"])
 	entered_index = index
 	return saved
@@ -1405,13 +1479,70 @@ const DECAY_MAX_STEPS := 60       # the decay is simulated in at most this many 
 const DECAY_MAX_PASSES := 20000   # a decay slower than this is ignored
 
 
+## (0.4.19) The ships that fly together with the working ship (docked directly or through others), the lost ones too: their passes through the atmosphere
+## were made together; sorted, with the working ship.
+static func _decay_members(me: int) -> Array:
+	var members: Array = [me]
+	var queue: Array = [me]
+	while not queue.is_empty():
+		var current: int = queue.pop_front()
+		for i in ships.size():
+			if members.has(i):
+				continue
+			if _docked_flag(i) == current or _docked_flag(current) == i:
+				members.append(i)
+				queue.append(i)
+	members.sort()
+	return members
+
+
+## The last leg of ship j (its orbit while it is parked).
+static func _tail_of(j: int) -> Dictionary:
+	var list: Array = legs if j == _cur_index() else (((ships[j] as Dictionary)["state"] as Dictionary)["legs"] as Array)
+	return list[list.size() - 1] as Dictionary
+
+
+## (0.4.19) What the decay of a docked group needs: {"sig" (the members and the moment of the last docking: when it changes the decay is made again),
+## "mass" (the combined mass of the ships, kg), "area" (their combined shield area, m2), "t", "segment" (the orbit of the group at the last docking)}, or {} for a ship that is not docked.
+static func _decay_group_info() -> Dictionary:
+	var members := _decay_members(_cur_index())
+	if members.size() < 2:
+		return {}
+	var mass := 0.0
+	var origin_t := -1.0
+	var origin: Dictionary = {}
+	for j: int in members:
+		mass += dry_mass_kg() + fuel_of(j)
+		var tail := _tail_of(j)
+		if tail.has("dock_t") and float(tail["dock_t"]) > origin_t:
+			origin_t = float(tail["dock_t"])
+			origin = tail["dock_segment"]
+	if origin.is_empty():
+		return {}
+	var names: PackedStringArray = []
+	for j: int in members:
+		names.append(str(j))
+	# (all ships have the same design for now: every ship adds one shield area, ship_shield_area_m2)
+	return {"sig": "g%s@%.6f" % [",".join(names), origin_t], "mass": mass, "area": ship_shield_area_m2 * float(members.size()), "t": origin_t, "segment": origin}
+
+
 ## Prepares leg["decay"] for a parked orbit whose periapsis is inside the atmosphere: the passes through the
 ## atmosphere, in groups (one simulated pass stands for several similar ones when there are many).
 ## leg["decay"] = {"steps": [{"t_entry", "t", "ra" (km, radius), "heat", "g", "lost"}], "next": index}
 static func _ensure_decay(leg: Dictionary) -> void:
-	if leg.has("decay") or leg["kind"] != "orbit":
+	if leg["kind"] != "orbit":
 		return
-	leg["decay"] = {"steps": [], "next": 0}
+	# (0.4.19) Ships that are docked fly one orbit: the decay of the last leg is that of the group (the combined mass over the combined drag of the ships, from the moment of the
+	# docking), the same for all of them, so that their orbits stay the same. It is made again when the group changes.
+	var group_info: Dictionary = {}
+	if not legs.is_empty() and is_same(leg, legs[legs.size() - 1]):
+		group_info = _decay_group_info()
+	var signature := "" if group_info.is_empty() else str(group_info["sig"])
+	if leg.has("decay") and str((leg["decay"] as Dictionary).get("sig", "")) == signature:
+		return
+	leg["decay"] = {"steps": [], "next": 0, "sig": signature}
+	if not group_info.is_empty():
+		leg["segment"] = (group_info["segment"] as Dictionary).duplicate(true)
 	var body: Dictionary = bodies[str(leg["parent"])]
 	if not (body.get("atmosphere") is Dictionary):
 		return
@@ -1428,8 +1559,12 @@ static func _ensure_decay(leg: Dictionary) -> void:
 	var area := ship_shield_area_m2
 	var beta := (dry_mass_kg() + ship_fuel_kg) / (AeroBraking.DRAG_COEFFICIENT * area)
 	var nose := sqrt(area / PI)
-	# First periapsis passage that is still to come.
+	# First periapsis passage that is still to come (for docked ships: after the docking, also when that is over: the passes are then taken when the ship is brought up to date).
 	var t_start := maxf(time_jd, float(leg["t_start"]))
+	if not group_info.is_empty():
+		# the combined mass of the docked ships over their combined drag (Cd times the shield areas of all of them)
+		beta = float(group_info["mass"]) / (AeroBraking.DRAG_COEFFICIENT * float(group_info["area"]))
+		t_start = float(group_info["t"])
 	var n_rate := float(segment["mean_motion_deg_per_day"])
 	var m_deg := float(segment["mean_anomaly_deg"]) + n_rate * (t_start - float(segment["epoch_jd"]))
 	var t_pass := t_start + fposmod(-signf(n_rate) * m_deg, 360.0) / absf(n_rate)
@@ -1502,12 +1637,16 @@ static func _decay_orbit() -> void:
 		var planned_text := _take_planned_passes(planned, time_jd, false)   # (0.3.75) the passes of the plan, each when it is over
 		if planned_text != "":
 			message = "Aerobraking pass done. " + planned_text
+		if ship_lost:
+			return
 	for passed: Dictionary in legs:
 		if not passed.has("pass_in") or bool(passed["pass_in"]["done"]) or float(passed["pass_in"]["t"]) > time_jd:
 			continue
 		passed["pass_in"]["done"] = true
 		message = "The ship flew through the atmosphere of %s. %s" % [str(bodies[str(passed["parent"])]["name"]),
 				_take_aerobraking_effects({"heat": float(passed["pass_in"]["heat"]), "peak_g": float(passed["pass_in"]["g"])})]
+		if ship_lost:
+			return
 	var leg: Dictionary = legs[leg_index_at(time_jd)]
 	if leg["kind"] != "orbit":
 		return
@@ -1521,6 +1660,9 @@ static func _decay_orbit() -> void:
 		decay["next"] = int(decay["next"]) + 1
 		var rp := float(segment["semi_major_axis_km"]) * (1.0 - float(segment["eccentricity"]))
 		var text := _take_aerobraking_effects({"heat": float(step["heat"]), "peak_g": float(step["g"])})
+		if ship_lost:
+			message = "Aerobraking pass done. " + text   # (0.4.20) the damage of this pass destroyed the ship
+			return
 		if bool(step["lost"]):
 			ship_health = 0.0
 			message = "Ship lost: the orbit decayed into the atmosphere of %s." % str(bodies[str(leg["parent"])]["name"])
@@ -1589,6 +1731,12 @@ static func _take_aerobraking_effects(aero: Dictionary) -> String:
 			100.0 * heat / capacity, 100.0 * (1.0 - shield_used_share())]
 	if damage > 0.0:
 		text += " The ship was damaged: health is now %.0f%%." % (ship_health * 100.0)
+	# (0.4.20, B-086) A ship whose health is gone is destroyed, whatever damaged it (a pass of a decaying orbit, aerobraking, the g load): the screen shows the loss, a docked
+	# ship is no longer docked with it (the ships that are lost are not in any group).
+	if damage > 0.0 and ship_health <= 0.0 and not ship_lost:
+		text += " The damage destroyed the ship."
+		_lose_ship("Ship lost: " + text, true)
+		warp_index = 0
 	return text
 
 
@@ -2154,6 +2302,25 @@ static func rotation_rate_deg_s() -> float:
 ## Time (days) the ship needs to turn half a turn.
 static func half_turn_days() -> float:
 	return 180.0 / rotation_rate_deg_s() / 86400.0
+
+
+## (0.4.20) The same for a craft of the given mass (kg): for the ships that fly docked together (their combined mass).
+static func half_turn_days_for_mass(mass_kg: float) -> float:
+	var w := clampf(log(maxf(mass_kg, 1.0) / rotation_light_mass_kg) / log(rotation_heavy_mass_kg / rotation_light_mass_kg), 0.0, 1.0)
+	return 180.0 / (rotation_max_deg_s * pow(rotation_min_deg_s / rotation_max_deg_s, w)) / 86400.0
+
+
+## (0.4.20) The last moment at which a rescue burn could still start before the target ship's first pass through the atmosphere after time t: the entry of
+## that pass, less the time the two ships need to turn together (their combined mass, the propellant they have now) and the burn margin. INF when the
+## target has no pass left after t.
+static func rescue_deadline(target_id: String, t: float) -> float:
+	if not is_ship_target(target_id):
+		return INF
+	for step: Dictionary in bodies[target_id].get("decay_steps", []):
+		if float(step.get("t_entry", -1.0)) > t:
+			var mass := 2.0 * dry_mass_kg() + fuel_of(_cur_index()) + fuel_of(ship_target_index(target_id))
+			return float(step["t_entry"]) - half_turn_days_for_mass(mass) - BURN_MARGIN_S / 86400.0
+	return INF
 
 
 ## Does the burn that starts leg i speed the ship up (prograde)? Found from the velocity just before and after.

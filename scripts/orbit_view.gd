@@ -10,10 +10,10 @@ extends Control
 ## (or use "Skip to Departure") and watch the ship follow its orbit legs.
 
 const PLAN_IN_THREAD := true   # (0.3.17) a transfer with the new solver is calculated on another thread (false: as before, on the main thread)
-const SKIP_LEAD_DAYS := 120.0 / 86400.0  # "skip to departure" stops two minutes before the burn
+const SKIP_MARGINS := 2.0  # (0.4.20) "skip to departure" stops one half turn plus this many burn margins before the departure
 const LATE_LAUNCH_DAYS := 300.0 / 86400.0  # a plan can still be launched this long after its departure time
 const LAUNCH_DELAY_TOLERANCE_DAYS := 300.0 / 86400.0   # (0.3.27) a plan whose burn starts up to 5 minutes short of the lead time is accepted (the lead time was re-planned for seconds)
-const MIN_LAUNCH_DELAY_DAYS := 20.0 / 86400.0  # the first burn (the start of the ship's turn for it) is never earlier than this after "now"
+const MIN_LAUNCH_DELAY_DAYS := GameState.BURN_MARGIN_S / 86400.0  # the first burn (the start of the ship's turn for it) is never earlier than this after "now"
 const MIN_BODY_RADIUS_PX := 3.0
 const BIG_BODY_PX := 60.0             # a body bigger than this (radius on the screen) does not take taps in the time-control area
 const SHIP_FOCUS := "@ship"            # the name of the ship as the target of a tap or a zoom
@@ -1830,10 +1830,10 @@ func _on_skip() -> void:
 
 ## The time the skip to the departure stops at: a little before the burn, and never past the start of the ship's turn for the first burn.
 func _skip_target_jd() -> float:
-	var target_jd := float(plan["t_dep"]) - SKIP_LEAD_DAYS
+	var target_jd := float(plan["t_dep"]) - GameState.half_turn_days() - SKIP_MARGINS * GameState.BURN_MARGIN_S / 86400.0
 	for window: Dictionary in GameState.manoeuvre_windows():
 		if float(window["t1"]) > time_jd:
-			target_jd = minf(target_jd, float(window["t0"]) - float(window["lead"]) - 5.0 / 86400.0)
+			target_jd = minf(target_jd, float(window["t0"]) - float(window["lead"]) - GameState.BURN_MARGIN_S / 86400.0)
 			break
 	return target_jd
 

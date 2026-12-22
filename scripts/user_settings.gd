@@ -75,6 +75,9 @@ static func _load() -> void:
 				# (a saved value of the wrong type, for example after a hand edit, is ignored)
 				if saved.has(key) and typeof(saved[key]) == typeof(DEFAULTS[key]):
 					_values[key] = saved[key]
+				elif saved.has(key) and typeof(DEFAULTS[key]) == TYPE_INT and typeof(saved[key]) == TYPE_FLOAT:
+					# (0.4.22, B-092) JSON has no integers: a whole number comes back as a float (the number of starting ships was lost at every start)
+					_values[key] = int(saved[key])
 
 
 static func get_value(key: String) -> Variant:

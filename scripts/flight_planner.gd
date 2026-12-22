@@ -604,6 +604,18 @@ const PHASE_APO_MAX_FACTOR := 3.0     # a higher phasing orbit reaches at most t
 const SAME_ORBIT_KM := 3.0            # (0.4.10) a ship whose orbit differs from the target ship's by less than this (km, the rendezvous point is 1 km inside the target) phases in its own orbit; with a larger difference the direct transfer ends at the target
 const PHASE_CIRCULAR_KM := 2.0        # (0.4.10) the ship that phases must be in a circular orbit, to within this difference of the apsides (km)
 const PHASE_RESERVE_SHARE := 1.1      # the propellant kept back for stage 2 during aerobraking: the worst phasing cost + 10 %
+const ELLIPSE_PASSAGES := 12          # (0.4.17) phasing round an elliptical target: the ship may wait for the 1st to the 13th passage of the target at the apsis
+const ELLIPSE_RA_TOL_KM := 1.5        # (0.4.18) a passage of a decaying target is used when its apoapsis (less 1 km) is this close to the ship's
+const DECAY_PASSAGES_TRIED := 6       # (0.4.18, 0.4.20: 4 before) the number of passages of a decaying target that the route tries
+const DIRECT_WINDOWS := 6             # (0.4.21) the direct rendezvous with a decaying target looks at this many of its orbits (those before the rescue limit)
+const DIRECT_MEETINGS := 20           # (0.4.21) meeting times tried in each orbit (denser early)
+const DIRECT_BURNS := 40              # (0.4.21) burn times tried for each meeting (denser early)
+const DOCK_NOW_KM := 2.0              # (0.4.21, B-089) ships this close (km) ...
+const DOCK_NOW_MS := 50.0             # ... and with this relative speed (m/s) or less dock at once
+const DIRECT_MIN_TOF_S := 60.0        # (0.4.20) the transfer takes at least this long
+const DIRECT_BURN_ALT_KM := 5.0       # (0.4.20) the first burn is at least this far above the top of the atmosphere
+const RESCUE_GAP_S := 60.0            # (0.4.20) the rendezvous with a decaying ship is at least this long before the last moment a rescue burn could still start
+const ELLIPSE_MATCH_KM := 10.0        # (0.4.17) the ship's orbit has to match the elliptical target's orbit (apsides and axis) to this many km for the phasing
 
 
 ## Phobos and Deimos have no sphere of influence (7 and 8 km, smaller than the bodies), so there is no orbit round them to fly: the
@@ -673,6 +685,651 @@ static func _phasing_options(gm: float, r_s: float, min_peri: float, delta: floa
 	return best
 
 
+
+## (0.4.17) A target ship in an elliptical orbit (its apsides differ by more than the circular limit): the rendezvous follows the shape of its
+## orbit, not a circle at its radius.
+static func is_elliptical_target(moon_id: String) -> bool:
+	if not GameState.is_ship_target(moon_id):
+		return false
+	var segment: Dictionary = (GameState.bodies[moon_id]["orbit_segments"] as Array)[0]
+	return 2.0 * float(segment["semi_major_axis_km"]) * float(segment["eccentricity"]) >= PHASE_CIRCULAR_KM
+
+
+
+## (0.4.18) A target ship in an elliptical orbit that dips into the atmosphere (its periapsis is below the lowest periapsis of a phasing orbit): the
+## atmosphere lowers its apoapsis at every periapsis pass. The ship cannot fly that orbit, so the rendezvous is at an apoapsis passage of the target
+## (a safe orbit with the same apoapsis and axis, a burn at the apoapsis, and a last burn there that matches the speed of the target).
+static func is_decaying_ellipse(moon_id: String) -> bool:
+	if not is_elliptical_target(moon_id):
+		return false
+	var body: Dictionary = GameState.bodies[moon_id]
+	var segment: Dictionary = (body["orbit_segments"] as Array)[0]
+	var rp := float(segment["semi_major_axis_km"]) * (1.0 - float(segment["eccentricity"]))
+	return rp < _phase_min_periapsis(GameState.bodies[str(body["parent"])])
+
+
+## The phasing options for a ship in a safe ellipse that has the apoapsis of the decaying target ship at one of its passages (1 km less): the burn
+## is at the ship's apoapsis, the new orbit has that point as its other apsis, is flown N times and ends there at the time of the passage; the last
+## burn matches the speed of the target. Options: {"dv" (both burns), "days", "way": the details}.
+static func _decaying_phasing_options(gm: float, ship_segment: Dictionary, passages: Array, min_peri: float, t1: float) -> Array:
+	var options: Array = []
+	var a_s := float(ship_segment["semi_major_axis_km"])
+	var ra_s := a_s * (1.0 + float(ship_segment["eccentricity"]))
+	var v_s := sqrt(maxf(gm * (2.0 / ra_s - 1.0 / a_s), 0.0))
+	var t_burn := _anomaly_time(ship_segment, 180.0, t1)
+	for passage: Dictionary in passages:
+		var target_segment: Dictionary = passage["segment"]
+		if absf(float(passage["ra"]) - GameState.SHIP_OFFSET_KM - ra_s) > ELLIPSE_RA_TOL_KM:
+			continue
+		var span := float(passage["t"]) - t_burn
+		if span <= 0.0:
+			continue
+		var a_t := float(target_segment["semi_major_axis_km"])
+		var v_t := sqrt(maxf(gm * (2.0 / float(passage["ra"]) - 1.0 / a_t), 0.0))
+		for n in range(1, PHASE_MAX_REVS + 1):
+			var p_ph := span / float(n)
+			var a_ph := pow(gm * pow(p_ph * Trajectory.DAY_S / TAU, 2.0), 1.0 / 3.0)
+			var other := 2.0 * a_ph - ra_s
+			if minf(ra_s, other) < min_peri or maxf(ra_s, other) > PHASE_APO_MAX_FACTOR * ra_s:
+				continue
+			var v_ph := sqrt(maxf(gm * (2.0 / ra_s - 1.0 / a_ph), 0.0))
+			var dv_1 := absf(v_ph - v_s)
+			var dv_2 := absf(v_t - v_ph)
+			options.append({"dv": dv_1 + dv_2, "days": span, "way": {"n": n, "t_burn": t_burn, "t_end": float(passage["t"]), "a": a_ph, "other": other,
+					"dv_1": dv_1, "dv_2": dv_2, "passage": passage}})
+	return options
+
+
+## The propellant to keep back for the phasing round a decaying elliptical target ship (km/s): the worst case over the places of the ship on its orbit.
+static func _decaying_reserve_kms(host: Dictionary, ship_segment: Dictionary, passages: Array) -> float:
+	var gm := float(host["gm_km3_s2"])
+	var worst := 0.0
+	for k in 12:
+		var shifted := ship_segment.duplicate(true)
+		shifted["mean_anomaly_deg"] = float(shifted["mean_anomaly_deg"]) + 360.0 * (float(k) + 0.5) / 12.0
+		var best := 1.0e9
+		for option: Dictionary in _decaying_phasing_options(gm, shifted, passages, _phase_min_periapsis(host), GameState.time_jd):
+			best = minf(best, float(option["dv"]))
+		if best < 1.0e9:
+			worst = maxf(worst, best)
+	return PHASE_RESERVE_SHARE * worst
+
+
+## Stage 2 for a decaying elliptical target ship (see is_decaying_ellipse): the ship is in the safe ellipse that stage 1 ended in. Returns a plan or {"error"}.
+static func _plan_rendezvous_decaying(host_id: String, moon_id: String, segment: Dictionary, t_start: float) -> Dictionary:
+	var host: Dictionary = GameState.bodies[host_id]
+	var target: Dictionary = GameState.bodies[moon_id]
+	var gm := float(host["gm_km3_s2"])
+	var radius := float(host["radius_km"])
+	var passages := _passages_before_rescue(moon_id, GameState.ship_target_passages(moon_id, t_start))
+	if passages.is_empty():
+		return {"error": "%s is lost in the atmosphere, or too close to it, before a rendezvous with it is possible (it has to happen at least %.0f s before the last moment a rescue burn could start)." % [
+				str(target["name"]), RESCUE_GAP_S]}
+	var way := Kepler.direction(segment)
+	var first_segment: Dictionary = (passages[0] as Dictionary)["segment"]
+	if way != Kepler.direction(first_segment):
+		return {"error": "The rendezvous with %s needs the ship to orbit %s the way the ship does." % [str(target["name"]), str(host["name"])]}
+	var a_s := float(segment["semi_major_axis_km"])
+	var e_s := float(segment["eccentricity"])
+	var rp_s := a_s * (1.0 - e_s)
+	var ra_s := a_s * (1.0 + e_s)
+	var axis := float(first_segment["argument_of_periapsis_deg"])
+	var axis_gap_km := absf(wrapf(float(segment["argument_of_periapsis_deg"]) - axis, -180.0, 180.0)) * PI / 180.0 * ra_s
+	var min_peri := _phase_min_periapsis(host)
+	if axis_gap_km > ELLIPSE_MATCH_KM or rp_s < min_peri - 1.0:
+		return {"error": "The rendezvous with %s needs the ship in an orbit above the atmosphere with the axis of the ship's orbit (it is %.1f km off the axis, periapsis %.0f km)." % [
+				str(target["name"]), axis_gap_km, rp_s - radius]}
+	var t1 := t_start + GameState.half_turn_days() + GameState.BURN_MARGIN_S / Trajectory.DAY_S
+	var options := _decaying_phasing_options(gm, segment, passages, min_peri, t1)
+	if options.is_empty():
+		return {"error": "No phasing orbit to meet %s was found: the apoapsis of the ship (%.0f km) does not fit an apoapsis passage of the ship, or its orbit is lowered too fast." % [
+				str(target["name"]), ra_s - radius]}
+	var chosen := PlanOptions.choose(options, 1.0e9)
+	if chosen.is_empty():
+		return {"error": "No phasing orbit to meet %s was found." % str(target["name"])}
+	var best: Dictionary = chosen["way"]
+	var tradeoff: Dictionary = PlanOptions.last.duplicate(true)
+	var passage: Dictionary = best["passage"]
+	var target_segment: Dictionary = passage["segment"]
+	var rp_p := float(passage["rp"])
+	var ra_p := float(passage["ra"])
+	var revs := int(best["n"])
+	var t_burn := float(best["t_burn"])
+	var t_end := float(best["t_end"])
+	var a_ph := float(best["a"])
+	var other := float(best["other"])
+	var burn_is_periapsis := other > ra_s
+	var rp_ph := ra_s if burn_is_periapsis else other
+	var ra_ph := other if burn_is_periapsis else ra_s
+	var axis_ph := axis + 180.0 if burn_is_periapsis else axis
+	var middle := AeroBraking._ellipse(gm, rp_ph, ra_ph, t_burn, axis_ph, 0.0 if burn_is_periapsis else 180.0, way)
+	var dv_1 := float(best["dv_1"])
+	var dv_2 := float(best["dv_2"])
+	var orbit := {"rp_alt_km": rp_p - radius, "ra_alt_km": ra_p - radius, "offset_deg": axis, "dir": way}
+	var plan := {
+		"origin_id": host_id,
+		"target_id": host_id,
+		"target_name": target["name"],
+		"frame": host_id,
+		"t_dep": t_burn,
+		"t_arr": t_end,
+		"flight_days": t_end - t_burn,
+		"dv_departure": dv_1,
+		"dv_arrival": dv_2,
+		"transfer_segment": middle,
+		"committed": false,
+		"departure_done": false,
+		"arrival_seen": false,
+		"target_orbit": orbit,
+		"rp_t": rp_p,
+		"ra_t": ra_p,
+		"offset_deg": axis,
+		"dv_circularize": 0.0,
+		"arrival_energy": -gm / (2.0 * a_ph),
+		"capture_phase_deg": axis,
+		"capture_anomaly": 180.0,   # (the ship meets the target at its apoapsis)
+		"gm_target": gm,
+		"dv_capture": dv_2,
+		"orbit_change": true,
+		"orbit_dir": way,
+		"origin_dir": way,
+		"rendezvous_id": moon_id,
+		"burn_note": "Rendezvous with %s at its apoapsis: the first burn in %s (%.0f m/s) puts the ship into a %s orbit that it flies %d time%s, the second burn %s later (%.0f m/s) matches the speed of the ship, which is in an orbit that dips into the atmosphere." % [
+				str(target["name"]), OrbitSolver._span_text(t_burn - GameState.time_jd), dv_1 * 1000.0, "lower and faster" if a_ph < a_s else "higher and slower",
+				revs, "" if revs == 1 else "s", OrbitSolver._span_text(t_end - t_burn), dv_2 * 1000.0],
+	}
+	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	if not tradeoff.is_empty():
+		plan["tradeoff"] = tradeoff
+	OrbitSolver.add_flight_legs(plan)
+	AeroBraking._use_propulsive_capture(plan)
+	(plan["capture_legs"] as Array)[0]["t_start"] = t_end
+	return plan
+
+
+## (0.4.18) The route to a decaying elliptical target ship: stage 1 goes to the safe ellipse with the apoapsis of one of its passages, stage 2 phases to
+## that passage. The passage is tried from the first one that leaves time for stage 1 on; when stage 2 finds no phasing the next passage is tried.
+static func _plan_rendezvous_decaying_route(origin_id: String, segment: Dictionary, moon_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
+	var passages := _passages_before_rescue(moon_id, GameState.ship_target_passages(moon_id, t_start))
+	var target: Dictionary = GameState.bodies[moon_id]
+	if passages.is_empty():
+		return {"error": "%s is lost in the atmosphere, or too close to it, before a rendezvous with it is possible (it has to happen at least %.0f s before the last moment a rescue burn could start)." % [
+				str(target["name"]), RESCUE_GAP_S]}
+	var result := {"error": "No passage of %s is far enough ahead for a rendezvous." % str(target["name"])}
+	var tried := 0
+	# (0.4.20) a passage is used from the moment the ship has turned (half a turn and the burn margin), no longer from 1.2 periods ahead
+	var earliest := t_start + GameState.half_turn_days() + GameState.BURN_MARGIN_S / Trajectory.DAY_S
+	for passage: Dictionary in passages:
+		if float(passage["t"]) < earliest:
+			continue
+		target["aim_passage_t"] = float(passage["t"])
+		result = _plan_rendezvous_route(origin_id, segment, moon_id, t_start, target_orbit)
+		tried += 1
+		var follow_error: bool = result.has("follow_up_error")
+		if not result.has("error") and not result.has("fallback") and not follow_error:
+			break
+		if tried >= DECAY_PASSAGES_TRIED:
+			break
+	target.erase("aim_passage_t")
+	# (0.4.21, B-088) The direct rendezvous (a transfer to a place of the target's orbit, anywhere above the atmosphere, as fast as the propellant allows)
+	# and the route with the safe orbit and the phasing (which meets the target at an apoapsis) are options of one time/propellant slider.
+	if origin_id != str(target["parent"]):
+		return result
+	var two_ok := not (result.has("error") or result.has("fallback") or result.has("follow_up_error"))
+	TransferSolver._log("route with the safe orbit and the phasing for %s: %s" % [moon_id, "ok" if two_ok else str(result.get("error", result.get("follow_up_error", "fallback")))])
+	var direct := _direct_options(origin_id, moon_id, segment, t_start)
+	var options: Array = direct.get("options", [])
+	if options.is_empty():
+		TransferSolver._log("direct rendezvous with %s not possible: %s" % [moon_id, str(direct.get("error", ""))])
+		if not two_ok and result.has("error") and str(result["error"]).begins_with("No passage of"):
+			return direct
+		return result
+	if two_ok:
+		var dv_two := float(result["dv_departure"]) + float(result["dv_arrival"])
+		var end_two := float(result["t_arr"])
+		var follow: Variant = result.get("follow_up")
+		if follow is Dictionary and not (follow as Dictionary).is_empty():
+			dv_two += float((follow as Dictionary)["dv_departure"]) + float((follow as Dictionary)["dv_arrival"])
+			end_two = maxf(end_two, float((follow as Dictionary)["t_arr"]))
+		options.append({"dv": dv_two, "days": end_two - t_start, "way": {"two_stage": true}})
+	var chosen := PlanOptions.choose(options, GameState.dv_left_kms())
+	if chosen.is_empty() or (chosen["way"] as Dictionary).has("two_stage"):
+		return result
+	var tradeoff: Dictionary = PlanOptions.last.duplicate(true)
+	var made := _direct_plan(origin_id, moon_id, chosen["way"])
+	if made.has("error"):
+		return result if two_ok else made
+	if not tradeoff.is_empty():
+		made["tradeoff"] = tradeoff
+	return made
+
+
+## (0.4.20) The passages of a decaying target ship at which a rendezvous can still be made: at least RESCUE_GAP_S before the last moment a rescue burn could
+## start before its next pass through the atmosphere (GameState.rescue_deadline).
+static func _passages_before_rescue(moon_id: String, passages: Array) -> Array:
+	var out: Array = []
+	for passage: Dictionary in passages:
+		if float(passage["t"]) <= GameState.rescue_deadline(moon_id, float(passage["t"])) - RESCUE_GAP_S / Trajectory.DAY_S:
+			out.append(passage)
+	return out
+
+
+## (0.4.20) The start of the ship's own next pass through the atmosphere (its decay is already made while it is parked), or -1: a burn has to be before it.
+static func _own_next_entry(t_start: float) -> float:
+	var leg: Dictionary = GameState.legs[GameState.leg_index_at(t_start)]
+	if str(leg["kind"]) != "orbit" or not leg.has("decay"):
+		return -1.0
+	var decay: Dictionary = leg["decay"]
+	var steps: Array = decay["steps"]
+	for i in range(int(decay["next"]), steps.size()):
+		var entry := float(steps[i]["t_entry"])
+		if entry > GameState.time_jd:
+			return entry
+	return -1.0
+
+
+## The velocity (km/s) of an orbit segment at time t (from the positions a moment before and after).
+static func _segment_velocity(segment: Dictionary, t: float) -> Array:
+	var h := 1.0e-5   # days
+	var ahead: Array = Kepler.position_xy(segment, t + h)
+	var behind: Array = Kepler.position_xy(segment, t - h)
+	var k := 1.0 / (2.0 * h * Trajectory.DAY_S)
+	return [(float(ahead[0]) - float(behind[0])) * k, (float(ahead[1]) - float(behind[1])) * k]
+
+
+## Lambert for an orbit in either direction (TransferSolver.lambert counts counter-clockwise: a clockwise problem is mirrored and the speeds mirrored back).
+static func _lambert_way(gm: float, r1: Array, r2: Array, tof_s: float, way: int) -> Array:
+	if way >= 0:
+		return TransferSolver.lambert(gm, r1, r2, tof_s)
+	var sol := TransferSolver.lambert(gm, [r1[0], -float(r1[1])], [r2[0], -float(r2[1])], tof_s)
+	if sol.is_empty():
+		return []
+	return [[sol[0][0], -float(sol[0][1])], [sol[1][0], -float(sol[1][1])]]
+
+
+## (0.4.21) The stretches of time in which a decaying target ship flies one orbit (the orbit it has between two passes through the atmosphere): {segment,
+## t0 (the pass before has been left, or now), t1 (the entry of the next pass, INF after the last)}. The last one is the orbit before the pass in which it is lost.
+static func _target_windows(moon_id: String, t_start: float) -> Array:
+	var steps: Array = GameState.bodies[moon_id].get("decay_steps", [])
+	var out: Array = []
+	var from_t := t_start
+	var segment := GameState.ship_target_segment_at(moon_id, t_start)
+	var k := 0
+	while true:
+		var entry := INF
+		var step_t := 0.0
+		var lost := false
+		if k < steps.size():
+			entry = float((steps[k] as Dictionary)["t_entry"])
+			step_t = float((steps[k] as Dictionary)["t"])
+			lost = bool((steps[k] as Dictionary)["lost"])
+		out.append({"segment": segment, "t0": from_t, "t1": entry})
+		if k >= steps.size() or lost:
+			break
+		from_t = step_t + (step_t - entry)   # the pass is symmetric about its periapsis
+		segment = GameState.ship_target_segment_at(moon_id, step_t)
+		k += 1
+	return out
+
+
+## (0.4.23) Counters of the direct rendezvous search (printed to the console when it is over): why burns were left out.
+static var _direct_stats: Dictionary = {}
+
+
+static func _count(key: String) -> void:
+	_direct_stats[key] = int(_direct_stats.get(key, 0)) + 1
+
+
+## (0.4.21) The cheapest direct transfer to the target ship's place at the time t_end (1 km inside its orbit, radially): the first burn at one of
+## DIRECT_BURNS times between t_first and the meeting (denser early; and before the ship's own next pass through the atmosphere, `own_limit`, -1 for none),
+## a Lambert arc, a second burn that matches the speed of the target. The arc may not dip below the lower of min_peri and the ship's own radius at the burn.
+## Returns {"t_b", "dv_1", "dv_2", "segment" (the transfer orbit)} or {}.
+static func _direct_burn(gm: float, ship_segment: Dictionary, target_segment: Dictionary, t_end: float, t_first: float, own_limit: float, interface_r: float,
+		min_peri: float, way: int, frame: String) -> Dictionary:
+	var r_target: Array = Kepler.position_xy(target_segment, t_end)
+	var rt := Trajectory._len(r_target)
+	if rt < min_peri:
+		_count("meeting below the safe orbit")
+		return {}   # the meeting is not above the lowest safe orbit
+	var scale := (rt - GameState.SHIP_OFFSET_KM) / rt
+	var r2: Array = [float(r_target[0]) * scale, float(r_target[1]) * scale]
+	var v_t := _segment_velocity(target_segment, t_end)
+	var last_burn := t_end - DIRECT_MIN_TOF_S / Trajectory.DAY_S
+	if own_limit > 0.0:
+		last_burn = minf(last_burn, own_limit - GameState.BURN_MARGIN_S / Trajectory.DAY_S)
+	if last_burn < t_first:
+		_count("no time for a burn before the meeting")
+		return {}
+	var best := {}
+	var best_dv := INF
+	for k in DIRECT_BURNS:
+		var g := float(k) / float(DIRECT_BURNS - 1)
+		var t_b := t_first + (last_burn - t_first) * g * g
+		var r1: Array = Kepler.position_xy(ship_segment, t_b)
+		var r1n := Trajectory._len(r1)
+		if r1n < interface_r + DIRECT_BURN_ALT_KM:
+			_count("burn point in the atmosphere")
+			continue
+		var sol := _lambert_way(gm, r1, r2, (t_end - t_b) * Trajectory.DAY_S, way)
+		if sol.is_empty():
+			_count("no transfer orbit (Lambert)")
+			continue
+		var dv_1 := Trajectory._len(Trajectory._sub(sol[0], _segment_velocity(ship_segment, t_b)))
+		var dv_2 := Trajectory._len(Trajectory._sub(sol[1], v_t))
+		if dv_1 + dv_2 >= best_dv:
+			continue
+		var arc := Trajectory.segment_from_state({"frame": frame, "t": t_b, "r": r1, "v": sol[0]})
+		if float(arc["eccentricity"]) >= 0.999 or float(arc["semi_major_axis_km"]) <= 0.0:
+			_count("transfer orbit not an ellipse")
+			continue
+		var floor_r := minf(min_peri, r1n) - 1.0
+		var clear := true
+		for s in 24:
+			var t_s := t_b + (t_end - t_b) * float(s + 1) / 24.0
+			if Trajectory._len(Kepler.position_xy(arc, t_s)) < floor_r:
+				clear = false
+				break
+		if not clear:
+			_count("transfer orbit dips too low")
+			continue
+		best_dv = dv_1 + dv_2
+		best = {"t_b": t_b, "dv_1": dv_1, "dv_2": dv_2, "segment": arc}
+	return best
+
+
+## (0.4.21, B-088) The options of a direct rendezvous with a decaying target ship: for every orbit the target has before it is lost (`_target_windows`),
+## DIRECT_MEETINGS meeting times (denser early) from the earliest the ship can be there to the rescue limit (the meeting is at least RESCUE_GAP_S before the
+## last moment a rescue burn could start before the target's next pass: GameState.rescue_deadline), each with its cheapest burn. Returns {"options": [{"dv",
+## "days", "way": {t_b, dv_1, dv_2, segment, t_end, target_segment}}]} or {"error"}.
+static func _direct_options(host_id: String, moon_id: String, segment: Dictionary, t_start: float) -> Dictionary:
+	var host: Dictionary = GameState.bodies[host_id]
+	var target: Dictionary = GameState.bodies[moon_id]
+	var gm := float(host["gm_km3_s2"])
+	var windows := _target_windows(moon_id, t_start)
+	var way := Kepler.direction(segment)
+	if way != Kepler.direction((windows[0] as Dictionary)["segment"]):
+		return {"error": "The rendezvous with %s needs the ship to orbit %s the way the ship does." % [str(target["name"]), str(host["name"])]}
+	var atmosphere = host.get("atmosphere")
+	var interface_r := float(host["radius_km"]) + (AeroBraking.interface_altitude_km(atmosphere) if atmosphere is Dictionary else 0.0)
+	var min_peri := _phase_min_periapsis(host)
+	var t_first := t_start + GameState.half_turn_days() + GameState.BURN_MARGIN_S / Trajectory.DAY_S
+	var own_limit := _own_next_entry(t_start)
+	var options: Array = []
+	var used := 0
+	_direct_stats = {}
+	for window: Dictionary in windows:
+		if used >= DIRECT_WINDOWS:
+			break
+		var lo := maxf(float(window["t0"]), t_first + DIRECT_MIN_TOF_S / Trajectory.DAY_S)
+		var hi := float(window["t1"]) - 1.0 / Trajectory.DAY_S
+		var deadline := GameState.rescue_deadline(moon_id, lo)
+		if deadline < INF:
+			hi = minf(hi, deadline - RESCUE_GAP_S / Trajectory.DAY_S)
+		if hi == INF:
+			var seg: Dictionary = window["segment"]
+			hi = lo + _period_days(gm, float(seg["semi_major_axis_km"]))
+		TransferSolver._log("direct rendezvous with %s: orbit %d from %.4f to %.4f (earliest meeting %.4f, rescue limit %.4f)" % [
+				moon_id, used, float(window["t0"]), float(window["t1"]), lo, hi])
+		if hi <= lo:
+			_count("orbit too short before the rescue limit")
+			continue
+		used += 1
+		for m in DIRECT_MEETINGS:
+			var f := float(m) / float(DIRECT_MEETINGS - 1)
+			var t_end := lo + (hi - lo) * f * f
+			var found := _direct_burn(gm, segment, window["segment"], t_end, t_first, own_limit, interface_r, min_peri, way, host_id)
+			if found.is_empty():
+				continue
+			found["t_end"] = t_end
+			found["target_segment"] = window["segment"]
+			options.append({"dv": float(found["dv_1"]) + float(found["dv_2"]), "days": t_end - t_start, "way": found})
+	TransferSolver._log("direct rendezvous with %s: %d options; left out: %s; own pass at %.4f; first burn %.4f" % [moon_id, options.size(), str(_direct_stats), own_limit, t_first])
+	if options.is_empty():
+		return {"error": "No direct way to meet %s was found: before the ship's next pass through the atmosphere (or its own), and at least %.0f s before the last moment a rescue burn could start, no transfer to a place of its orbit keeps clear of the atmosphere." % [
+				str(target["name"]), RESCUE_GAP_S]}
+	return {"options": options}
+
+
+## (0.4.21) The plan (an orbit change with two burns, the format of the other rendezvous plans) of a transfer orbit `transfer` from the burn at t_burn to the
+## meeting at t_end with the target ship in its orbit `target_segment` (the orbit at that time): the end orbit is the orbit of the target at that place.
+static func _ship_meeting_plan(host_id: String, moon_id: String, transfer: Dictionary, t_burn: float, t_end: float, dv_1: float, dv_2: float,
+		target_segment: Dictionary, note: String) -> Dictionary:
+	var host: Dictionary = GameState.bodies[host_id]
+	var target: Dictionary = GameState.bodies[moon_id]
+	var gm := float(host["gm_km3_s2"])
+	var radius := float(host["radius_km"])
+	var way := Kepler.direction(target_segment)
+	var a_t := float(target_segment["semi_major_axis_km"])
+	var e_t := float(target_segment["eccentricity"])
+	var rp_p := a_t * (1.0 - e_t)
+	var ra_p := a_t * (1.0 + e_t)
+	var axis := float(target_segment["argument_of_periapsis_deg"])
+	var anomaly := wrapf(rad_to_deg(Kepler.mean_anomaly_at(target_segment, t_end)), -180.0, 180.0) * float(way)
+	var plan := {
+		"origin_id": host_id,
+		"target_id": host_id,
+		"target_name": target["name"],
+		"frame": host_id,
+		"t_dep": t_burn,
+		"t_arr": t_end,
+		"flight_days": t_end - t_burn,
+		"dv_departure": dv_1,
+		"dv_arrival": dv_2,
+		"transfer_segment": transfer,
+		"committed": false,
+		"departure_done": false,
+		"arrival_seen": false,
+		"target_orbit": {"rp_alt_km": rp_p - radius, "ra_alt_km": ra_p - radius, "offset_deg": axis, "dir": way},
+		"rp_t": rp_p,
+		"ra_t": ra_p,
+		"offset_deg": axis,
+		"dv_circularize": 0.0,
+		"arrival_energy": -gm / (2.0 * float(transfer["semi_major_axis_km"])),
+		"capture_phase_deg": axis,
+		"capture_anomaly": anomaly,
+		"gm_target": gm,
+		"dv_capture": dv_2,
+		"orbit_change": true,
+		"orbit_dir": way,
+		"origin_dir": way,
+		"rendezvous_id": moon_id,
+		"direct": true,
+		"burn_note": note,
+	}
+	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	OrbitSolver.add_flight_legs(plan)
+	AeroBraking._use_propulsive_capture(plan)
+	(plan["capture_legs"] as Array)[0]["t_start"] = t_end
+	return plan
+
+
+## (0.4.21) The plan of a chosen direct option (see _direct_options).
+static func _direct_plan(host_id: String, moon_id: String, best: Dictionary) -> Dictionary:
+	var t_burn := float(best["t_b"])
+	var t_end := float(best["t_end"])
+	var note := "Direct rendezvous with %s: the first burn in %s (%.0f m/s) puts the ship on a transfer orbit that meets the ship %s later, the second burn (%.0f m/s) matches its speed. It is the fastest way the propellant allows, not the cheapest." % [
+			str(GameState.bodies[moon_id]["name"]), OrbitSolver._span_text(t_burn - GameState.time_jd), float(best["dv_1"]) * 1000.0,
+			OrbitSolver._span_text(t_end - t_burn), float(best["dv_2"]) * 1000.0]
+	return _ship_meeting_plan(host_id, moon_id, best["segment"], t_burn, t_end, float(best["dv_1"]), float(best["dv_2"]), best["target_segment"], note)
+
+
+## (0.4.21, B-089) When the ship is already within DOCK_NOW_KM and DOCK_NOW_KMS of the target ship (both in an orbit round the same body), nothing is
+## planned: a plan without burns that ends after the turn of the ship and the burn margin docks the ships at once. {} when the ships are not that close
+## (or the ship's own orbit dips into the atmosphere before then).
+static func _dock_now_plan(host_id: String, moon_id: String, segment: Dictionary, t_start: float) -> Dictionary:
+	var target_segment := GameState.ship_target_segment_at(moon_id, t_start)
+	var gap_km := Trajectory._len(Trajectory._sub(Kepler.position_xy(segment, t_start), Kepler.position_xy(target_segment, t_start)))
+	var gap_kms := Trajectory._len(Trajectory._sub(_segment_velocity(segment, t_start), _segment_velocity(target_segment, t_start)))
+	if gap_km > DOCK_NOW_KM or gap_kms * 1000.0 > DOCK_NOW_MS:
+		return {}
+	var t_dep := t_start + GameState.half_turn_days() + GameState.BURN_MARGIN_S / Trajectory.DAY_S
+	var t_end := t_dep + GameState.BURN_MARGIN_S / Trajectory.DAY_S   # (0.4.22) 5 s after the turn (60 s before: found in 0.4.21 test 1)
+	var own_limit := _own_next_entry(t_start)
+	if own_limit > 0.0 and own_limit < t_end + DIRECT_MIN_TOF_S / Trajectory.DAY_S:
+		return {}
+	var note := "Docking at once: %s is %.1f km and %.1f m/s from the ship, within the docking range (%.0f km, %.0f m/s). No burn is needed." % [
+			str(GameState.bodies[moon_id]["name"]), gap_km, gap_kms * 1000.0, DOCK_NOW_KM, DOCK_NOW_MS]
+	var plan := _ship_meeting_plan(host_id, moon_id, segment.duplicate(true), t_dep, t_end, 0.0, 0.0, GameState.ship_target_segment_at(moon_id, t_end), note)
+	if plan.has("error"):
+		return {}
+	return plan
+
+## The time (not before t) at which the orbit of `segment` passes the mean anomaly `anomaly_deg` (0 periapsis, 180 apoapsis).
+static func _anomaly_time(segment: Dictionary, anomaly_deg: float, t: float) -> float:
+	var n := float(segment["mean_motion_deg_per_day"])
+	var m_now := rad_to_deg(Kepler.mean_anomaly_at(segment, t))
+	var diff := anomaly_deg - m_now
+	if n < 0.0:
+		diff = -diff
+	return t + fposmod(diff, 360.0) / absf(n)
+
+
+## The period (days) of an orbit round the body with gm.
+static func _period_days(gm: float, a: float) -> float:
+	return TAU * sqrt(a * a * a / gm) / Trajectory.DAY_S
+
+
+## (0.4.17) The phasing options for a ship that flies the same ellipse as the target ship (or its own ellipse, 1 km inside it), at the time t1 or
+## later: the burn is at an apsis (periapsis or apoapsis) of the ship's orbit; the new orbit has the same apsis and another period, is flown N times
+## and ends at the apsis again, burning back into the ship's orbit, at a time when the target ship passes that apsis. Every combination of the apsis,
+## the target's passage (the 1st, 2nd, ... after the burn) and N = 1 to PHASE_MAX_REVS that gives an orbit above the atmosphere (the other apsis not
+## below min_peri, and not above PHASE_APO_MAX_FACTOR times the apoapsis) is an option {"dv" (both burns), "days", "way": the details}.
+static func _ellipse_phasing_options(gm: float, ship_segment: Dictionary, target_segment: Dictionary, min_peri: float, t1: float) -> Array:
+	var options: Array = []
+	var a_s := float(ship_segment["semi_major_axis_km"])
+	var e_s := float(ship_segment["eccentricity"])
+	var rp_s := a_s * (1.0 - e_s)
+	var ra_s := a_s * (1.0 + e_s)
+	var p_t := _period_days(gm, float(target_segment["semi_major_axis_km"]))
+	for apse in 2:
+		var anomaly := 0.0 if apse == 0 else 180.0
+		var r_b := rp_s if apse == 0 else ra_s
+		var v_s := sqrt(maxf(gm * (2.0 / r_b - 1.0 / a_s), 0.0))
+		var t_burn := _anomaly_time(ship_segment, anomaly, t1)
+		var t_first := _anomaly_time(target_segment, anomaly, t_burn + 1.0 / Trajectory.DAY_S)
+		for j in range(0, ELLIPSE_PASSAGES + 1):
+			var t_end := t_first + float(j) * p_t
+			var span := t_end - t_burn
+			for n in range(1, PHASE_MAX_REVS + 1):
+				var p_ph := span / float(n)
+				if p_ph <= 0.0:
+					continue
+				var a_ph := pow(gm * pow(p_ph * Trajectory.DAY_S / TAU, 2.0), 1.0 / 3.0)
+				var other := 2.0 * a_ph - r_b
+				if apse == 0:
+					if other < r_b or other > PHASE_APO_MAX_FACTOR * ra_s:
+						continue
+				elif other > r_b or other < min_peri:
+					continue
+				var v_ph := sqrt(maxf(gm * (2.0 / r_b - 1.0 / a_ph), 0.0))
+				var dv := absf(v_ph - v_s)
+				options.append({"dv": 2.0 * dv, "days": span, "way": {"cost": 2.0 * dv, "dv": dv, "n": n, "apse": apse, "t_burn": t_burn,
+						"t_end": t_end, "a": a_ph, "other": other, "r_b": r_b, "anomaly": anomaly}})
+	return options
+
+
+## The propellant to keep back for the phasing round an elliptical target ship (km/s): the worst case over the places of the ship on the ellipse.
+static func _ellipse_reserve_kms(host: Dictionary, target_segment: Dictionary) -> float:
+	var gm := float(host["gm_km3_s2"])
+	var worst := 0.0
+	for k in 12:
+		var shifted := target_segment.duplicate(true)
+		shifted["mean_anomaly_deg"] = float(shifted["mean_anomaly_deg"]) + 360.0 * (float(k) + 0.5) / 12.0
+		var options := _ellipse_phasing_options(gm, shifted, target_segment, _phase_min_periapsis(host), GameState.time_jd)
+		var best := 1.0e9
+		for option: Dictionary in options:
+			best = minf(best, float(option["dv"]))
+		if best < 1.0e9:
+			worst = maxf(worst, best)
+	return PHASE_RESERVE_SHARE * worst
+
+
+## (0.4.17) Stage 2 for a target ship in an elliptical orbit: the ship is in the ellipse of the target (stage 1 put it there, 1 km inside it) and
+## phases along it, see _ellipse_phasing_options. Same format of plan as plan_rendezvous (an orbit change with two burns). Returns a plan or {"error"}.
+static func plan_rendezvous_ellipse(host_id: String, moon_id: String, segment: Dictionary, t_start: float) -> Dictionary:
+	var host: Dictionary = GameState.bodies[host_id]
+	var target: Dictionary = GameState.bodies[moon_id]
+	var target_segment: Dictionary = (target["orbit_segments"] as Array)[0]
+	var gm := float(host["gm_km3_s2"])
+	var radius := float(host["radius_km"])
+	var way := Kepler.direction(segment)
+	if way != Kepler.direction(target_segment):
+		return {"error": "The rendezvous with %s needs the ship to orbit %s the way the ship does." % [str(target["name"]), str(host["name"])]}
+	var a_s := float(segment["semi_major_axis_km"])
+	var e_s := float(segment["eccentricity"])
+	var rp_s := a_s * (1.0 - e_s)
+	var ra_s := a_s * (1.0 + e_s)
+	var a_t := float(target_segment["semi_major_axis_km"])
+	var e_t := float(target_segment["eccentricity"])
+	var axis := float(segment["argument_of_periapsis_deg"])
+	var axis_gap_km := absf(wrapf(axis - float(target_segment["argument_of_periapsis_deg"]), -180.0, 180.0)) * PI / 180.0 * ra_s
+	if absf(rp_s - a_t * (1.0 - e_t)) > ELLIPSE_MATCH_KM or absf(ra_s - a_t * (1.0 + e_t)) > ELLIPSE_MATCH_KM or axis_gap_km > ELLIPSE_MATCH_KM:
+		return {"error": "The rendezvous with %s needs the ship in the same orbit as the ship: it is not (periapsis %.1f km, apoapsis %.1f km and axis differ by more than %.0f km)." % [
+				str(target["name"]), absf(rp_s - a_t * (1.0 - e_t)), absf(ra_s - a_t * (1.0 + e_t)), ELLIPSE_MATCH_KM]}
+	var t1 := t_start + GameState.half_turn_days() + GameState.BURN_MARGIN_S / Trajectory.DAY_S
+	var options := _ellipse_phasing_options(gm, segment, target_segment, _phase_min_periapsis(host), t1)
+	if options.is_empty():
+		return {"error": "No phasing orbit to meet %s was found." % str(target["name"])}
+	var chosen := PlanOptions.choose(options, 1.0e9)
+	if chosen.is_empty():
+		return {"error": "No phasing orbit to meet %s was found." % str(target["name"])}
+	var best: Dictionary = chosen["way"]
+	var tradeoff: Dictionary = PlanOptions.last.duplicate(true)
+	var revs := int(best["n"])
+	var t_burn := float(best["t_burn"])
+	var t_end := float(best["t_end"])
+	var a_ph := float(best["a"])
+	var other := float(best["other"])
+	var r_b := float(best["r_b"])
+	var at_periapsis := int(best["apse"]) == 0
+	var anomaly := float(best["anomaly"])
+	var rp_ph := r_b if at_periapsis else other
+	var ra_ph := other if at_periapsis else r_b
+	var middle := AeroBraking._ellipse(gm, rp_ph, ra_ph, t_burn, axis, anomaly, way)
+	var dv := float(best["dv"])
+	var lower := a_ph < a_s
+	var orbit := {"rp_alt_km": rp_s - radius, "ra_alt_km": ra_s - radius, "offset_deg": axis, "dir": way}
+	var plan := {
+		"origin_id": host_id,
+		"target_id": host_id,
+		"target_name": target["name"],
+		"frame": host_id,
+		"t_dep": t_burn,
+		"t_arr": t_end,
+		"flight_days": t_end - t_burn,
+		"dv_departure": dv,
+		"dv_arrival": dv,
+		"transfer_segment": middle,
+		"committed": false,
+		"departure_done": false,
+		"arrival_seen": false,
+		"target_orbit": orbit,
+		"rp_t": rp_s,
+		"ra_t": ra_s,
+		"offset_deg": axis,
+		"dv_circularize": 0.0,
+		"arrival_energy": -gm / (2.0 * a_ph),
+		"capture_phase_deg": axis,   # (the axis of the orbit the burns lead to is the axis of the target orbit: no turn is left over)
+		"capture_anomaly": anomaly,
+		"gm_target": gm,
+		"dv_capture": dv,
+		"orbit_change": true,
+		"orbit_dir": way,
+		"origin_dir": way,
+		"rendezvous_id": moon_id,
+		"burn_note": "Rendezvous with %s: the first burn in %s (%.0f m/s) at the %s of the orbit puts the ship into a %s orbit that it flies %d time%s, the second burn %s later (%.0f m/s) returns it to the orbit of the ship, at the ship's place." % [
+				str(target["name"]), OrbitSolver._span_text(t_burn - GameState.time_jd), dv * 1000.0, "periapsis" if at_periapsis else "apoapsis",
+				"lower and faster" if lower else "higher and slower", revs, "" if revs == 1 else "s", OrbitSolver._span_text(t_end - t_burn), dv * 1000.0],
+	}
+	plan["aero"] = {"available": false, "enabled": false, "outcome": "ok", "message": ""}
+	if not tradeoff.is_empty():
+		plan["tradeoff"] = tradeoff
+	OrbitSolver.add_flight_legs(plan)
+	AeroBraking._use_propulsive_capture(plan)
+	(plan["capture_legs"] as Array)[0]["t_start"] = t_end
+	return plan
+
+
 ## The propellant to keep back for the phasing of stage 2 (km/s): the worst case over the angles between ship and moon, with 10 % more.
 static func rendezvous_reserve_kms(host: Dictionary, moon: Dictionary, r_s: float) -> float:
 	var gm := float(host["gm_km3_s2"])
@@ -689,6 +1346,10 @@ static func rendezvous_reserve_kms(host: Dictionary, moon: Dictionary, r_s: floa
 ## turn the ship). The plan is an orbit change of the game's format with two burns (flight = N revolutions of the phasing orbit) that ends
 ## in the same circular orbit, at the moon's angle. Returns a plan or {"error": text}.
 static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionary, t_start: float) -> Dictionary:
+	if is_decaying_ellipse(moon_id):
+		return _plan_rendezvous_decaying(host_id, moon_id, segment, t_start)   # (0.4.18)
+	if is_elliptical_target(moon_id):
+		return plan_rendezvous_ellipse(host_id, moon_id, segment, t_start)   # (0.4.17)
 	var host: Dictionary = GameState.bodies[host_id]
 	var moon: Dictionary = GameState.bodies[moon_id]
 	var gm := float(host["gm_km3_s2"])
@@ -701,7 +1362,7 @@ static func plan_rendezvous(host_id: String, moon_id: String, segment: Dictionar
 	var moon_segment: Dictionary = (moon["orbit_segments"] as Array)[0]
 	if way != (1 if float(moon_segment["mean_motion_deg_per_day"]) > 0.0 else -1):
 		return {"error": "The rendezvous with %s needs the ship to orbit %s the way the moon does." % [str(moon["name"]), str(host["name"])]}
-	var t1 := t_start + GameState.half_turn_days() + 120.0 / Trajectory.DAY_S
+	var t1 := t_start + GameState.half_turn_days() + GameState.BURN_MARGIN_S / Trajectory.DAY_S
 	var theta_s := Kepler.position_at(segment, t1).angle()
 	var theta_m := GameState.body_rel(moon_id, t1).angle()
 	var delta := fposmod(float(way) * (theta_s - theta_m), TAU)
@@ -776,6 +1437,44 @@ static func _rendezvous_setup(moon_id: String, target_orbit: Dictionary) -> Dict
 	moon_orbit["rp_alt_km"] = pair.x
 	moon_orbit["ra_alt_km"] = pair.y
 	moon_orbit["dir"] = -1 if int(moon_orbit.get("dir", 1)) < 0 else 1
+	if is_decaying_ellipse(moon_id):
+		# (0.4.18) Stage 1 ends in the safe ellipse: the lowest periapsis of a phasing orbit, the apoapsis of the passage of the target that the route aims at
+		# (1 km less), the axis and direction of the target.
+		var passages := GameState.ship_target_passages(moon_id, GameState.time_jd)
+		var aim_t := float(moon.get("aim_passage_t", -1.0))
+		var aim: Dictionary = {}
+		for passage: Dictionary in passages:
+			if aim.is_empty() or absf(float(passage["t"]) - aim_t) < absf(float(aim["t"]) - aim_t):
+				aim = passage
+		if aim.is_empty():
+			return {"error": "%s is lost in the atmosphere before a rendezvous with it is possible." % str(moon["name"])}
+		var safe_rp := _phase_min_periapsis(host)
+		var safe_ra := float(aim["ra"]) - GameState.SHIP_OFFSET_KM
+		if safe_ra < safe_rp + 10.0:
+			return {"error": "%s is too low above %s for a rendezvous: the ship would need an orbit with its apoapsis at %.0f km." % [str(moon["name"]), str(host["name"]), safe_ra - radius]}
+		var aim_segment: Dictionary = aim["segment"]
+		var decay_orbit := {"rp_alt_km": safe_rp - radius, "ra_alt_km": safe_ra - radius, "offset_deg": float(aim_segment["argument_of_periapsis_deg"]),
+				"dir": Kepler.direction(aim_segment)}
+		var safe_segment := AeroBraking._ellipse(float(host["gm_km3_s2"]), safe_rp, safe_ra, GameState.time_jd, float(aim_segment["argument_of_periapsis_deg"]), 0.0, Kepler.direction(aim_segment))
+		var decay_reserve := _decaying_reserve_kms(host, safe_segment, passages)
+		TransferSolver._log("rendezvous with %s (decaying elliptical orbit): safe orbit round %s, periapsis %.0f km, apoapsis %.0f km (passage at %.4f), reserve for the phasing %.0f m/s" % [
+				moon_id, host_id, safe_rp, safe_ra, float(aim["t"]), decay_reserve * 1000.0])
+		return {"host_id": host_id, "moon_orbit": moon_orbit, "r_s": safe_rp, "host_orbit": decay_orbit, "reserve": decay_reserve, "elliptical": true,
+				"decaying": true, "rp_t": safe_rp, "ra_t": safe_ra}
+	if is_elliptical_target(moon_id):
+		# (0.4.17) A target ship in an elliptical orbit: stage 1 ends in its ellipse, 1 km inside it (both apsides), on the same axis; stage 2 phases along it.
+		var target_segment: Dictionary = (moon["orbit_segments"] as Array)[0]
+		var t_a := float(target_segment["semi_major_axis_km"])
+		var t_e := float(target_segment["eccentricity"])
+		var rp_e := t_a * (1.0 - t_e) - GameState.SHIP_OFFSET_KM
+		var ra_e := t_a * (1.0 + t_e) - GameState.SHIP_OFFSET_KM
+		var ellipse_orbit := {"rp_alt_km": rp_e - radius, "ra_alt_km": ra_e - radius, "offset_deg": float(target_segment["argument_of_periapsis_deg"]),
+				"dir": Kepler.direction(target_segment)}
+		var ellipse_reserve := _ellipse_reserve_kms(host, target_segment)
+		TransferSolver._log("rendezvous with %s (elliptical orbit): orbit round %s, periapsis %.0f km, apoapsis %.0f km, reserve for the phasing %.0f m/s" % [
+				moon_id, host_id, rp_e, ra_e, ellipse_reserve * 1000.0])
+		return {"host_id": host_id, "moon_orbit": moon_orbit, "r_s": rp_e, "host_orbit": ellipse_orbit, "reserve": ellipse_reserve, "elliptical": true,
+				"rp_t": rp_e, "ra_t": ra_e}
 	var offset_km := maxf(pair.x, 1.0)   # (the altitude of the orbit of the moon is the distance of the rendezvous point from it, towards the host)
 	var r_s := float((moon["orbit_segments"] as Array)[0]["semi_major_axis_km"]) - offset_km
 	if r_s < _phase_min_periapsis(host) and not GameState.is_ship_target(moon_id):   # (0.4.14) a ship that is already there can be met in a low orbit
@@ -801,8 +1500,26 @@ static func _add_via_fields(stage1: Dictionary, moon_id: String, setup: Dictiona
 static func plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_id: String, t_start: float, target_orbit: Dictionary) -> Dictionary:
 	if not GameState.is_ship_target(moon_id):
 		return _plan_rendezvous_route(origin_id, segment, moon_id, t_start, target_orbit)
+	# (0.4.21, B-089) A ship that is already at the target ship (within DOCK_NOW_KM and DOCK_NOW_MS) docks at once, with no route.
+	if origin_id == str(GameState.bodies[moon_id]["parent"]):
+		var at_once := _dock_now_plan(origin_id, moon_id, segment, t_start)
+		if not at_once.is_empty():
+			return at_once
 	# (0.4.13) A target ship in a decaying orbit (passes through the atmosphere lower its orbit): the plan aims at the orbit it will have when the
 	# rendezvous happens. The route is worked out with the orbit now, then again with the orbit at the end of that route (twice), and carries a warning.
+	if is_decaying_ellipse(moon_id):
+		var decaying_result := _plan_rendezvous_decaying_route(origin_id, segment, moon_id, t_start, target_orbit)   # (0.4.18)
+		if not decaying_result.has("error") and not decaying_result.has("fallback"):
+			var decay_note := "%s is in an orbit that dips into the atmosphere: it is lowered at every pass. The plan meets it at an apoapsis." % str(GameState.bodies[moon_id]["name"])
+			if GameState.ship_target_decay(moon_id)["decaying"] == false:
+				decay_note = "%s is in an orbit that dips into the upper atmosphere (a very slow decay)." % str(GameState.bodies[moon_id]["name"])
+			elif bool(decaying_result.get("direct", false)):
+				decay_note = "%s is in an orbit that dips into the atmosphere: it is lowered at every pass. The plan meets it before its next pass." % str(GameState.bodies[moon_id]["name"])
+			var lost := float(GameState.ship_target_decay(moon_id)["lost_at"])
+			if lost > 0.0:
+				decay_note += " It will be lost on %s." % GameState.date_text(lost)
+			decaying_result["warning"] = (str(decaying_result.get("warning", "")) + " " + decay_note).strip_edges()
+		return decaying_result
 	var decay := GameState.ship_target_decay(moon_id)
 	var result := {}
 	var aim_t := t_start
@@ -830,7 +1547,20 @@ static func _plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_
 	var host_id := str(setup["host_id"])
 	var r_s := float(setup["r_s"])
 	var host_orbit: Dictionary = setup["host_orbit"]
-	if origin_id == host_id and GameState.is_ship_target(moon_id) and absf(float(segment["semi_major_axis_km"]) - r_s) < SAME_ORBIT_KM:
+	var elliptical := bool(setup.get("elliptical", false))
+	var in_same_orbit := absf(float(segment["semi_major_axis_km"]) - r_s) < SAME_ORBIT_KM
+	if elliptical:
+		# (0.4.17) The ship is in (nearly) the orbit of the elliptical target ship when both apsides and the axis agree within SAME_ORBIT_KM.
+		var seg_a := float(segment["semi_major_axis_km"])
+		var seg_e := float(segment["eccentricity"])
+		var gap_axis := absf(wrapf(float(segment["argument_of_periapsis_deg"]) - float(host_orbit["offset_deg"]), -180.0, 180.0)) * PI / 180.0 * float(setup["ra_t"])
+		in_same_orbit = absf(seg_a * (1.0 - seg_e) - r_s) < SAME_ORBIT_KM and absf(seg_a * (1.0 + seg_e) - float(setup["ra_t"])) < SAME_ORBIT_KM \
+				and gap_axis < SAME_ORBIT_KM and Kepler.direction(segment) == int(host_orbit["dir"])
+		if bool(setup.get("decaying", false)):
+			# (0.4.18) any periapsis above the atmosphere will do: only the apoapsis, the axis and the direction have to agree
+			in_same_orbit = seg_a * (1.0 - seg_e) >= r_s - 1.0 and absf(seg_a * (1.0 + seg_e) - float(setup["ra_t"])) < SAME_ORBIT_KM \
+					and gap_axis < SAME_ORBIT_KM and Kepler.direction(segment) == int(host_orbit["dir"])
+	if origin_id == host_id and GameState.is_ship_target(moon_id) and in_same_orbit:
 		# (0.4.8) A ship in nearly the same orbit as the target ship: a transfer would hardly change the orbit, so the ship phases in the orbit it is in
 		# (a lower and faster or a higher and slower orbit that is flown N times, the slider chooses between the revolutions).
 		var phasing := plan_rendezvous(host_id, moon_id, segment, t_start)
@@ -854,7 +1584,7 @@ static func _plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_
 		stage1 = plan_parked_here(host_id, segment, t_start, host_orbit)
 	elif TransferSolver.supported(origin_id, host_id):
 		var rp_t := r_s
-		var ra_t := r_s + OrbitControl.EPS
+		var ra_t := float(setup["ra_t"]) if elliptical else r_s + OrbitControl.EPS
 		stage1 = AeroBraking.plan_with_aero(host_id, func(aim_rp: float, _reference_dv: float) -> Dictionary:
 			TransferSolver.aero_orbit_rp = rp_t
 			return TransferSolver.plan(origin_id, segment, host_id, t_start, host_orbit, aim_rp if aim_rp > 0.0 else rp_t, ra_t))
@@ -863,7 +1593,7 @@ static func _plan_rendezvous_route(origin_id: String, segment: Dictionary, moon_
 			return plan_parked(host_id, t_start, host_orbit))
 	AeroBraking.reserve_kms = 0.0
 	if stage1.has("error") or stage1.has("fallback"):
-		if ship_target and origin_id == host_id:
+		if ship_target and origin_id == host_id and not elliptical:
 			TransferSolver._log("transfer and phasing to the ship failed (%s): the direct transfer instead" % str(stage1.get("error", "fallback")))
 			var direct_ship := plan_rendezvous_direct(host_id, moon_id, segment, t_start, r_s, setup["moon_orbit"])
 			if not direct_ship.has("error"):
@@ -917,7 +1647,7 @@ static func plan_rendezvous_direct(host_id: String, moon_id: String, segment: Di
 	var horizon := 40.0 * TAU / n_ship
 	if rate > 1.0e-9:
 		horizon = minf(horizon, 1.1 * TAU / rate)
-	var t_first := t_start + GameState.half_turn_days() + 120.0 / Trajectory.DAY_S
+	var t_first := t_start + GameState.half_turn_days() + GameState.BURN_MARGIN_S / Trajectory.DAY_S
 	var min_peri := _phase_min_periapsis(host)
 	# (0.3.103) The choice between time and fuel: the transfer ellipse is tangent at the burn point and reaches the circular orbit of the moon at
 	# its other side (factor 1: the Hohmann transfer, the cheapest) or beyond it (a larger factor: a faster flight, a bigger burn at the end).
