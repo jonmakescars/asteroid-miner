@@ -23,6 +23,7 @@ var start_scroll := 0
 var target: Control = null
 var saved_value := 0.0
 var swallowed := false           # the press was kept from a text box (a tap gives it the focus at the release)
+static var _first_edit_pending := true   # (0.4.26) the next edit is the first one since the game started
 var touch_swallowed := false     # the touch events (not the mouse events made from them) of that press are kept from the box as well
 
 
@@ -128,6 +129,9 @@ func _on_release() -> void:
 ## cursor, but nothing could be typed or deleted until a second tap. When the box has the focus but is not editing a frame later (and again 0.2 s
 ## later), the focus is taken again and the editing started again, which is what the second tap did.
 func _begin_edit(line: LineEdit) -> void:
+	var text_before := line.text
+	var first_edit := _first_edit_pending
+	_first_edit_pending = false
 	line.edit()
 	for wait_s in [0.0, 0.2]:
 		if wait_s == 0.0:
@@ -137,12 +141,22 @@ func _begin_edit(line: LineEdit) -> void:
 		if not is_instance_valid(line) or not line.is_inside_tree() or not line.is_visible_in_tree():
 			return
 		if line.is_editing() and line.has_focus():
-			return
+			break   # (it is working as far as the checks can tell: only the first edit of a run goes on below)
 		if not line.has_focus() and wait_s > 0.0:
 			return   # the player went on to something else
 		line.release_focus()
 		line.grab_focus()
 		line.edit()
+	# (0.4.26, Jon, B-094 came back in the 0.4.25 round: planner number box on the phone, first tap after the start: cursor, but typing and deleting do
+	# nothing until the second tap.) The box said "editing" and had the focus, so the check above found nothing wrong. The first edit after the start now
+	# does what the second tap does anyway: after 0.3 s, when nothing has been typed yet, the focus is released and taken again and the editing started
+	# again (the keyboard is shown again). Only the first edit of a run, so the later ones do not flicker.
+	if first_edit:
+		await get_tree().create_timer(0.3).timeout
+		if is_instance_valid(line) and line.is_inside_tree() and line.is_visible_in_tree() and line.has_focus() and line.text == text_before:
+			line.release_focus()
+			line.grab_focus()
+			line.edit()
 
 
 ## The slider, number box (its line edit) or text box under the point, the innermost one; null if there is none.

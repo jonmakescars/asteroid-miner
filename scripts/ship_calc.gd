@@ -30,6 +30,39 @@ static func stage_dry_mass_kg(stage: Dictionary, engine: Dictionary, rules: Dict
 	return propellant * structure_fraction + engine_mass
 
 
+## (0.4.27) Prices of what is bought on Earth (data/prices.json); a missing file or value gives the default.
+const PRICES_PATH := "res://data/prices.json"
+
+
+static func load_prices() -> Dictionary:
+	var prices := {"launch_eur_per_kg": 2000.0, "engine_eur_per_kg": 40000.0, "tank_eur_per_kg": 5000.0}
+	if FileAccess.file_exists(PRICES_PATH):
+		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(PRICES_PATH))
+		if typeof(parsed) == TYPE_DICTIONARY:
+			for key: String in prices:
+				if (parsed as Dictionary).has(key):
+					prices[key] = float((parsed as Dictionary)[key])
+	return prices
+
+
+## (0.4.27) The price (EUR) of a new ship of this design: {"engines", "tanks", "shield", "launch", "total"}. The engines and the tank structure of every stage and
+## the heat shield are paid per kg; the launch to low Earth orbit is paid per kg of all of them. The propellant is bought separately at the shipyard.
+static func price_of_ship(stages: Array, engines: Dictionary, rules: Dictionary, shield_mass_kg: float, shield_eur_per_kg: float, prices: Dictionary) -> Dictionary:
+	var engine_kg := 0.0
+	var tank_kg := 0.0
+	for stage: Variant in stages:
+		var stage_data: Dictionary = stage
+		var engine: Dictionary = engines[stage_data["engine_id"]]
+		var fraction := float(rules["tank_structure_fraction_base"]) + float(rules["tank_structure_fraction_per_durability"]) * float(stage_data["durability"])
+		tank_kg += float(stage_data["propellant_kg"]) * fraction
+		engine_kg += float(stage_data["thrust_kn"]) * 1000.0 / (float(engine["thrust_to_weight"]) * G0)
+	var engines_eur := engine_kg * float(prices["engine_eur_per_kg"])
+	var tanks_eur := tank_kg * float(prices["tank_eur_per_kg"])
+	var shield_eur := shield_mass_kg * shield_eur_per_kg
+	var launch_eur := (engine_kg + tank_kg + shield_mass_kg) * float(prices["launch_eur_per_kg"])
+	return {"engines": engines_eur, "tanks": tanks_eur, "shield": shield_eur, "launch": launch_eur, "total": engines_eur + tanks_eur + shield_eur + launch_eur}
+
+
 ## Full analysis of a ship. engines is a Dictionary id -> engine Dictionary.
 ## Returns {"stages": [per-stage Dictionaries], "total_dv_ms": float, "total_mass_kg": float}.
 ## Per stage: dv_ms, mass_start_kg, mass_end_kg, dry_kg, accel_start_ms2, burn_time_s.

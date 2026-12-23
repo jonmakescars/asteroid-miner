@@ -27,6 +27,8 @@ const REFERENCE_DV := [
 ]
 
 var engines: Dictionary = {}     # id -> engine dictionary
+var prices: Dictionary = {}      # (0.4.27) data/prices.json
+var last_price: Dictionary = {}  # (0.4.27) the price of the design now (ShipCalc.price_of_ship), saved with the design
 var engine_order: Array = []     # ids in file order
 var rules: Dictionary = {}
 var payload_ctl: Dictionary = {}
@@ -67,6 +69,7 @@ func _load_engines() -> bool:
 		push_error("Cannot read %s (on Android, add *.json to the export filter)." % ENGINES_PATH)
 		return false
 	rules = parsed["design_rules"]
+	prices = ShipCalc.load_prices()   # (0.4.27)
 	for engine in parsed["engines"]:
 		engines[engine["id"]] = engine
 		engine_order.append(engine["id"])
@@ -340,6 +343,10 @@ func _refresh() -> void:
 			_num(UnitFormat.mass_kg(payload_kg)), UnitFormat.mass_kg_unit(),
 			_num(UnitFormat.speed_kms(float(analysis["total_dv_ms"]) / 1000.0)), speed_unit])
 	lines.append("Total mass at launch: %s %s" % [_num(UnitFormat.mass_t(float(analysis["total_mass_kg"]) / 1000.0)), tons_unit])
+	last_price = ShipCalc.price_of_ship(stages, engines, rules, shield_mass_kg, GameState.shield_cost_eur_per_kg, prices)
+	lines.append("Price of a new ship: %s EUR (engines %s, tanks %s, heat shield %s, launch to orbit %s; the propellant is bought separately)" % [
+			GameState.thousands(float(last_price["total"])), GameState.thousands(float(last_price["engines"])), GameState.thousands(float(last_price["tanks"])),
+			GameState.thousands(float(last_price["shield"])), GameState.thousands(float(last_price["launch"]))])
 	lines.append("Heat shield: %s %s over %s %s, takes %s MJ/m2 of heat (used for aerobraking at Earth and Mars)" % [
 			_num(UnitFormat.mass_t(shield_mass_kg / 1000.0)), tons_unit, _num(UnitFormat.area_m2(shield_area_m2)), UnitFormat.area_unit(),
 			_num(AeroBraking.shield_capacity_mj_m2(shield_cm))])
@@ -454,6 +461,7 @@ func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_
 		"dry_eff_kg": dry_eff,
 		"dry_empty_kg": dry_empty,
 		"empty_dv_ms": float(empty_analysis["total_dv_ms"]),
+		"price_eur": float(last_price.get("total", 0.0)),
 	}, "\t"))
 
 

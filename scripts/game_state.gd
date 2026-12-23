@@ -35,8 +35,8 @@ static var start_budget_eur := 0.0
 static var propellant_price_eur_per_kg := 0.0
 ## (0.4.20) The one margin (seconds) every manoeuvre keeps beyond the turn of the ship: a burn can start this long after the half turn is done.
 const BURN_MARGIN_S := 5.0
-static var mission_cost_eur := 0.0
 static var shield_cost_eur_per_kg := 0.0
+static var ship_price_eur := 0.0   # (0.4.27) the price of a new ship of the design on the ship design screen (from the saved design)
 static var stop_reason := ""   # why the time flow was slowed down last (shown for a while, to find odd stops)
 static var stop_ms := 0
 static var rotation_max_deg_s := 180.0     # turning rate of a light ship ...
@@ -136,7 +136,6 @@ static func load_data() -> bool:
 			start_budget_eur = float(settings["start_budget_eur"])
 			start_facilities = settings["start_facilities"]
 			propellant_price_eur_per_kg = float(settings.get("propellant_price_eur_per_kg", 0.0))
-			mission_cost_eur = float(settings.get("mission_cost_eur", 0.0))
 			shield_cost_eur_per_kg = float(settings.get("shield_cost_eur_per_kg", 0.0))
 			rotation_max_deg_s = float(settings.get("rotation_rate_max_deg_s", rotation_max_deg_s))
 			rotation_min_deg_s = float(settings.get("rotation_rate_min_deg_s", rotation_min_deg_s))
@@ -175,7 +174,10 @@ static func reset_mission() -> void:
 	lost_event = {}
 	ship_lost = false
 	abort_pending_t = -1.0
-	budget_eur = UserSettings.number("start_budget_billion_eur") * 1.0e9   # (0.4.5) a setting; start_budget_eur of settings.json is not used any more
+	budget_eur = 0.0
+	ledger = []
+	ledger_totals = {}
+	earn("start", UserSettings.number("start_budget_billion_eur") * 1.0e9, "Starting budget")   # (0.4.5) a setting; start_budget_eur of settings.json is not used any more; (0.4.26) the first entry of the ledger
 	facilities = {}
 	for entry in start_facilities:
 		create_facility(str(entry["type"]), str(entry["body"]))
@@ -213,7 +215,7 @@ static func export_state() -> Dictionary:
 			ship_bodies[id] = (bodies[id] as Dictionary).duplicate(true)
 	return {
 		"time_jd": time_jd, "budget_eur": budget_eur, "facilities": facilities.duplicate(true), "ships": ship_list, "active_ship": active_ship,
-		"ship_bodies": ship_bodies, "view_target_id": view_target_id, "start_jd": start_jd,
+		"ship_bodies": ship_bodies, "view_target_id": view_target_id, "start_jd": start_jd, "ledger": ledger.duplicate(true), "ledger_totals": ledger_totals.duplicate(),
 	}
 
 
@@ -243,6 +245,10 @@ static func import_state(saved: Dictionary) -> bool:
 		restored.append(entry)
 	time_jd = float(saved["time_jd"])
 	budget_eur = float(saved.get("budget_eur", budget_eur))
+	var ledger_value: Variant = saved.get("ledger", null)
+	ledger = ledger_value if ledger_value is Array else []   # (0.4.26) a game saved before the ledger has none: the finance screen shows the part it cannot explain
+	var totals_value: Variant = saved.get("ledger_totals", null)
+	ledger_totals = totals_value if totals_value is Dictionary else {}
 	var facility_value: Variant = saved.get("facilities", null)
 	if facility_value is Dictionary:
 		facilities = facility_value
@@ -956,6 +962,7 @@ static func load_ship_design() -> void:
 			if active_ship == 0:
 				ship_name = str(parsed.get("name", ship_name))   # (0.4.1) the other ships keep their own names
 			ship_payload_kg = float(parsed.get("payload_kg", ship_payload_kg))
+			ship_price_eur = float(parsed.get("price_eur", ship_price_eur))
 			if parsed.has("propellant_kg") and parsed.has("ve_eff_ms"):
 				ship_fuel_capacity_kg = float(parsed["propellant_kg"])
 				ship_ve_ms = float(parsed["ve_eff_ms"])
@@ -973,7 +980,7 @@ static func load_ship_design() -> void:
 	# Kits that no longer fit into a smaller payload are taken off the ship and refunded.
 	while not cargo.is_empty() and cargo_mass_kg() > ship_payload_kg:
 		var type_id: String = cargo.pop_back()
-		budget_eur += float(facility_types[type_id]["kit"]["cost_eur"])
+		earn("kits", float(facility_types[type_id]["kit"]["cost_eur"]), "%s kit returned (the payload became smaller)" % str(facility_types[type_id]["name"]))
 
 
 ## (0.3.69) The acceleration limit of an older saved design (no "g_limit"): from the durability of its weakest stage; 10 g if there is none.
@@ -1841,6 +1848,43 @@ static func date_text(jd: float) -> String:
 	return Time.get_datetime_string_from_unix_time(int((jd - 2440587.5) * 86400.0)).replace("T", " ")
 
 
+# ---------------------------------------------------------------- (0.4.26) ledger
+# Every movement of money is an entry of the ledger: {"t" (jd), "category", "amount" (EUR; + income, - spending), "text"}. The budget changes only through
+# spend() and earn(). The list keeps the last LEDGER_MAX entries; ledger_totals (category -> sum) counts all of them.
+const LEDGER_MAX := 400
+const LEDGER_CATEGORIES := {"start": "Starting budget", "propellant": "Propellant", "launches": "Launches", "ships": "Ships", "shields": "Heat shields", "kits": "Equipment kits"}
+static var ledger: Array = []
+static var ledger_totals: Dictionary = {}
+
+
+## Pays amount_eur (positive) for something: the budget falls and the ledger gets an entry.
+static func spend(category: String, amount_eur: float, text: String) -> void:
+	_post(category, -amount_eur, text)
+
+
+## Takes amount_eur (positive) in: the budget rises and the ledger gets an entry (also a refund).
+static func earn(category: String, amount_eur: float, text: String) -> void:
+	_post(category, amount_eur, text)
+
+
+static func _post(category: String, signed_eur: float, text: String) -> void:
+	if signed_eur == 0.0:
+		return
+	budget_eur += signed_eur
+	ledger.append({"t": time_jd, "category": category, "amount": signed_eur, "text": text})
+	ledger_totals[category] = float(ledger_totals.get(category, 0.0)) + signed_eur
+	while ledger.size() > LEDGER_MAX:
+		ledger.remove_at(0)
+
+
+## The part of the budget that the ledger does not explain (a game saved before the ledger existed): the budget less the sum of all entries.
+static func ledger_unrecorded() -> float:
+	var sum := 0.0
+	for category: String in ledger_totals:
+		sum += float(ledger_totals[category])
+	return budget_eur - sum
+
+
 ## A number with thousands separators, for example 120,000.
 static func thousands(value: float) -> String:
 	var digits := str(int(round(absf(value))))
@@ -1989,7 +2033,7 @@ static func replace_shield() -> String:
 	if problem != "":
 		return problem
 	var cost := shield_mass_kg() * shield_cost_eur_per_kg
-	budget_eur -= cost
+	spend("shields", cost, "New heat shield at %s" % str(bodies[ship_body()]["name"]))
 	shield_used_mj_m2 = 0.0
 	return "New heat shield fitted for %s EUR." % thousands(cost)
 
@@ -2016,9 +2060,59 @@ static func buy_propellant() -> float:
 	var amount := minf(ship_fuel_capacity_kg - ship_fuel_kg, budget_eur / propellant_price_eur_per_kg)
 	if amount <= 0.0:
 		return 0.0
-	budget_eur -= amount * propellant_price_eur_per_kg
+	spend("propellant", amount * propellant_price_eur_per_kg, "%s kg of propellant at %s" % [thousands(amount), str(bodies[ship_body()]["name"])])
 	ship_fuel_kg += amount
 	return amount
+
+
+## (0.4.28, economy step E3) Why a new ship cannot be bought now, or "" when it can: ships are built at a shipyard, so the selected ship has to be parked in
+## orbit round a body that has one; the price of the design (ship_price_eur, from the ship design screen) must be known and the budget must cover it.
+static func buy_ship_problem() -> String:
+	var body := ship_body()
+	if body == "" or facility_of_kind(body, "shipyard").is_empty():
+		return "Ships are built at a shipyard. The selected ship has to be in orbit round a body with one."
+	if ship_price_eur <= 0.0:
+		return "The price of the ship design is not known yet. Open the ship design screen once."
+	if budget_eur < ship_price_eur:
+		return "Not enough budget: a new ship costs %s EUR." % thousands(ship_price_eur)
+	return ""
+
+
+## The name of the ship design on the ship design screen (the saved design), "Ship" when there is none.
+static func _design_name() -> String:
+	if FileAccess.file_exists(DESIGN_PATH):
+		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(DESIGN_PATH))
+		if typeof(parsed) == TYPE_DICTIONARY:
+			var name_text := str((parsed as Dictionary).get("name", "")).strip_edges()
+			if name_text != "":
+				return name_text
+	return "Ship"
+
+
+## (0.4.28) Buys a new ship of the design the selected ship has: it is built at once, in a circular orbit round the body of the shipyard (a different place
+## on the orbit than the starting ships), and the price (ship_price_eur) is paid into the ledger (category "ships"). The tanks are empty: the propellant is
+## bought separately at the shipyard (the price of a ship does not include it). Returns a message.
+static func buy_ship() -> String:
+	var problem := buy_ship_problem()
+	if problem != "":
+		return problem
+	var body := ship_body()
+	var design := _capture_ship()
+	design["ship_name"] = _design_name()
+	var number := ships.size() + 1
+	var state := _start_ship_state(design, body, number)
+	var body_data: Dictionary = bodies[body]
+	var radius := float(body_data["radius_km"]) + float(body_data["default_orbit_altitude_km"])
+	state["legs"] = [{"parent": body, "segment": TransferPlanner.circular_segment(radius, float(body_data["gm_km3_s2"]), time_jd, fmod(37.0 * float(number), 360.0)),
+			"t_start": time_jd, "label": "Orbit around %s" % str(body_data["name"]), "kind": "orbit"}]
+	state["ship_fuel_kg"] = 0.0
+	state["ship_burned"] = true   # (the tanks are not refilled for nothing when the design is loaded: ship_burned false means "tanks full")
+	ships.append({"state": state})
+	event_list_valid = false
+	spend("ships", ship_price_eur, "New ship %s at %s" % [str(state["ship_name"]), str(body_data["name"])])
+	GameSave.save()
+	return "Bought a new ship, %s, for %s EUR. It is in orbit round %s with empty tanks: select it in the Bodies list and buy propellant." % [
+			str(state["ship_name"]), thousands(ship_price_eur), str(body_data["name"])]
 
 
 static func cargo_mass_kg() -> float:
@@ -2054,7 +2148,7 @@ static func load_kit(type_id: String) -> String:
 	var problem := kit_load_problem(type_id)
 	if problem != "":
 		return problem
-	budget_eur -= float(facility_types[type_id]["kit"]["cost_eur"])
+	spend("kits", float(facility_types[type_id]["kit"]["cost_eur"]), "%s kit" % str(facility_types[type_id]["name"]))
 	cargo.append(type_id)
 	return "Loaded: %s kit." % facility_types[type_id]["name"]
 

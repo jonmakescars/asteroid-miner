@@ -180,6 +180,7 @@ var skip_button: Button
 var refuel_button: Button
 var deploy_button: Button
 var buy_button: Button
+var buy_ship_button: Button   # (0.4.28)
 var shield_button: Button
 var aero_row: HFlowContainer
 var orbit_separator: HSeparator        # (0.3.93) a thin line between the aerobraking controls and the orbit controls
@@ -530,6 +531,7 @@ func _build_ui() -> void:
 				func() -> void: GameState.message = GameState.load_kit(id))
 		kit_buttons[id] = kit_button
 	shield_button = _add_button(ops_row, "Replace heat shield", func() -> void: GameState.message = GameState.replace_shield())
+	buy_ship_button = _add_button(ops_row, "Buy ship", func() -> void: GameState.message = GameState.buy_ship())   # (0.4.28)
 	deploy_button = _add_button(ops_row, "Deploy", _on_deploy)
 	_add_button(ops_row, "Reset game", _on_reset)
 
@@ -1756,11 +1758,9 @@ func _on_abort() -> void:
 		legs = plan["legs_before"]
 		GameState.saved_plan = plan["replaces"]
 	elif plan.has("replaces"):   # (a new plan launched in the middle of a running plan: the old one comes back, the launch cost too)
-		GameState.budget_eur += GameState.mission_cost_eur
 		legs = plan["legs_before"]
 		GameState.saved_plan = plan["replaces"]
 	else:
-		GameState.budget_eur += GameState.mission_cost_eur
 		legs = [legs[0]]
 	_sync_aero()
 	_sync_orbit_control()
@@ -1830,7 +1830,6 @@ func _do_launch() -> void:
 		legs = kept
 		legs.append(transfer_leg)
 	else:
-		GameState.budget_eur -= GameState.mission_cost_eur
 		if not GameState.saved_plan.is_empty():
 			# (0.2.25) A new plan from an orbit in the middle of a running plan: that plan and its later legs are replaced
 			# (kept for "Abort launch", which brings them back).
@@ -2303,7 +2302,7 @@ func _update_ui() -> void:
 	warning_label.visible = not warnings.is_empty()
 	var affordable := not plan.is_empty() and _route_dv_total() <= GameState.dv_left_kms() + 0.00001
 	var window_open := not plan.is_empty() and time_jd < float(plan["t_dep"]) + LATE_LAUNCH_DAYS
-	var funded: bool = GameState.budget_eur >= GameState.mission_cost_eur or (not plan.is_empty() and plan.get("midflight", false))
+	var funded := true   # (0.4.27) a mission costs no money any more: a ship is paid for when it is bought (the price is on the ship design screen)
 	launch_button.disabled = plan.is_empty() or plan["committed"] or not affordable or not window_open or not funded or not_aimed
 	skip_button.disabled = plan.is_empty() or not window_open or not affordable or (not funded and not plan["committed"]) or not_aimed
 	abort_button.visible = not plan.is_empty() and plan["committed"] and not plan["departure_done"]
@@ -2318,6 +2317,9 @@ func _update_ui() -> void:
 			or GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001
 	var at_yard := ship_body != "" and not GameState.facility_of_kind(ship_body, "shipyard").is_empty()
 	buy_button.visible = at_yard
+	buy_ship_button.visible = at_yard
+	buy_ship_button.text = "Buy ship (%s EUR)" % GameState.thousands(GameState.ship_price_eur) if GameState.ship_price_eur > 0.0 else "Buy ship"
+	buy_ship_button.disabled = GameState.buy_ship_problem() != ""
 	buy_button.disabled = GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001 or GameState.budget_eur <= 0.0
 	for type_id in kit_buttons:
 		kit_buttons[type_id].visible = at_yard
@@ -2666,8 +2668,6 @@ func _info_text() -> String:
 		lines.append("Total mission time to %s: about %s (flight %s + up to %s at %s for the moon to be in the right place; estimate)" % [
 				plan["via_moon_name"], _span_text(float(plan["flight_days"]) + float(plan["via_wait_days"])),
 				_span_text(float(plan["flight_days"])), _span_text(float(plan["via_wait_days"])), plan["target_name"]])
-	if not plan["committed"] and not plan.get("midflight", false):
-		lines.append("Launch cost: %s EUR" % GameState.thousands(GameState.mission_cost_eur))
 	if plan.get("flyby_propulsive", false):
 		lines.append("Burns: departure %.2f %s (no capture burn: fly-by)" % [UnitFormat.speed_kms(float(plan["dv_departure"])), UnitFormat.speed_kms_unit()])
 	else:

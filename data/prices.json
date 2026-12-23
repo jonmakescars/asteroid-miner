@@ -1,0 +1,7 @@
+{
+  "format_version": 1,
+  "notes": "Prices of what is bought on Earth. Placeholder values for balancing. The price of a new ship follows from its design (ship design screen): engine mass x engine_eur_per_kg + tank structure mass x tank_eur_per_kg + heat shield mass x shield_cost_eur_per_kg (settings.json) + the launch of all that to low Earth orbit (launch_eur_per_kg x those masses). The propellant in the tanks is bought separately at the shipyard (propellant_price_eur_per_kg in settings.json, delivered to orbit).",
+  "launch_eur_per_kg": 2000.0,
+  "engine_eur_per_kg": 40000.0,
+  "tank_eur_per_kg": 5000.0
+}
