@@ -1621,3 +1621,24 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - Not tested in Godot or on the phone.
 - Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
 - Build label: Alpha v0.4.28 Testing
+
+## 0.4.29 - Construction screen, Build New Ship with a list of shipyards, Refit, back button (B-100 to B-102)
+- New screen "Construction" (`construction.tscn`, `scripts/construction_view.gd`) replaces the button "Ship design" in the top bar and in the menu. It has: **Build New Ship** (greyed out when no shipyard exists), **Refit Existing Ship**, **Recycle** (greyed out, does nothing in version 0.4) and **Back** (to the screen it was opened from: new `UserSettings.construction_return`, set by the top bar and the menu).
+- Ship design screen: new buttons **Back** (to the Construction screen; the Android back button does the same, B-102) and two modes (`GameState.design_mode`, "new" or "refit").
+  - **Build New Ship**: edits its own design (`user://new_ship_design.json`; first start from the design of the other ships, name "Ship"), has a drop-down list "Build at" with every body that has a shipyard (`GameState.shipyard_bodies()`) and the button "Buy ship (price EUR)" next to it, and a line with the budget, the reason when it cannot be bought, or the message after the purchase. The design is saved at every change; buying builds the ship from that saved design. The selected ship does not have to be at the shipyard.
+  - **Refit Existing Ship**: the design of the selected ship as before (full design where the selected ship is in orbit at a shipyard, locked elsewhere, B-053 rules), but the **name can always be changed** (B-100) and is applied to the selected ship at once.
+- `GameState.buy_ship(body_id)` / `buy_ship_problem(body_id)` replace the 0.4.28 versions (no parameter, ship had to be at the shipyard). The new ship has its own design (state key `own_design`, `GameState.ship_own_design`): `load_ship_design()` no longer replaces its values by the saved design of the other ships. This also settles that the design of the other ships (Refit) and the new ship design are separate (B-101). A ship with its own design can only be renamed in Refit for now (`GameState.refit_lock_reason()`).
+- `load_ship_design(take_name)`: the name of the saved design is taken only at the start of a game (new game, reset, the defaults of a load), not at every screen change; after that the name of each ship is its own.
+- Removed: the button "Buy ship" in the operations row of the orbit map (0.4.28).
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/top_bar.gd, scripts/menu_view.gd, scripts/user_settings.gd, scripts/ship_design_view.gd, scripts/construction_view.gd (new), construction.tscn (new, root), data/DATA_NOTES.md
+- Build label: Alpha v0.4.29 Testing
+
+## 0.4.30 - Every ship has its own design; Refit and Cancel buttons; the new ship is selected
+- **Own design per ship:** each ship state has the key `design` (the dictionary the ship design screen makes: name, stages, payload, shield, price ...), `GameState.ship_design` for the selected ship; saved with the game. `load_data()` no longer applies the saved design file to the ships on every screen change (the call at its end is gone). The file `user://ship_design.json` is read only at the start of a game (the design of the first ship, copied to the other starting ships) and is not written any more. `_design_values(design)` turns a design into the ship values; `_after_design_change()` keeps the tank and kit rules of before. A game saved by 0.4.29 with a bought ship: that ship's design is {} (the Refit screen starts from the defaults).
+- **Refit button** (Refit Existing Ship): `GameState.refit_ship(design, name)` sets the design and the name of the selected ship. Where the design is locked (not in orbit at a shipyard, under thrust, committed plan) only the name is applied. Leaving the screen without Refit changes nothing (the name box no longer changes the ship at once). A refit costs nothing.
+- **Cancel button** (both screens): all sliders, engine lists and the name go back to the values from when the screen was opened (after a Refit: to the refitted values).
+- **Build New Ship:** the new ship is selected after the purchase (`switch_ship`); its name is the name from the screen, with a number (2, 3, ...) only when a ship of that name exists (B-101 test 4); the warning line under the Buy ship button is orange (UserSettings colour "warning").
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/ship_design_view.gd, scripts/construction_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.30 Testing

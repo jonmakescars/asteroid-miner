@@ -56,6 +56,7 @@ static var _palette := {
 }
 
 static var bodies_return := "res://main.tscn"   # (0.4.6) the screen the Back button of the Bodies screen goes to
+static var construction_return := "res://main.tscn"   # (0.4.29) the screen the Back button of the Construction screen goes to
 static var settings_return := "res://menu.tscn"   # the screen the Back button of the Settings screen goes to
 static var _values: Dictionary = {}
 static var _loaded := false

@@ -8,6 +8,7 @@ const DATA_PATH := "res://data/bodies.json"
 const FACILITIES_PATH := "res://data/facilities.json"
 const SETTINGS_PATH := "res://data/settings.json"
 const DESIGN_PATH := "user://ship_design.json"  # written by the ship design screen
+const NEW_DESIGN_PATH := "user://new_ship_design.json"  # (0.4.29) the design of the new ship (the ship design screen in the mode Build New Ship)
 const DEFAULT_SHIP_DV_KMS := 10.0
 const DEFAULT_SHIP_PROPELLANT_KG := 120000.0
 const DEFAULT_SHIP_VE_MS := 3900.0   # effective exhaust velocity of the default ship
@@ -36,6 +37,8 @@ static var propellant_price_eur_per_kg := 0.0
 ## (0.4.20) The one margin (seconds) every manoeuvre keeps beyond the turn of the ship: a burn can start this long after the half turn is done.
 const BURN_MARGIN_S := 5.0
 static var shield_cost_eur_per_kg := 0.0
+static var design_mode := "refit"   # (0.4.29) what the ship design screen was opened for: "new" (Build New Ship) or "refit" (Refit Existing Ship); not saved
+static var ship_design: Dictionary = {}   # (0.4.30) the design of the selected ship as the ship design screen saves it ({} = the defaults of the screen); every ship has its own
 static var ship_price_eur := 0.0   # (0.4.27) the price of a new ship of the design on the ship design screen (from the saved design)
 static var stop_reason := ""   # why the time flow was slowed down last (shown for a while, to find odd stops)
 static var stop_ms := 0
@@ -145,10 +148,9 @@ static func load_data() -> bool:
 			heat_effect_max_mw_m2 = float(settings.get("heat_effect_max_mw_m2", heat_effect_max_mw_m2))
 		data_loaded = true
 	if not initialized:
-		load_ship_design()   # (0.4.24) the defaults a save is completed from; a saved state replaces everything
+		load_ship_design(true)   # (0.4.24) the defaults a save is completed from; a saved state replaces everything
 		if not GameSave.load_saved():
 			reset_mission()
-	load_ship_design()
 	return true
 
 
@@ -183,7 +185,8 @@ static func reset_mission() -> void:
 		create_facility(str(entry["type"]), str(entry["body"]))
 	# (0.4.5) The starting ships (number and place are settings): ship 1 as set up above, the others copies of its design in a circular orbit round their start body.
 	active_ship = 0
-	load_ship_design()
+	ship_design = {}
+	load_ship_design(true)
 	var first := _capture_ship()
 	ships = [{"state": first}]
 	for n in range(2, clampi(int(UserSettings.number("start_ship_count")), 1, MAX_START_SHIPS) + 1):
@@ -231,6 +234,8 @@ static func import_state(saved: Dictionary) -> bool:
 		if not (entry is Dictionary) or not ((entry as Dictionary).get("state", null) is Dictionary):
 			return false
 		var state: Dictionary = (entry as Dictionary)["state"]
+		if not state.has("design") and bool(state.get("own_design", false)):
+			state["design"] = {}   # (a ship of build 0.4.29 that was built from its own design: its stage values were not kept, the Refit screen starts from the defaults)
 		for key: String in defaults:
 			if not state.has(key):
 				var fill: Variant = defaults[key]
@@ -311,6 +316,7 @@ static func _start_ship_state(first: Dictionary, body_id: String, number: int) -
 	second["ship_health"] = 1.0
 	second["ship_context_id"] = ""
 	second["docked_with"] = -1
+	second["design"] = (first.get("design", {}) as Dictionary).duplicate(true)
 	return second
 
 
@@ -323,7 +329,7 @@ static func _capture_ship() -> Dictionary:
 		"ship_dv_kms": ship_dv_kms, "ship_payload_kg": ship_payload_kg, "ship_fuel_capacity_kg": ship_fuel_capacity_kg, "ship_ve_ms": ship_ve_ms,
 		"ship_thrust_kn": ship_thrust_kn, "ship_dry_kg": ship_dry_kg, "ship_shield_cm": ship_shield_cm, "ship_shield_area_m2": ship_shield_area_m2,
 		"shield_used_mj_m2": shield_used_mj_m2, "ship_g_limit": ship_g_limit, "ship_health": ship_health, "ship_fuel_kg": ship_fuel_kg,
-		"ship_burned": ship_burned, "ship_dv_source": ship_dv_source, "ship_context_id": ship_context_id, "docked_with": docked_with,
+		"ship_burned": ship_burned, "ship_dv_source": ship_dv_source, "ship_context_id": ship_context_id, "docked_with": docked_with, "design": ship_design,
 	}
 
 
@@ -355,6 +361,7 @@ static func _restore_ship(state: Dictionary) -> void:
 	ship_dv_source = str(state["ship_dv_source"])
 	ship_context_id = str(state["ship_context_id"])
 	docked_with = int(state.get("docked_with", -1))
+	ship_design = state.get("design", {})
 
 
 ## (0.4.1) Makes another ship the active (selected) one: the working copy of the ship that was active is stored, and the one of the new ship is loaded.
@@ -952,35 +959,82 @@ static func finish_event_dialog(jumped: bool) -> void:
 			warp_index = 0 if jumped else event_resume_warp
 
 
-## Reads the ship's name, delta-v and tank data from the ship design screen's saved design.
-static func load_ship_design() -> void:
+## (0.4.30) The values of a ship that follow from a saved design (the dictionary of the ship design screen), as the keys of a ship state; empty when the design
+## is incomplete.
+static func _design_values(design: Dictionary) -> Dictionary:
+	if not (design.has("total_dv_ms") and design.has("propellant_kg") and design.has("ve_eff_ms")):
+		return {}
+	var payload := float(design.get("payload_kg", 0.0))
+	var dry := float(design.get("dry_empty_kg", maxf(float(design.get("dry_eff_kg", 100.0)) - payload, 100.0)))
+	return {
+		"ship_dv_kms": float(design["total_dv_ms"]) / 1000.0, "ship_dv_source": "from the ship design screen", "ship_payload_kg": payload,
+		"ship_fuel_capacity_kg": float(design["propellant_kg"]), "ship_ve_ms": float(design["ve_eff_ms"]), "ship_dry_kg": dry,
+		"ship_thrust_kn": float(design.get("thrust_kn", 0.0)),
+		"ship_g_limit": float(design["g_limit"]) if design.has("g_limit") else _g_limit_of_stages(design.get("stages", [])),
+		"ship_shield_cm": float(design.get("shield_cm", 0.0)), "ship_shield_area_m2": float(design.get("shield_area_m2", 0.0)),
+	}
+
+
+## Reads the first ship's name, delta-v and tank data from the ship design screen's saved design (the start of a game; since 0.4.30 every ship has its own
+## design, which is changed by Refit: see refit_ship).
+static func load_ship_design(take_name: bool = false) -> void:
 	if FileAccess.file_exists(DESIGN_PATH):
 		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(DESIGN_PATH))
 		if typeof(parsed) == TYPE_DICTIONARY and parsed.has("total_dv_ms"):
-			ship_dv_kms = float(parsed["total_dv_ms"]) / 1000.0
-			ship_dv_source = "from the ship design screen"
-			if active_ship == 0:
-				ship_name = str(parsed.get("name", ship_name))   # (0.4.1) the other ships keep their own names
-			ship_payload_kg = float(parsed.get("payload_kg", ship_payload_kg))
-			ship_price_eur = float(parsed.get("price_eur", ship_price_eur))
-			if parsed.has("propellant_kg") and parsed.has("ve_eff_ms"):
-				ship_fuel_capacity_kg = float(parsed["propellant_kg"])
-				ship_ve_ms = float(parsed["ve_eff_ms"])
-				# The empty ship; older saved designs only have the mass with the full payload.
-				ship_dry_kg = float(parsed.get("dry_empty_kg", maxf(float(parsed["dry_eff_kg"]) - ship_payload_kg, 100.0)))
-			ship_thrust_kn = float(parsed.get("thrust_kn", ship_thrust_kn))
-			ship_g_limit = float(parsed["g_limit"]) if parsed.has("g_limit") else _g_limit_of_stages(parsed.get("stages", []))
-			ship_shield_cm = float(parsed.get("shield_cm", ship_shield_cm))
-			ship_shield_area_m2 = float(parsed.get("shield_area_m2", ship_shield_area_m2))
-	# Until the ship has used any fuel the tanks are full; afterwards a new design can only lower the level.
+			var design: Dictionary = parsed
+			var values := _design_values(design)
+			if take_name:
+				ship_name = str(design.get("name", ship_name))   # (0.4.29) only at the start of a game
+			ship_design = design.duplicate(true)
+			ship_price_eur = float(design.get("price_eur", ship_price_eur))
+			if not values.is_empty():
+				ship_dv_kms = float(values["ship_dv_kms"])
+				ship_dv_source = str(values["ship_dv_source"])
+				ship_payload_kg = float(values["ship_payload_kg"])
+				ship_fuel_capacity_kg = float(values["ship_fuel_capacity_kg"])
+				ship_ve_ms = float(values["ship_ve_ms"])
+				ship_dry_kg = float(values["ship_dry_kg"])
+				ship_thrust_kn = float(values["ship_thrust_kn"])
+				ship_g_limit = float(values["ship_g_limit"])
+				ship_shield_cm = float(values["ship_shield_cm"])
+				ship_shield_area_m2 = float(values["ship_shield_area_m2"])
+	_after_design_change()
+
+
+## The tanks and the cargo after the design of the selected ship was set or changed. Until the ship has used any fuel the tanks are full; afterwards a new
+## design can only lower the level. Kits that no longer fit into a smaller payload are taken off the ship and refunded.
+static func _after_design_change() -> void:
 	if not ship_burned or ship_fuel_kg < 0.0:
 		ship_fuel_kg = ship_fuel_capacity_kg
 	else:
 		ship_fuel_kg = minf(ship_fuel_kg, ship_fuel_capacity_kg)
-	# Kits that no longer fit into a smaller payload are taken off the ship and refunded.
 	while not cargo.is_empty() and cargo_mass_kg() > ship_payload_kg:
 		var type_id: String = cargo.pop_back()
 		earn("kits", float(facility_types[type_id]["kit"]["cost_eur"]), "%s kit returned (the payload became smaller)" % str(facility_types[type_id]["name"]))
+
+
+## (0.4.30) Refit: the design the ship design screen shows (new_design) and the name become the design and the name of the selected ship. Where the design
+## is locked (design_lock_reason) or new_design is incomplete only the name is changed. Returns a message.
+static func refit_ship(new_design: Dictionary, new_name: String) -> String:
+	var clean := new_name.strip_edges()
+	if clean != "":
+		ship_name = clean
+	var reason := design_lock_reason()
+	var values := _design_values(new_design)
+	if reason != "" or values.is_empty():
+		GameSave.save()
+		return "The name of the ship is changed. The design was not changed: %s" % (reason if reason != "" else "there is no complete design.")
+	var state := _capture_ship()
+	for key: String in values:
+		state[key] = values[key]
+	var stored := new_design.duplicate(true)
+	stored["name"] = ship_name
+	state["design"] = stored
+	_restore_ship(state)
+	_after_design_change()
+	event_list_valid = false
+	GameSave.save()
+	return "The ship %s is refitted: delta-v %s km/s without cargo." % [ship_name, String.num(ship_dv_kms, 2)]
 
 
 ## (0.3.69) The acceleration limit of an older saved design (no "g_limit"): from the durability of its weakest stage; 10 g if there is none.
@@ -2065,54 +2119,97 @@ static func buy_propellant() -> float:
 	return amount
 
 
-## (0.4.28, economy step E3) Why a new ship cannot be bought now, or "" when it can: ships are built at a shipyard, so the selected ship has to be parked in
-## orbit round a body that has one; the price of the design (ship_price_eur, from the ship design screen) must be known and the budget must cover it.
-static func buy_ship_problem() -> String:
-	var body := ship_body()
-	if body == "" or facility_of_kind(body, "shipyard").is_empty():
-		return "Ships are built at a shipyard. The selected ship has to be in orbit round a body with one."
-	if ship_price_eur <= 0.0:
-		return "The price of the ship design is not known yet. Open the ship design screen once."
-	if budget_eur < ship_price_eur:
-		return "Not enough budget: a new ship costs %s EUR." % thousands(ship_price_eur)
+## (0.4.29) The bodies that have a shipyard, in the order of the facilities: the places where a new ship can be built.
+static func shipyard_bodies() -> Array:
+	var result: Array = []
+	for id: String in facilities:
+		var facility: Dictionary = facilities[id]
+		if str(facility["kind"]) == "shipyard" and not result.has(str(facility["body"])):
+			result.append(str(facility["body"]))
+	return result
+
+
+## (0.4.29) The design of the screen "Build New Ship" (user://new_ship_design.json, saved by the ship design screen in that mode), or an empty dictionary
+## when it is missing or incomplete.
+static func new_ship_design() -> Dictionary:
+	if not FileAccess.file_exists(NEW_DESIGN_PATH):
+		return {}
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(NEW_DESIGN_PATH))
+	if typeof(parsed) != TYPE_DICTIONARY:
+		return {}
+	var design: Dictionary = parsed
+	if not (design.has("total_dv_ms") and design.has("propellant_kg") and design.has("ve_eff_ms") and design.has("price_eur")):
+		return {}
+	return design
+
+
+## (0.4.29) Why a ship cannot be built at a body now, or "" when it can: the body has to have a shipyard, the design of the new ship has to be saved
+## (the ship design screen in the mode Build New Ship does that) and the budget has to cover its price.
+static func buy_ship_problem(body_id: String) -> String:
+	if body_id == "" or facility_of_kind(body_id, "shipyard").is_empty():
+		return "Ships are built at a shipyard. Choose a place that has one."
+	var design := new_ship_design()
+	if design.is_empty() or float(design["price_eur"]) <= 0.0:
+		return "The price of the design is not known yet. Change a value of the design once."
+	var price := float(design["price_eur"])
+	if budget_eur < price:
+		return "Not enough budget: a new ship costs %s EUR." % thousands(price)
 	return ""
 
 
-## The name of the ship design on the ship design screen (the saved design), "Ship" when there is none.
-static func _design_name() -> String:
-	if FileAccess.file_exists(DESIGN_PATH):
-		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(DESIGN_PATH))
-		if typeof(parsed) == TYPE_DICTIONARY:
-			var name_text := str((parsed as Dictionary).get("name", "")).strip_edges()
-			if name_text != "":
-				return name_text
-	return "Ship"
+## The mass (kg) of the empty ship of a saved design (older designs only have the mass with the full payload).
+static func _design_dry_kg(design: Dictionary) -> float:
+	var payload := float(design.get("payload_kg", 0.0))
+	return float(design.get("dry_empty_kg", maxf(float(design.get("dry_eff_kg", 100.0)) - payload, 100.0)))
 
 
-## (0.4.28) Buys a new ship of the design the selected ship has: it is built at once, in a circular orbit round the body of the shipyard (a different place
-## on the orbit than the starting ships), and the price (ship_price_eur) is paid into the ledger (category "ships"). The tanks are empty: the propellant is
-## bought separately at the shipyard (the price of a ship does not include it). Returns a message.
-static func buy_ship() -> String:
-	var problem := buy_ship_problem()
+## (0.4.29, economy step E3) Builds a new ship of the design of the screen Build New Ship at a shipyard (a body from shipyard_bodies). The ship is
+## built at once, in a circular orbit round the body (at a different place on the orbit than the starting ships, which are at 0), with its own design (the
+## saved design of the other ships does not change it) and EMPTY tanks: the propellant is bought separately at the shipyard. The price of the
+## design is paid into the ledger (category "ships"). The selected ship stays selected. Returns a message.
+static func buy_ship(body_id: String) -> String:
+	var problem := buy_ship_problem(body_id)
 	if problem != "":
 		return problem
-	var body := ship_body()
-	var design := _capture_ship()
-	design["ship_name"] = _design_name()
+	var design := new_ship_design()
+	var values := _design_values(design)
+	if values.is_empty():
+		return "The design of the new ship is not complete."
+	var price := float(design["price_eur"])
+	var base := _capture_ship()
+	var design_name := str(design.get("name", "Ship")).strip_edges()
+	base["ship_name"] = _free_ship_name(design_name if design_name != "" else "Ship")
 	var number := ships.size() + 1
-	var state := _start_ship_state(design, body, number)
-	var body_data: Dictionary = bodies[body]
+	var state := _start_ship_state(base, body_id, number)
+	state["ship_name"] = base["ship_name"]   # (the starting ships get a number; a new ship only when the name is taken, B-101)
+	var body_data: Dictionary = bodies[body_id]
 	var radius := float(body_data["radius_km"]) + float(body_data["default_orbit_altitude_km"])
-	state["legs"] = [{"parent": body, "segment": TransferPlanner.circular_segment(radius, float(body_data["gm_km3_s2"]), time_jd, fmod(37.0 * float(number), 360.0)),
+	state["legs"] = [{"parent": body_id, "segment": TransferPlanner.circular_segment(radius, float(body_data["gm_km3_s2"]), time_jd, fmod(37.0 * float(number), 360.0)),
 			"t_start": time_jd, "label": "Orbit around %s" % str(body_data["name"]), "kind": "orbit"}]
+	for key: String in values:
+		state[key] = values[key]
+	state["design"] = design.duplicate(true)
 	state["ship_fuel_kg"] = 0.0
-	state["ship_burned"] = true   # (the tanks are not refilled for nothing when the design is loaded: ship_burned false means "tanks full")
+	state["ship_burned"] = true   # (ship_burned false means "tanks full": they are not refilled for nothing when a design is changed)
 	ships.append({"state": state})
-	event_list_valid = false
-	spend("ships", ship_price_eur, "New ship %s at %s" % [str(state["ship_name"]), str(body_data["name"])])
+	spend("ships", price, "New ship %s at %s" % [str(state["ship_name"]), str(body_data["name"])])
+	switch_ship(ships.size() - 1)   # (0.4.30, Jon) the new ship is selected
 	GameSave.save()
-	return "Bought a new ship, %s, for %s EUR. It is in orbit round %s with empty tanks: select it in the Bodies list and buy propellant." % [
-			str(state["ship_name"]), thousands(ship_price_eur), str(body_data["name"])]
+	return "Built a new ship, %s, at %s for %s EUR and selected it. It is in orbit with empty tanks: buy propellant for it." % [
+			ship_name, str(body_data["name"]), thousands(price)]
+
+
+## (0.4.30) The name with a number added only when a ship of that name exists ("Name", then "Name 2", "Name 3" ...).
+static func _free_ship_name(wanted: String) -> String:
+	var taken: Array = []
+	for i in ships.size():
+		taken.append(ship_name if i == active_ship else str(((ships[i] as Dictionary)["state"] as Dictionary)["ship_name"]))
+	if not taken.has(wanted):
+		return wanted
+	var n := 2
+	while taken.has("%s %d" % [wanted, n]):
+		n += 1
+	return "%s %d" % [wanted, n]
 
 
 static func cargo_mass_kg() -> float:

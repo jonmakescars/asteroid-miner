@@ -5,6 +5,8 @@ extends Control
 
 const ENGINES_PATH := "res://data/engines.json"
 const DESIGN_PATH := "user://ship_design.json"  # read by the mission planner
+const NEW_DESIGN_PATH := "user://new_ship_design.json"  # (0.4.29) the design of the screen Build New Ship
+const CONSTRUCTION_SCENE := "res://construction.tscn"
 const MOBILE_UI_SCALE := 2.5  # phone screens are dense; the UI is scaled up there only
 const PAYLOAD_RANGE := Vector2(100.0, 500000.0)       # kg
 const PROPELLANT_RANGE := Vector2(100.0, 2000000.0)   # kg
@@ -45,6 +47,16 @@ var scroll_box: ScrollContainer      # the scrolled screen
 var margin_box: MarginContainer      # its margin; the bottom margin grows by the height of the on-screen keyboard
 var keyboard_pad := -1               # the keyboard height (in screen units) that the bottom margin was made for
 var last_focus: Control = null
+var new_mode := false                # (0.4.29) true: Build New Ship (the design is bought as a new ship); false: Refit Existing Ship (the selected ship)
+var yard_picker: OptionButton        # (0.4.29) the places where a new ship can be built
+var yard_ids: Array = []
+var buy_button: Button
+var buy_label: Label
+var buy_message := ""
+var refit_button: Button   # (0.4.30) Refit mode: applies the design on the screen to the selected ship
+var refit_label: Label
+var start_name := ""      # the values Cancel goes back to
+var current_design: Dictionary = {}   # the design on the screen (as the ship design file has it), made by every refresh
 var lock_reason := ""                # not empty: the design is locked against changes (GameState.design_lock_reason)
 
 
@@ -55,9 +67,11 @@ func _ready() -> void:
 	if not _load_engines():
 		return
 	GameState.load_data()
-	lock_reason = GameState.design_lock_reason()
+	new_mode = GameState.design_mode == "new"
+	lock_reason = "" if new_mode else GameState.design_lock_reason()
 	_apply_saved_design()
 	_build_ui()
+	_remember_start()
 	if lock_reason != "":
 		_lock_controls()
 	_refresh()
@@ -76,15 +90,24 @@ func _load_engines() -> bool:
 	return true
 
 
-## Starts from the last saved design if there is one, so the design survives switching screens.
+## Starts from the saved design of the selected ship (Refit), or from the last design of a new ship (Build New Ship: its own file, else the design of the
+## selected ship), so the design survives switching screens.
 func _apply_saved_design() -> void:
 	start_stages = DEFAULT_STAGES.duplicate(true)
-	if not FileAccess.file_exists(DESIGN_PATH):
+	var saved: Variant = {}
+	if new_mode:
+		ship_name = "Ship"
+		if FileAccess.file_exists(NEW_DESIGN_PATH):
+			saved = JSON.parse_string(FileAccess.get_file_as_string(NEW_DESIGN_PATH))
+			if typeof(saved) == TYPE_DICTIONARY:
+				ship_name = str((saved as Dictionary).get("name", ship_name))
+		else:
+			saved = GameState.ship_design.duplicate(true)   # (the name of the other ship is not taken)
+	else:
+		saved = GameState.ship_design.duplicate(true)
+		ship_name = GameState.ship_name   # (0.4.30) every ship has its own name and design
+	if typeof(saved) != TYPE_DICTIONARY or (saved as Dictionary).is_empty():
 		return
-	var saved: Variant = JSON.parse_string(FileAccess.get_file_as_string(DESIGN_PATH))
-	if typeof(saved) != TYPE_DICTIONARY:
-		return
-	ship_name = str(saved.get("name", ship_name))
 	start_payload_kg = clampf(float(saved.get("payload_kg", start_payload_kg)), PAYLOAD_RANGE.x, PAYLOAD_RANGE.y)
 	start_shield_cm = clampf(float(saved.get("shield_cm", start_shield_cm)), 0.0, SHIELD_RANGE.y)
 	var saved_stages: Variant = saved.get("stages", [])
@@ -119,6 +142,11 @@ func _build_ui() -> void:
 	box.add_theme_constant_override("separation", 6)
 	margin.add_child(box)
 
+	var back_button := Button.new()
+	back_button.text = "Back"
+	back_button.custom_minimum_size = Vector2(0, 40)
+	back_button.pressed.connect(_on_back)
+	box.add_child(back_button)
 	var menu_button := Button.new()
 	menu_button.text = "Menu"
 	menu_button.custom_minimum_size = Vector2(0, 40)
@@ -129,10 +157,63 @@ func _build_ui() -> void:
 	mission_button.custom_minimum_size = Vector2(0, 40)
 	mission_button.pressed.connect(func() -> void: get_tree().change_scene_to_file("res://main.tscn"))
 	box.add_child(mission_button)
-	_add_heading(box, "Ship design (prototype step 5)")
+	if new_mode:
+		_add_heading(box, "Build New Ship")
+		var info := Label.new()
+		info.text = "Design a new ship below, choose where it is built and buy it. The tanks of a new ship are empty (propellant is bought at the shipyard). The design of the ships you have already is not changed."
+		info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		info.custom_minimum_size = Vector2(100, 0)
+		box.add_child(info)
+		var buy_row := HBoxContainer.new()
+		box.add_child(buy_row)
+		var place_label := Label.new()
+		place_label.text = "Build at"
+		buy_row.add_child(place_label)
+		yard_picker = OptionButton.new()
+		yard_picker.custom_minimum_size = Vector2(0, 40)
+		yard_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		yard_ids = GameState.shipyard_bodies()
+		for body_id: String in yard_ids:
+			yard_picker.add_item(str(GameState.bodies[body_id]["name"]))
+		yard_picker.item_selected.connect(func(_index: int) -> void:
+			buy_message = ""
+			_refresh())
+		buy_row.add_child(yard_picker)
+		buy_button = Button.new()
+		buy_button.custom_minimum_size = Vector2(0, 40)
+		buy_button.pressed.connect(_on_buy_ship)
+		buy_row.add_child(buy_button)
+		buy_label = Label.new()
+		buy_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		buy_label.custom_minimum_size = Vector2(100, 0)
+		box.add_child(buy_label)
+		var new_cancel := Button.new()
+		new_cancel.text = "Cancel"
+		new_cancel.custom_minimum_size = Vector2(0, 40)
+		new_cancel.pressed.connect(_on_cancel)
+		box.add_child(new_cancel)
+	else:
+		_add_heading(box, "Refit: %s" % ship_name)
+	if not new_mode:
+		var refit_row := HBoxContainer.new()
+		box.add_child(refit_row)
+		refit_button = Button.new()
+		refit_button.text = "Refit"
+		refit_button.custom_minimum_size = Vector2(0, 40)
+		refit_button.pressed.connect(_on_refit)
+		refit_row.add_child(refit_button)
+		var refit_cancel := Button.new()
+		refit_cancel.text = "Cancel"
+		refit_cancel.custom_minimum_size = Vector2(0, 40)
+		refit_cancel.pressed.connect(_on_cancel)
+		refit_row.add_child(refit_cancel)
+		refit_label = Label.new()
+		refit_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		refit_label.custom_minimum_size = Vector2(100, 0)
+		box.add_child(refit_label)
 	if lock_reason != "":
 		var lock_label := Label.new()
-		lock_label.text = "Locked: " + lock_reason
+		lock_label.text = "Only the name can be changed: " + lock_reason
 		lock_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		lock_label.custom_minimum_size = Vector2(100, 0)
 		lock_label.add_theme_color_override("font_color", UserSettings.colour("warning"))
@@ -185,7 +266,7 @@ func _build_ui() -> void:
 func _lock_controls() -> void:
 	var name_edit := find_child("NameEdit", true, false) as LineEdit
 	if name_edit != null:
-		name_edit.editable = false
+		name_edit.editable = true   # (0.4.29) the name of a ship can always be changed
 	var controls: Array = [payload_ctl, shield_ctl]
 	for ctls in stage_ctls:
 		for key in ["propellant", "thrust", "durability"]:
@@ -384,6 +465,7 @@ func _refresh() -> void:
 		lines.append("   %s: %s %s" % [reference[0], _num(UnitFormat.speed_kms(float(reference[1]))), speed_unit])
 	result_label.text = "\n".join(lines)
 	_save_design(stages, payload_kg, analysis, empty_analysis)
+	_update_buy_row()
 
 
 func _update_label(control: Dictionary) -> void:
@@ -429,11 +511,9 @@ func _input(event: InputEvent) -> void:
 ## tank data of the equivalent single stage: total propellant, the average exhaust velocity weighted by
 ## propellant mass, and the dry mass that gives the same total delta-v (rocket equation).
 func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_analysis: Dictionary) -> void:
-	if lock_reason != "":
-		return   # (locked: the design stays as it is)
-	var file := FileAccess.open(DESIGN_PATH, FileAccess.WRITE)
-	if file == null:
-		return
+	var file: FileAccess = null
+	if new_mode:
+		file = FileAccess.open(NEW_DESIGN_PATH, FileAccess.WRITE)   # (0.4.30) only the design of a new ship is saved as the screen is changed; a refit is applied by the Refit button
 	var propellant_kg := 0.0
 	var momentum := 0.0
 	for stage in stages:
@@ -445,7 +525,7 @@ func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_
 	var dry_eff := propellant_kg / maxf(exp(total_dv_ms / ve_eff) - 1.0, 0.000001)
 	# The same for the ship without cargo: the game adds the mass of the cargo it carries to this one.
 	var dry_empty := propellant_kg / maxf(exp(float(empty_analysis["total_dv_ms"]) / ve_eff) - 1.0, 0.000001)
-	file.store_string(JSON.stringify({
+	current_design = {
 		"name": ship_name.strip_edges() if ship_name.strip_edges() != "" else "Unnamed ship",
 		"payload_kg": payload_kg,
 		"thrust_kn": float(stages[0]["thrust_kn"]) if not stages.is_empty() else 0.0,
@@ -462,10 +542,93 @@ func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_
 		"dry_empty_kg": dry_empty,
 		"empty_dv_ms": float(empty_analysis["total_dv_ms"]),
 		"price_eur": float(last_price.get("total", 0.0)),
-	}, "\t"))
+	}
+	if file != null:
+		file.store_string(JSON.stringify(current_design, "\t"))
 
 
-## (0.4.24) Android back button: ends the editing of a box, then goes back to the menu.
+## (0.4.30) Remembers the values of the controls as the values to which Cancel goes back: when the screen was opened, and after a Refit.
+func _remember_start() -> void:
+	start_name = ship_name
+	start_payload_kg = _value_of(payload_ctl)
+	start_shield_cm = _value_of(shield_ctl)
+	start_stages = []
+	for ctls in stage_ctls:
+		var picker: OptionButton = ctls["engine"]
+		start_stages.append({
+			"engine": engine_order[picker.selected],
+			"propellant": _value_of(ctls["propellant"]),
+			"thrust": _value_of(ctls["thrust"]),
+			"durability": ShipCalc.durability_of(_value_of(ctls["durability"])),
+		})
+
+
+## Puts a value into a slider control (rounded as the control rounds its values).
+func _set_control(control: Dictionary, value: float) -> void:
+	var rounded := float(roundi(value)) if bool(control.get("whole", false)) else snappedf(value, 0.1)
+	control["value"] = rounded
+	(control["slider"] as HSlider).set_value_no_signal(_to_slider(rounded, control))
+
+
+## (0.4.30, Jon) Cancel: every slider, engine and the name go back to the values before the screen was opened (or before the last Refit).
+func _on_cancel() -> void:
+	ship_name = start_name
+	var name_edit := find_child("NameEdit", true, false) as LineEdit
+	if name_edit != null:
+		name_edit.text = start_name
+	_set_control(payload_ctl, start_payload_kg)
+	_set_control(shield_ctl, start_shield_cm)
+	for i in stage_ctls.size():
+		var ctls: Dictionary = stage_ctls[i]
+		var values: Dictionary = start_stages[i]
+		(ctls["engine"] as OptionButton).selected = engine_order.find(values["engine"])
+		_set_control(ctls["propellant"], float(values["propellant"]))
+		_set_control(ctls["thrust"], float(values["thrust"]))
+		_set_control(ctls["durability"], ShipCalc.g_limit_of(float(values["durability"])))
+	buy_message = ""
+	if refit_label != null:
+		refit_label.text = ""
+	_refresh()
+
+
+## (0.4.30, Jon) Refit: the design and the name on the screen become those of the selected ship (only the name where the design is locked).
+func _on_refit() -> void:
+	AndroidBack.end_edit(get_viewport())   # (a box that was being edited applies its value)
+	_refresh()
+	refit_label.text = GameState.refit_ship(current_design, ship_name)
+	_remember_start()
+
+
+## (0.4.29) Buys the new ship at the place chosen in the list (Build New Ship).
+func _on_buy_ship() -> void:
+	if yard_picker == null or yard_ids.is_empty() or yard_picker.selected < 0:
+		return
+	_refresh()   # (the design is saved by every refresh: the ship is built from the saved design)
+	buy_message = GameState.buy_ship(str(yard_ids[yard_picker.selected]))
+	_refresh()
+
+
+## (0.4.29) The text of the Buy ship button, whether it can be pressed, and the line below it.
+func _update_buy_row() -> void:
+	if buy_button == null:
+		return
+	var yard := str(yard_ids[yard_picker.selected]) if yard_picker != null and yard_picker.selected >= 0 and yard_picker.selected < yard_ids.size() else ""
+	var problem := GameState.buy_ship_problem(yard)
+	buy_button.text = "Buy ship (%s EUR)" % GameState.thousands(float(last_price.get("total", 0.0)))
+	buy_button.disabled = problem != ""
+	buy_label.text = buy_message if buy_message != "" else (problem if problem != "" else "Budget: %s EUR" % GameState.thousands(GameState.budget_eur))
+	if buy_message == "" and problem != "":
+		buy_label.add_theme_color_override("font_color", UserSettings.colour("warning"))   # (0.4.30, Jon) the warning is orange
+	else:
+		buy_label.remove_theme_color_override("font_color")
+
+
+## (0.4.29) Back: to the Construction screen (which goes on to the screen it was opened from).
+func _on_back() -> void:
+	get_tree().change_scene_to_file(CONSTRUCTION_SCENE)
+
+
+## (0.4.24) Android back button: ends the editing of a box, then goes back one step (0.4.29: to the Construction screen).
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST and not AndroidBack.end_edit(get_viewport()):
-		get_tree().change_scene_to_file("res://menu.tscn")
+		_on_back()

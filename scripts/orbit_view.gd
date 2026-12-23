@@ -180,7 +180,6 @@ var skip_button: Button
 var refuel_button: Button
 var deploy_button: Button
 var buy_button: Button
-var buy_ship_button: Button   # (0.4.28)
 var shield_button: Button
 var aero_row: HFlowContainer
 var orbit_separator: HSeparator        # (0.3.93) a thin line between the aerobraking controls and the orbit controls
@@ -531,7 +530,6 @@ func _build_ui() -> void:
 				func() -> void: GameState.message = GameState.load_kit(id))
 		kit_buttons[id] = kit_button
 	shield_button = _add_button(ops_row, "Replace heat shield", func() -> void: GameState.message = GameState.replace_shield())
-	buy_ship_button = _add_button(ops_row, "Buy ship", func() -> void: GameState.message = GameState.buy_ship())   # (0.4.28)
 	deploy_button = _add_button(ops_row, "Deploy", _on_deploy)
 	_add_button(ops_row, "Reset game", _on_reset)
 
@@ -2317,9 +2315,6 @@ func _update_ui() -> void:
 			or GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001
 	var at_yard := ship_body != "" and not GameState.facility_of_kind(ship_body, "shipyard").is_empty()
 	buy_button.visible = at_yard
-	buy_ship_button.visible = at_yard
-	buy_ship_button.text = "Buy ship (%s EUR)" % GameState.thousands(GameState.ship_price_eur) if GameState.ship_price_eur > 0.0 else "Buy ship"
-	buy_ship_button.disabled = GameState.buy_ship_problem() != ""
 	buy_button.disabled = GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001 or GameState.budget_eur <= 0.0
 	for type_id in kit_buttons:
 		kit_buttons[type_id].visible = at_yard

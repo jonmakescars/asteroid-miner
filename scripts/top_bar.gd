@@ -11,7 +11,7 @@ signal view_pressed
 
 const SCREENS := [
 	["Map", "res://main.tscn"],
-	["Ship design", "res://ship_design.tscn"],
+	["Construction", "res://construction.tscn"],
 	["Bodies", "res://body_index.tscn"],
 	["Settings", "res://settings.tscn"],
 	["Menu", "res://menu.tscn"],
@@ -90,8 +90,10 @@ func setup(current_scene: String, view_text: String) -> void:
 					UserSettings.settings_return = current_scene   # (the Back button of Settings then returns here)
 				elif path == "res://body_index.tscn":
 					UserSettings.bodies_return = current_scene   # (0.4.6, the same for the Bodies screen)
+				elif path == "res://construction.tscn":
+					UserSettings.construction_return = current_scene   # (0.4.29, and for the Construction screen)
 				navigate.emit(path))
-			if path == "res://ship_design.tscn":
+			if path == "res://construction.tscn":
 				design_button = button   # (visible all the time, see set_design_visible)
 
 	var time_row := HBoxContainer.new()
