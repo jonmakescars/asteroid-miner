@@ -698,6 +698,12 @@ func _update_event_dialog() -> void:
 	event_dialog.jump.connect(_on_event_jump)
 
 
+## (0.4.33) The loss screen is closed: another ship is selected (the one that was docked with the lost ship, else the first living one); the last ship stays.
+func _on_lost_overlay_closed() -> void:
+	if GameState.select_after_loss():
+		_goto("res://main.tscn")
+
+
 func _on_event_closed() -> void:
 	GameState.finish_event_dialog(false)
 	event_dialog.queue_free()
@@ -2234,6 +2240,7 @@ func _process(delta: float) -> void:
 		lost_overlay = ShipLostOverlay.new()
 		add_child(lost_overlay)
 		lost_overlay.play(str(event["text"]), bool(event["burn"]) and UserSettings.flag("animations"))
+		lost_overlay.finished.connect(_on_lost_overlay_closed)   # (0.4.33)
 	_update_event_dialog()
 	_update_auto_frame()
 	_update_context_zoom()
@@ -2546,9 +2553,12 @@ func _aero_lines() -> PackedStringArray:
 			lines.append((WARNING_MARK if low_shield else "") + "Heat shield capacity: %.0f%% now, %.0f%% after the passes" % [
 					float(aero["shield_before"]) * 100.0, float(aero["shield_after"]) * 100.0])
 		if aero["outcome"] == "ok" and str(plan.get("outcome", "ok")) == "ok":
-			var damage := GameState.aerobraking_damage(float(aero["heat"]), float(aero["peak_g"]))
+			var damage_info := AeroBraking.damage_result(aero)   # (0.4.32) the passes one after the other
+			var damage := float(damage_info["damage_total"])
 			var damage_text := " Expected damage: health %.0f%% -> %.0f%%." % [GameState.ship_health * 100.0,
 					maxf(GameState.ship_health - damage, 0.0) * 100.0]
+			if int(damage_info["destroyed_at"]) >= 0:
+				lines.append(WARNING_MARK + "Warning: the ship is destroyed in pass %d of %d." % [int(damage_info["destroyed_at"]) + 1, int(aero.get("n", 1))])
 			if AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm) <= 0.0:
 				lines.append(WARNING_MARK + "Warning: the ship has no heat shield. Aerobraking heats the bare hull and damages the ship; it is destroyed at 100% damage." + damage_text)
 			elif float(aero["shield_after"]) <= 0.0 or float(aero["heat"]) > float(aero["shield_before"]) * AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm):

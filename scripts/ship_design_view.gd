@@ -52,6 +52,9 @@ var yard_picker: OptionButton        # (0.4.29) the places where a new ship can 
 var yard_ids: Array = []
 var buy_button: Button
 var buy_label: Label
+var budget_label: Label   # (0.4.30) the budget, the price (orange) and the budget after buying, under the Cancel and Buy ship buttons
+var price_label: Label
+var after_label: Label
 var buy_message := ""
 var refit_button: Button   # (0.4.30) Refit mode: applies the design on the screen to the selected ship
 var refit_label: Label
@@ -179,34 +182,48 @@ func _build_ui() -> void:
 			buy_message = ""
 			_refresh())
 		buy_row.add_child(yard_picker)
+		var action_row := HBoxContainer.new()   # (0.4.30, Jon) Cancel on the left, Buy ship on the right, both half the width
+		box.add_child(action_row)
+		var new_cancel := Button.new()
+		new_cancel.text = "Cancel"
+		new_cancel.custom_minimum_size = Vector2(0, 40)
+		new_cancel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		new_cancel.pressed.connect(_on_cancel)
+		action_row.add_child(new_cancel)
 		buy_button = Button.new()
+		buy_button.text = "Buy ship"
 		buy_button.custom_minimum_size = Vector2(0, 40)
+		buy_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		buy_button.pressed.connect(_on_buy_ship)
-		buy_row.add_child(buy_button)
+		action_row.add_child(buy_button)
+		budget_label = Label.new()
+		box.add_child(budget_label)
+		price_label = Label.new()
+		price_label.add_theme_color_override("font_color", UserSettings.colour("warning"))   # the price in orange
+		box.add_child(price_label)
+		after_label = Label.new()
+		box.add_child(after_label)
 		buy_label = Label.new()
 		buy_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		buy_label.custom_minimum_size = Vector2(100, 0)
 		box.add_child(buy_label)
-		var new_cancel := Button.new()
-		new_cancel.text = "Cancel"
-		new_cancel.custom_minimum_size = Vector2(0, 40)
-		new_cancel.pressed.connect(_on_cancel)
-		box.add_child(new_cancel)
 	else:
 		_add_heading(box, "Refit: %s" % ship_name)
 	if not new_mode:
 		var refit_row := HBoxContainer.new()
 		box.add_child(refit_row)
+		var refit_cancel := Button.new()   # (0.4.30, Jon) Cancel on the left, Refit on the right, both half the width
+		refit_cancel.text = "Cancel"
+		refit_cancel.custom_minimum_size = Vector2(0, 40)
+		refit_cancel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		refit_cancel.pressed.connect(_on_cancel)
+		refit_row.add_child(refit_cancel)
 		refit_button = Button.new()
 		refit_button.text = "Refit"
 		refit_button.custom_minimum_size = Vector2(0, 40)
+		refit_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		refit_button.pressed.connect(_on_refit)
 		refit_row.add_child(refit_button)
-		var refit_cancel := Button.new()
-		refit_cancel.text = "Cancel"
-		refit_cancel.custom_minimum_size = Vector2(0, 40)
-		refit_cancel.pressed.connect(_on_cancel)
-		refit_row.add_child(refit_cancel)
 		refit_label = Label.new()
 		refit_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		refit_label.custom_minimum_size = Vector2(100, 0)
@@ -614,10 +631,20 @@ func _update_buy_row() -> void:
 		return
 	var yard := str(yard_ids[yard_picker.selected]) if yard_picker != null and yard_picker.selected >= 0 and yard_picker.selected < yard_ids.size() else ""
 	var problem := GameState.buy_ship_problem(yard)
-	buy_button.text = "Buy ship (%s EUR)" % GameState.thousands(float(last_price.get("total", 0.0)))
+	var price := float(last_price.get("total", 0.0))
 	buy_button.disabled = problem != ""
-	buy_label.text = buy_message if buy_message != "" else (problem if problem != "" else "Budget: %s EUR" % GameState.thousands(GameState.budget_eur))
-	if buy_message == "" and problem != "":
+	budget_label.text = "Budget: %s EUR" % GameState.thousands(GameState.budget_eur)
+	price_label.text = "Price of the ship: %s EUR" % GameState.thousands(price)
+	var budget_after := GameState.budget_eur - price
+	var short := budget_after < 0.0
+	after_label.text = "Budget after buying: %s EUR%s" % [GameState.thousands(budget_after), "  Insufficient Budget!" if short else ""]   # (0.4.32, Jon)
+	if short:
+		after_label.add_theme_color_override("font_color", UserSettings.colour("warning"))
+	else:
+		after_label.remove_theme_color_override("font_color")
+	var shown_problem := "" if problem.begins_with("Not enough budget") else problem   # (the line after the budget says it)
+	buy_label.text = buy_message if buy_message != "" else shown_problem
+	if buy_message == "" and shown_problem != "":
 		buy_label.add_theme_color_override("font_color", UserSettings.colour("warning"))   # (0.4.30, Jon) the warning is orange
 	else:
 		buy_label.remove_theme_color_override("font_color")

@@ -369,6 +369,8 @@ static func _restore_ship(state: Dictionary) -> void:
 static func switch_ship(index: int) -> bool:
 	if index < 0 or index >= ships.size() or index == active_ship:
 		return false
+	if bool(((ships[index] as Dictionary)["state"] as Dictionary).get("ship_lost", false)):
+		return false   # (0.4.33) a destroyed ship cannot be selected
 	(ships[active_ship] as Dictionary)["state"] = _capture_ship()
 	active_ship = index
 	_restore_ship((ships[index] as Dictionary)["state"])
@@ -760,6 +762,8 @@ static func ship_summaries() -> Array:
 	var out: Array = []
 	for i in ships.size():
 		var state: Dictionary = _capture_ship() if i == active_ship else (ships[i] as Dictionary)["state"]
+		if bool(state["ship_lost"]) and i != active_ship:
+			continue   # (0.4.33) a destroyed ship is not in the list any more
 		var ship_legs: Array = state["legs"]
 		var leg: Dictionary = ship_legs[_leg_index_in(ship_legs, time_jd)]
 		out.append({"index": i, "name": str(state["ship_name"]), "body": str(leg["parent"]), "in_flight": str(leg["kind"]) != "orbit",
@@ -850,13 +854,32 @@ static func _events_of_ship(index: int) -> Array:
 			_ensure_decay(orbit_leg)
 			var decay_steps: Array = (orbit_leg["decay"] as Dictionary)["steps"]
 			var orbit_end := _leg_end(leg_index_at(time_jd), half_turn_days())
+			# (0.4.33) The pass in which the damage of the passes one after the other destroys the ship (its own shield and health): the loss comes then, not
+			# only at the last pass of the decay.
+			var step_passes: Array = []
+			var step_ids: Array = []
+			for i in range(int(orbit_leg["decay"]["next"]), decay_steps.size()):
+				var coming: Dictionary = decay_steps[i]
+				if float(coming["t_entry"]) >= orbit_end or bool(coming["lost"]):
+					break
+				step_passes.append({"heat": float(coming["heat"]), "g": float(coming["g"]), "count": int(coming.get("count", 1))})
+				step_ids.append(i)
+			var destroyed_t := -1.0
+			if not step_passes.is_empty():
+				var damage_info := damage_of_passes(step_passes, shield_used_mj_m2, ship_health, AeroBraking.shield_capacity_mj_m2(ship_shield_cm), AeroBraking.g_limit())
+				if int(damage_info["destroyed_at"]) >= 0:
+					destroyed_t = float((decay_steps[int(step_ids[int(damage_info["destroyed_at"])])] as Dictionary)["t"])
 			for i in range(int(orbit_leg["decay"]["next"]), decay_steps.size()):
 				var decay_step: Dictionary = decay_steps[i]
 				if float(decay_step["t_entry"]) >= orbit_end:
 					break
 				if bool(decay_step["lost"]) and float(decay_step["t"]) > time_jd:
-					out.append(_event(float(decay_step["t"]), index, "loss", "%s is lost." % name))
+					if destroyed_t < 0.0 or float(decay_step["t"]) <= destroyed_t:
+						out.append(_event(float(decay_step["t"]), index, "loss", "%s is lost." % name))
+						destroyed_t = -1.0
 					break
+			if destroyed_t > time_jd:
+				out.append(_event(destroyed_t, index, "loss", "%s is destroyed." % name))
 		var entry := _next_atmosphere_entry()
 		var decay_entry := _next_decay_entry(time_jd + EVENT_HORIZON_DAYS)
 		if decay_entry > 0.0 and (entry < 0.0 or decay_entry < entry):
@@ -1003,8 +1026,8 @@ static func load_ship_design(take_name: bool = false) -> void:
 
 ## The tanks and the cargo after the design of the selected ship was set or changed. Until the ship has used any fuel the tanks are full; afterwards a new
 ## design can only lower the level. Kits that no longer fit into a smaller payload are taken off the ship and refunded.
-static func _after_design_change() -> void:
-	if not ship_burned or ship_fuel_kg < 0.0:
+static func _after_design_change(keep_fuel: bool = false) -> void:
+	if ship_fuel_kg < 0.0 or (not ship_burned and not keep_fuel):
 		ship_fuel_kg = ship_fuel_capacity_kg
 	else:
 		ship_fuel_kg = minf(ship_fuel_kg, ship_fuel_capacity_kg)
@@ -1031,10 +1054,10 @@ static func refit_ship(new_design: Dictionary, new_name: String) -> String:
 	stored["name"] = ship_name
 	state["design"] = stored
 	_restore_ship(state)
-	_after_design_change()
+	_after_design_change(true)   # (0.4.30, B-104 test 11) a refit keeps the propellant the ship has (a larger tank is not filled up)
 	event_list_valid = false
 	GameSave.save()
-	return "The ship %s is refitted: delta-v %s km/s without cargo." % [ship_name, String.num(ship_dv_kms, 2)]
+	return "The ship %s is refitted: delta-v %s km/s with the propellant on board." % [ship_name, String.num(dv_left_kms(), 2)]
 
 
 ## (0.3.69) The acceleration limit of an older saved design (no "g_limit"): from the durability of its weakest stage; 10 g if there is none.
@@ -1200,6 +1223,7 @@ static func advance(delta: float) -> void:
 			time_jd += step
 	_tick_ship()
 	_process_events()
+	_process_losses()   # (0.4.33)
 	_update_facilities()
 
 
@@ -1547,10 +1571,19 @@ static func _take_planned_passes(running: Dictionary, until_t: float, all: bool)
 			upto = i + 1
 	if upto <= taken:
 		return ""
-	var heat := float(aero["heat"]) * float(upto - taken) / float(n)
-	var peak_g := float(aero["peak_g"]) if taken == 0 else 0.0
+	# (0.4.32) Every pass has its own heat and g (the plan keeps them: pass_heat, pass_g), charged one after the other. A plan without them (a game saved before
+	# 0.4.32) takes an equal share of the heat for each pass and the peak g with the first, as before.
+	var pass_heat: Array = aero.get("pass_heat", [])
+	var pass_g: Array = aero.get("pass_g", [])
+	var passes: Array = []
+	if pass_heat.size() >= n and pass_g.size() >= n:
+		for i in range(taken, upto):
+			passes.append({"heat": float(pass_heat[i]), "g": float(pass_g[i]), "count": 1})
+	else:
+		for i in range(taken, upto):
+			passes.append({"heat": float(aero["heat"]) / float(n), "g": float(aero["peak_g"]) if i == 0 else 0.0, "count": 1})
 	aero["taken"] = upto
-	return _take_aerobraking_effects({"heat": heat, "peak_g": peak_g})
+	return _take_aerobraking_effects({"passes": passes})
 
 
 ## The body the ship is flying around or orbiting (the parent of its current leg).
@@ -1613,6 +1646,81 @@ static func _lose_ship(text: String, burn: bool) -> void:
 	lost_event = {"text": text, "burn": burn}
 	ship_lost = true
 	paused = true
+	# (0.4.33) A destroyed ship leaves the game: the ships that flew with it are noted (the group is repaired in _process_losses, which is safe to run from
+	# the time loop; this function is called in the middle of a tick), and the ship that is selected after the loss screen is chosen among them.
+	var me := _cur_index()
+	var survivors: Array = []
+	for j: int in _decay_members(me):
+		if j != me and not _lost_flag(j):
+			survivors.append(j)
+	pending_losses.append({"index": me, "survivors": survivors})
+	if me == active_ship:
+		loss_survivors = survivors.duplicate()
+
+
+## (0.4.33) Destroyed ships that still have to be taken out of their group: {"index", "survivors"}.
+static var pending_losses: Array = []
+## (0.4.33) The ships that were docked with the selected ship when it was destroyed: the loss screen selects one of them when it is closed.
+static var loss_survivors: Array = []
+
+
+## (0.4.33) The group of a destroyed ship is repaired: the ships that flew with it are brought up to date (up to the moment of the loss), the lost ship leaves every
+## group (a ship that was docked only through it is no longer linked to the others), and the survivors fly on from the orbit they have now with their own mass: their
+## decay is made again from now (as undock does). Called after the time step, never in the middle of a tick.
+static func _process_losses() -> void:
+	if pending_losses.is_empty() or entered_index >= 0:
+		return
+	var records := pending_losses.duplicate()
+	pending_losses.clear()
+	for record: Dictionary in records:
+		var lost_index := int(record["index"])
+		var survivors: Array = []
+		for j: int in record["survivors"]:
+			if j != lost_index and not _lost_flag(j):
+				survivors.append(j)
+		for j: int in survivors:
+			if j != _cur_index():
+				var kept := _enter_ship(j)
+				_tick_ship()
+				_leave_ship(j, kept)
+		_set_docked_flag(lost_index, -1)
+		for i in ships.size():
+			if i != lost_index and _docked_flag(i) == lost_index:
+				_set_docked_flag(i, -1)
+		survivors = survivors.filter(func(j: int) -> bool: return not _lost_flag(j))   # (a survivor that was destroyed while it was brought up to date has its own record)
+		if not survivors.is_empty():
+			var orbit_now: Dictionary = (_tail_of(int(survivors[0]))["segment"] as Dictionary).duplicate(true)
+			for j: int in survivors:
+				var tail := _tail_of(j)
+				tail.erase("decay")
+				if not docked_group(j).is_empty():
+					tail["segment"] = orbit_now.duplicate(true)
+					tail["dock_t"] = time_jd
+					tail["dock_segment"] = orbit_now.duplicate(true)
+				else:
+					tail.erase("dock_t")
+					tail.erase("dock_segment")
+		event_list_valid = false
+
+
+## (0.4.33) After the loss screen of the selected ship is closed: another ship is selected, the one that was docked with the lost ship first, otherwise the first ship
+## that is not lost; the time stays paused. False when there is none (the last ship: nothing changes) or the ship is not lost.
+static func select_after_loss() -> bool:
+	if not ship_lost:
+		return false
+	var target := -1
+	for j: int in loss_survivors:
+		if j != active_ship and not _lost_flag(j):
+			target = j
+			break
+	if target < 0:
+		for i in ships.size():
+			if i != active_ship and not _lost_flag(i):
+				target = i
+				break
+	loss_survivors = []
+	return target >= 0 and switch_ship(target)
+
 
 const DECAY_MAX_STEPS := 60       # the decay is simulated in at most this many groups of passes
 const DECAY_MAX_PASSES := 20000   # a decay slower than this is ignored
@@ -1726,7 +1834,7 @@ static func _ensure_decay(leg: Dictionary) -> void:
 		var period := 0.0 if ra <= 0.0 else TAU * sqrt(pow(0.5 * (rp + ra), 3.0) / gm) / 86400.0
 		var t_group := t_pass + period * float(group - 1)
 		steps.append({"t_entry": t_pass - half_days, "t": t_group, "ra": ra,
-				"heat": float(result["heat_mj_m2"]) * float(group), "g": float(result["peak_g"]), "lost": lost, "span": 2.0 * half_days,
+				"heat": float(result["heat_mj_m2"]) * float(group), "g": float(result["peak_g"]), "count": group, "lost": lost, "span": 2.0 * half_days,
 				"glow": heat_effect_strength(float(result.get("peak_flux_mw_m2", 0.0)))})   # (0.3.83) glow: the strength of the heating effect of the pass
 		passes += group
 		if lost:
@@ -1798,7 +1906,7 @@ static func _decay_orbit() -> void:
 		var step: Dictionary = steps[int(decay["next"])]
 		decay["next"] = int(decay["next"]) + 1
 		var rp := float(segment["semi_major_axis_km"]) * (1.0 - float(segment["eccentricity"]))
-		var text := _take_aerobraking_effects({"heat": float(step["heat"]), "peak_g": float(step["g"])})
+		var text := _take_aerobraking_effects({"heat": float(step["heat"]), "peak_g": float(step["g"]), "count": int(step.get("count", 1))})
 		if ship_lost:
 			message = "Aerobraking pass done. " + text   # (0.4.20) the damage of this pass destroyed the ship
 			return
@@ -1838,18 +1946,48 @@ static func _decay_windows(leg: Dictionary, previous: float, turn: float, result
 	return attitude
 
 
-## How much health (0 to 1) a heat load (MJ/m2) and a peak deceleration (g) take from the ship now: the part of the
-## heat the shield cannot take (relative to what is left of it) and the part of the deceleration above the limit.
-## The mission planner uses the same numbers for its prediction.
-static func aerobraking_damage(heat: float, peak_g: float) -> float:
-	var left := shield_left_mj_m2()
-	var excess_heat := 0.0
-	if heat > left:
-		# (0.3.42) With no shield left the hull takes the heat: a load of HULL_HEAT_MJ_M2 or more destroys the ship, a smaller one damages it in
-		# proportion (a few light passes high up are survivable). Before, any heat destroyed it.
-		excess_heat = minf(heat / HULL_HEAT_MJ_M2, 1.0) if left <= 0.0 else heat / left - 1.0
-	var excess_g := maxf(peak_g / AeroBraking.g_limit() - 1.0, 0.0)
+## (0.4.32) The damage (health, 0 to 1) of ONE pass with the heat (MJ/m2) and the peak deceleration (g), for a shield that has `left` MJ/m2 left: the heat the
+## shield cannot take, relative to what is left of it but at least the heat of the bare hull (HULL_HEAT_MJ_M2, continuous formula decided by Jon on 23 December:
+## with 15 MJ/m2 or more left it is the old rule heat/left - 1, with none left heat/15), and the part of the deceleration above the limit.
+static func damage_of_pass(heat: float, peak_g: float, left: float, g_limit: float) -> float:
+	var excess_heat := maxf(heat - left, 0.0) / maxf(left, HULL_HEAT_MJ_M2)
+	var excess_g := maxf(peak_g / g_limit - 1.0, 0.0)
 	return excess_heat + excess_g
+
+
+## (0.4.32) The passes one after the other (pure: it works on the numbers given, not on the ship). passes: [{"heat" (MJ/m2, of the entry in total), "g" (peak, each
+## pass), "count" (the passes the entry stands for, default 1; the heat is shared equally)}]. Returns {"health_after", "shield_used_after", "damage_total",
+## "destroyed_at" (index of the entry in which the health runs out, -1 if none), "per_pass" (the damage of each entry)}. The runtime (_take_aerobraking_effects)
+## and the planner (AeroBraking.damage_ok) both use it, so the prediction and the result are the same.
+static func damage_of_passes(passes: Array, shield_used: float, health: float, capacity: float, g_limit: float) -> Dictionary:
+	var used := shield_used
+	var current := health
+	var destroyed_at := -1
+	var per_pass: Array = []
+	for index in passes.size():
+		var entry: Dictionary = passes[index]
+		var count := maxi(int(entry.get("count", 1)), 1)
+		var heat_each := float(entry["heat"]) / float(count)
+		var damage_entry := 0.0
+		for _k in count:
+			var damage := damage_of_pass(heat_each, float(entry["g"]), maxf(capacity - used, 0.0), g_limit)
+			used += heat_each
+			damage_entry += damage
+			current -= damage
+			if damage > 0.0 and current <= 0.0:
+				break
+		per_pass.append(damage_entry)
+		if current <= 0.0 and damage_entry > 0.0:
+			destroyed_at = index
+			current = 0.0
+			break
+	return {"health_after": maxf(current, 0.0), "shield_used_after": used, "damage_total": health - maxf(current, 0.0),
+			"destroyed_at": destroyed_at, "per_pass": per_pass}
+
+
+## How much health (0 to 1) a heat load (MJ/m2) and a peak deceleration (g) take from the ship now in ONE pass (damage_of_pass with what is left of the shield).
+static func aerobraking_damage(heat: float, peak_g: float) -> float:
+	return damage_of_pass(heat, peak_g, shield_left_mj_m2(), AeroBraking.g_limit())
 
 
 ## The heat shield as a share of its full capacity: 0 to 1 (a ship without a shield counts as used up).
@@ -1861,11 +1999,21 @@ static func shield_used_share() -> float:
 ## Adds the heat of the aerobraking passes to the shield and damages the ship if the shield or the g
 ## limit was exceeded. Returns a sentence for the message.
 static func _take_aerobraking_effects(aero: Dictionary) -> String:
-	var heat := float(aero["heat"])
-	var damage := aerobraking_damage(heat, float(aero["peak_g"]))
+	# (0.4.32) One entry {"heat", "peak_g", "count"} (a decay step: count passes of the same kind) or a list "passes" [{"heat", "g", "count"}] (the passes of a plan,
+	# each with its own heat and g); they are charged one after the other (damage_of_passes).
+	var passes: Array = []
+	if aero.has("passes"):
+		passes = aero["passes"]
+	else:
+		passes = [{"heat": float(aero["heat"]), "g": float(aero["peak_g"]), "count": int(aero.get("count", 1))}]
+	var heat := 0.0
+	for entry: Dictionary in passes:
+		heat += float(entry["heat"])
 	var capacity := AeroBraking.shield_capacity_mj_m2(ship_shield_cm)
+	var result := damage_of_passes(passes, shield_used_mj_m2, ship_health, capacity, AeroBraking.g_limit())
+	var damage := float(result["damage_total"])
 	shield_used_mj_m2 += heat
-	ship_health = maxf(ship_health - damage, 0.0)
+	ship_health = float(result["health_after"])
 	var text := "The ship has no heat shield." if capacity <= 0.0 else "Aerobraking used %.0f%% of the heat shield; %.0f%% of it is left." % [
 			100.0 * heat / capacity, 100.0 * (1.0 - shield_used_share())]
 	if damage > 0.0:

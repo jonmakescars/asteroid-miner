@@ -1642,3 +1642,32 @@ The blend added in 0.2.1 (in the view of the body the target orbits, the course 
 - Not tested in Godot or on the phone.
 - Changed files: scripts/game_state.gd, scripts/ship_design_view.gd, scripts/construction_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
 - Build label: Alpha v0.4.30 Testing
+
+## 0.4.31 - Layout of the buttons on the design screens; a refit keeps the propellant
+- Build New Ship: the row "Build at" (list) is followed by a row with **Cancel** (left) and **Buy ship** (right), two buttons of the same style and half the width each. Under them: "Budget", "Price of the ship" (orange) and "Budget after buying"; the warning or the message of a purchase comes below these. The price is no longer in the button text.
+- Refit Existing Ship: **Cancel** on the left and **Refit** on the right, the same style and width.
+- B-104 test 11: a refit keeps the propellant of the ship: `_after_design_change(keep_fuel)`; a larger tank is not filled up (before, a ship that had never burned fuel got a full tank); a smaller tank cuts the level to its capacity.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.31 Testing
+
+## 0.4.32 - Damage per pass (damage model part A) and the fixes of the 0.4.31 tests
+- **Continuous heat formula** (decided by Jon on 23 December): `GameState.damage_of_pass(heat, g, left, g_limit)` = `max(heat - left, 0) / max(left, HULL_HEAT_MJ_M2) + max(g / g_limit - 1, 0)`. With 15 MJ/m2 or more of shield left it is the old rule, with none left heat/15; in between it is continuous (before, a shield with 0.1 left took a huge damage and an empty one a small one). `aerobraking_damage(heat, g)` (one pass, the shield as it is now) uses it.
+- **`GameState.damage_of_passes(passes, shield_used, health, capacity, g_limit)`**: pure; takes the passes one after the other ({heat, g, count}) and returns health_after, shield_used_after, damage_total, destroyed_at (the entry in which the health runs out) and per_pass. The peak g of each pass is compared with the limit. The runtime (`_take_aerobraking_effects`) and the planner (`AeroBraking.damage_ok`, `damage_result`, `passes_of`) both call it, so the prediction and the result are the same.
+- **Plans keep every pass:** `run_passes` returns `pass_heat` and `pass_g`; the plan's `aero` has them (the totals `heat` and `peak_g` stay). `_take_planned_passes` charges pass i with its own heat and g (before: an equal share of the total, the g damage with the first pass only). A plan without the arrays (a game saved before this build) takes the old equal-share rule.
+- **Decay steps** have `count` (the passes the step stands for): the heat is shared over them and the g damage is taken `count` times (before: once).
+- **Planner:** `damage_ok(data)`, `plan_works`, `suggest`, `suggest_stretched`, `_damage_option` judge the passes one after the other. `heat_allowed` stays a quick upper bound (with the continuous formula `left + damage x max(left, 15)`; the passes one after the other are never milder than this lump). The plan text has the new line "Warning: the ship is destroyed in pass k of n" and the expected damage is the sequential one. Fewer aerobraking suggestions appear with a worn shield.
+- **Fixes (0.4.31 tests):** under Buy ship the line "Budget after buying" gets "Insufficient Budget!" and is orange when negative; the line "A new ship costs ..." is gone. The message after a refit shows the delta-v with the propellant on board (the value of the orbit map) instead of the full-payload value.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/aero_braking.gd, scripts/orbit_view.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.32 Testing
+
+## 0.4.33 - Destroyed ships leave the game (damage model part B)
+Install 0.4.32 first: this build changes only the files below.
+- **Hidden instead of deleted:** a destroyed ship keeps its place in the list `ships` (the indices of the other ships, the target bodies `ship_<i>`, `docked_with`, the event list and the saved game all use them) and its `ship_lost` flag. It is no longer shown: `ship_summaries()` leaves it out (the Bodies list; only the selected ship is shown while it is the last one or its loss screen is open), it has no marker (already so), is no rendezvous target (already so), is in no docked group (already so), has no events (already so), and `switch_ship` refuses it. The saved games need no change; a lost ship of an older save is hidden the same way. Not done: the heavy data of the lost ship (legs, plan) is not removed from the save.
+- **Group repair (`_lose_ship` notes, `_process_losses` repairs after the time step):** the ships that flew with the destroyed one are brought up to date up to the moment of the loss, the destroyed ship leaves every group (a ship that was docked only through it is no longer linked to the others), and the survivors fly on from the orbit they have now: their decay is made again from now (dock_t = now, as `undock` does) with their own mass. A survivor that is destroyed in the same moment has its own record.
+- **The destroying pass:** `_events_of_ship` looks at the passes of the decay one after the other (`damage_of_passes` with the ship's own shield and health): the loss event of a ship that is not selected comes at the pass that destroys it, not only at the last pass of the decay. Not done: the passes of a running aerobraking plan of a ship that is not selected.
+- **After the loss screen of the selected ship:** `select_after_loss()` selects the ship that was docked with the lost one (the first of them), otherwise the first ship that is not lost; the time stays paused. For the last ship nothing changes (the loss screen, then the game goes on as now).
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.33 Testing

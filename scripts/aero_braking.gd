@@ -34,8 +34,27 @@ static func damage_allowed() -> float:
 
 
 ## (0.3.79) True if the heat (MJ/m2) and the peak deceleration (g) of the passes do no more damage than the minimum health allows.
-static func damage_ok(heat: float, peak_g: float) -> bool:
-	return GameState.aerobraking_damage(heat, peak_g) <= damage_allowed() + 1.0e-6
+static func damage_ok(passes_data: Dictionary) -> bool:
+	return float(damage_result(passes_data)["damage_total"]) <= damage_allowed() + 1.0e-6
+
+
+## (0.4.32) The passes of a result of run_passes or of a plan's aero dictionary as a list for GameState.damage_of_passes: one entry for each pass when it has pass_heat
+## and pass_g, otherwise one entry with the total heat and the peak g (the old way).
+static func passes_of(data: Dictionary) -> Array:
+	var heats: Array = data.get("pass_heat", [])
+	var gs: Array = data.get("pass_g", [])
+	var passes: Array = []
+	if not heats.is_empty() and heats.size() == gs.size():
+		for i in heats.size():
+			passes.append({"heat": float(heats[i]), "g": float(gs[i]), "count": 1})
+	else:
+		passes.append({"heat": float(data.get("heat", 0.0)), "g": float(data.get("peak_g", 0.0)), "count": 1})
+	return passes
+
+
+## (0.4.32) What the passes do to the ship as it is now (GameState.damage_of_passes): the prediction of the planner and the text of the plan.
+static func damage_result(data: Dictionary) -> Dictionary:
+	return GameState.damage_of_passes(passes_of(data), GameState.shield_used_mj_m2, GameState.ship_health, shield_capacity_mj_m2(GameState.ship_shield_cm), g_limit())
 const MAX_PASSES := 20                   # (0.3.21: was 64) the most passes the player can ask for (text box) and the planner tries
 const PASS_COUNTS := [1, 2, 3, 4, 6, 8, 12, 16, 20]   # tried in this order by the planner
 const SEARCH_DT := 2.0                   # time step (s) for searching
@@ -182,6 +201,8 @@ static func run_passes(ctx: Dictionary, h_km: float, n: int, dt: float) -> Dicti
 	var peak_g := 0.0
 	var peak_flux := 0.0
 	var seconds := 0.0
+	var pass_heat: Array = []   # (0.4.32) the heat and the peak g of each pass
+	var pass_g: Array = []
 	var ras: Array = []
 	var status := "ok"
 	var ra := 1.0e12
@@ -198,6 +219,8 @@ static func run_passes(ctx: Dictionary, h_km: float, n: int, dt: float) -> Dicti
 		energy = float(pass_result["energy"])
 		heat += float(pass_result["heat_mj_m2"])
 		peak_g = maxf(peak_g, float(pass_result["peak_g"]))
+		pass_heat.append(float(pass_result["heat_mj_m2"]))
+		pass_g.append(float(pass_result["peak_g"]))
 		peak_flux = maxf(peak_flux, float(pass_result["peak_flux_mw_m2"]))
 		seconds += float(pass_result["seconds"])
 		ra = apoapsis_from_energy(gm, rp, energy)
@@ -224,7 +247,7 @@ static func run_passes(ctx: Dictionary, h_km: float, n: int, dt: float) -> Dicti
 				break
 	if status == "ok" and ra >= 1.0e11:
 		status = "escape"
-	return {"status": status, "heat": heat, "peak_g": peak_g, "peak_flux": peak_flux, "ras": ras,
+	return {"status": status, "heat": heat, "peak_g": peak_g, "peak_flux": peak_flux, "ras": ras, "pass_heat": pass_heat, "pass_g": pass_g,
 			"seconds": seconds, "ra": ra, "energy": energy, "burn_dv": assist, "burns": burns}
 
 
@@ -271,7 +294,7 @@ static func heat_allowed(ctx: Dictionary, floor_share: float) -> float:
 	# minimum health allows pays for it. (Together with the g load: damage_ok() makes the final check.)
 	var damage := damage_allowed()
 	if floor_share <= 0.0 and damage > 0.0:
-		allowed = left * (1.0 + damage) if left > 0.0 else damage * GameState.HULL_HEAT_MJ_M2
+		allowed = left + damage * maxf(left, GameState.HULL_HEAT_MJ_M2)   # (0.4.32 the continuous formula; the passes one after the other are never milder than this lump)
 	return allowed
 
 
@@ -281,7 +304,7 @@ static func plan_works(aero: Dictionary) -> bool:
 	if not bool(aero.get("enabled", false)) or str(aero.get("outcome", "ok")) != "ok":
 		return false
 	var shield_ok := shield_capacity_mj_m2(GameState.ship_shield_cm) <= 0.0 or float(aero.get("shield_after", 1.0)) >= min_shield_after - 1.0e-6   # (0.3.80 no shield: nothing to keep)
-	return damage_ok(float(aero.get("heat", 0.0)), float(aero.get("peak_g", 0.0))) and shield_ok
+	return damage_ok(aero) and shield_ok
 
 
 ## (0.3.66) With stretch the search goes on where the heat budget (80%) is exceeded: suggest_stretched().
@@ -297,7 +320,7 @@ static func suggest(ctx: Dictionary, stretch := false) -> Dictionary:
 			continue
 		if float(result["heat"]) > allowed:
 			break
-		if damage_ok(float(result["heat"]), float(result["peak_g"])):
+		if damage_ok(result):
 			return {"n": n, "h_km": h}
 	if stretch:
 		return suggest_stretched(ctx)
@@ -361,7 +384,7 @@ static func _damage_option(ctx: Dictionary, n: int, h: float, budget: float) -> 
 		cost += escape_capture_dv(gm, radius + h, float(result["energy"]), rp_t, ra_t)
 	if cost > budget:
 		return {}
-	return {"n": n, "h_km": h, "damage": GameState.aerobraking_damage(float(result["heat"]), float(result["peak_g"])), "dv": cost}
+	return {"n": n, "h_km": h, "damage": float(damage_result(result)["damage_total"]), "dv": cost}
 
 
 ## (0.3.81) Less damage first; with the same damage the cheaper plan in propellant.
@@ -420,7 +443,7 @@ static func _stretched_to_floor(ctx: Dictionary, floor_share: float) -> Dictiona
 			h = hi
 		var result := run_passes(ctx, h, n, SEARCH_DT)
 		var status := str(result["status"])
-		if status == "too_slow" or float(result["heat"]) > allowed or not damage_ok(float(result["heat"]), float(result["peak_g"])):
+		if status == "too_slow" or float(result["heat"]) > allowed or not damage_ok(result):
 			continue
 		var cost := float(result.get("burn_dv", 0.0))
 		if status == "ok":
@@ -621,7 +644,7 @@ static func setup_plan(plan: Dictionary, known := {}) -> void:
 		apply(plan, false, int(suggestion["n"]), float(suggestion["h_km"]), true)
 		aero["message"] = "Aerobraking would not save any propellant here, so the capture is propulsive. You can still switch aerobraking on."
 		aero["off_reason"] = aero["message"]
-	elif bool(aero["enabled"]) and str(aero["outcome"]) == "ok" and not damage_ok(float(aero["heat"]), float(aero["peak_g"])):
+	elif bool(aero["enabled"]) and str(aero["outcome"]) == "ok" and not damage_ok(aero):
 		# (0.3.69) The suggestion that the search found (coarser time step, another ship mass) turns out above the hull acceleration limit when it is
 		# calculated for the plan: the default plan never damages the ship, the capture is propulsive (aerobraking can still be switched on).
 		var peak := float(aero["peak_g"])
@@ -1053,6 +1076,8 @@ static func apply(plan: Dictionary, enabled: bool, n: int, h_km: float, recenter
 	aero["partial_plan"] = str(result["status"]) == "escape" or (str(result["status"]) == "ok" and float(result.get("ra", 0.0)) > float(ctx["ra_t"]) * 1.02)
 	aero["heat"] = float(result["heat"])
 	aero["peak_g"] = float(result["peak_g"])
+	aero["pass_heat"] = result.get("pass_heat", [])   # (0.4.32) the heat and g of each pass: charged one by one when the passes are flown
+	aero["pass_g"] = result.get("pass_g", [])
 	aero["peak_flux"] = float(result["peak_flux"])
 	aero["pass_days"] = float(result["seconds"]) / float(maxi(n, 1)) / 86400.0   # the time of one pass (also for a fly-by: the glow and the turn use it)
 	aero["outcome"] = status
