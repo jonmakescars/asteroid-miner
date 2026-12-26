@@ -11,7 +11,7 @@ const DEFAULTS := {
 	"milkyway_brightness": 1.0,   # the star background itself comes in step 12d
 	"star_brightness": 1.0,
 	"parallax_strength": 0.5,
-	"start_ship_count": 2,          # (0.4.5) starting conditions, used when the game is reset
+	"start_ship_count": 1,          # (0.4.5) starting conditions, used when the game is reset
 	"start_ship_1": "earth",
 	"start_ship_2": "moon",
 	"start_ship_3": "mars",
@@ -38,11 +38,11 @@ const DEFAULTS := {
 	"frame_cap": 60.0,         # frames per second: 30.0 or 60.0
 	"camera_blocks_center": false,   # a least width of the gap in the top bar (front camera); off since 0.2.26; takes effect when a screen is opened
 	"pause_event_loss": true,         # (0.4.2) events of ships that are not selected: stop the game and show a dialog (0.4.3: all on by default)
-	"pause_event_atmosphere": true,
-	"pause_event_burn": true,
-	"pause_event_arrival": true,
-	"pause_event_dock": true,   # (0.4.13)
-	"pause_event_context": true,
+	"pause_event_atmosphere": false,   # (0.4.36) only the loss of a ship stops the game by default
+	"pause_event_burn": false,
+	"pause_event_arrival": false,
+	"pause_event_dock": false,   # (0.4.13)
+	"pause_event_context": false,
 	"lighting_shader": true,   # false: bodies and ship are drawn flat, without light and shadow
 }
 

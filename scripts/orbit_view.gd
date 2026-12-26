@@ -2550,8 +2550,20 @@ func _aero_lines() -> PackedStringArray:
 		var has_shield := AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm) > 0.0   # (0.3.80) a ship without a shield has no capacity to show
 		var low_shield: bool = has_shield and float(aero["shield_after"]) < AeroBraking.min_shield_after - 1.0e-6
 		if has_shield:
+			# (0.4.35, Jon) a plan that is being flown: "now" is the shield now and "after" what is left after the passes still to come
+			var shield_now := float(aero["shield_before"])
+			var shield_end := float(aero["shield_after"])
+			var taken_passes := int(aero.get("taken", 0))
+			if taken_passes > 0:
+				var capacity_now := AeroBraking.shield_capacity_mj_m2(GameState.ship_shield_cm)
+				var coming_heat := 0.0
+				for coming: Dictionary in AeroBraking.passes_of(aero):
+					coming_heat += float(coming["heat"])
+				shield_now = 1.0 - GameState.shield_used_share()
+				shield_end = maxf(shield_now - (coming_heat / capacity_now if capacity_now > 0.0 else 0.0), 0.0)
+				low_shield = has_shield and shield_end < AeroBraking.min_shield_after - 1.0e-6
 			lines.append((WARNING_MARK if low_shield else "") + "Heat shield capacity: %.0f%% now, %.0f%% after the passes" % [
-					float(aero["shield_before"]) * 100.0, float(aero["shield_after"]) * 100.0])
+					shield_now * 100.0, shield_end * 100.0])
 		if aero["outcome"] == "ok" and str(plan.get("outcome", "ok")) == "ok":
 			var damage_info := AeroBraking.damage_result(aero)   # (0.4.32) the passes one after the other
 			var damage := float(damage_info["damage_total"])

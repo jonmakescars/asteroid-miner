@@ -1,0 +1,31 @@
+{
+	"name": "Ship",
+	"payload_kg": 3000.0,
+	"thrust_kn": 1000.0,
+	"g_limit": 10.0,
+	"shield_cm": 15.0,
+	"shield_area_m2": 47.04847260794805,
+	"shield_mass_kg": 2117.1812673576624,
+	"stages": [
+		{
+			"engine_id": "kerolox",
+			"propellant_kg": 50000.0,
+			"thrust_kn": 1000.0,
+			"durability": 0.5
+		},
+		{
+			"engine_id": "hydrolox",
+			"propellant_kg": 10000.0,
+			"thrust_kn": 100.0,
+			"durability": 0.5
+		}
+	],
+	"total_dv_ms": 8032.347492447015,
+	"total_mass_kg": 72828.84776771347,
+	"propellant_kg": 60000.0,
+	"ve_eff_ms": 3514.0495833333334,
+	"dry_eff_kg": 6792.430553135793,
+	"dry_empty_kg": 3404.0921145844372,
+	"empty_dv_ms": 10277.014175324384,
+	"price_eur": 139296168.22323588
+}

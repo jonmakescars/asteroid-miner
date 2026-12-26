@@ -45,7 +45,8 @@ static func passes_of(data: Dictionary) -> Array:
 	var gs: Array = data.get("pass_g", [])
 	var passes: Array = []
 	if not heats.is_empty() and heats.size() == gs.size():
-		for i in heats.size():
+		# (0.4.34, Jon, 0.4.32 test 4) A plan that is flown already: only the passes still to come count (the others are in the health and the shield now).
+		for i in range(mini(int(data.get("taken", 0)), heats.size()), heats.size()):
 			passes.append({"heat": float(heats[i]), "g": float(gs[i]), "count": 1})
 	else:
 		passes.append({"heat": float(data.get("heat", 0.0)), "g": float(data.get("peak_g", 0.0)), "count": 1})

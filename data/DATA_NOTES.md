@@ -1671,3 +1671,30 @@ Install 0.4.32 first: this build changes only the files below.
 - Not tested in Godot or on the phone.
 - Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
 - Build label: Alpha v0.4.33 Testing
+
+## 0.4.34 - Follow-up of the 0.4.32 and 0.4.33 tests
+Install 0.4.33 first: this build changes only the files below.
+- **Loss of a ship that is not selected (0.4.33 test 6):** such a ship is only brought up to date at its events, so the pass that destroys it can be over before its event is made (the ship's own state is old, the group's passes are not). `_events_of_ship` dropped the event when its time was in the past, so the ship was never destroyed on its own and the group went on as one. Now the event is due at once (`maxf(t, time_jd)`), for the destroying pass and for the last step of a decay. `_process_events` fires at most 40 events per call. Every pass a ship takes also invalidates the event list (the loss times depend on shield and health).
+- **Console log:** lines `[Damage] ...` for every pass taken (heat, damage, shield, health) and for every loss that is predicted for a ship that is not selected (time, shield, health, passes ahead). To follow the passes of docked ships in test 6.
+- **0.4.32 test 4:** the plan text of a plan that is being flown counted all passes again against the health now ("expected after: 50%" after pass 1); `AeroBraking.passes_of` skips the passes already taken (`aero["taken"]`).
+- **0.4.32 test 1:** "Budget after buying" no longer has the "Insufficient Budget!" text (orange and negative is enough).
+- **0.4.32 test 2:** the Refit message gives the delta-v of the design with full tanks and no payload (the "Review" value, `empty_dv_ms`), then the value with the propellant on board.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/aero_braking.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.34 Testing
+
+## 0.4.35 - Small fixes from the 0.4.34 tests
+Install 0.4.34 first: this build changes only the files below.
+- **Heat shield line of a plan that is being flown (Jon, 0.4.34):** "Heat shield capacity: X% now, Y% after the passes" used the values from the time the plan was made. When passes are already taken (`aero["taken"]` > 0) `_aero_lines` now takes the shield now (`1 - shield_used_share()`) and subtracts the heat of the passes still to come (`AeroBraking.passes_of`, which skips the taken ones); the "below the minimum" colour follows the new end value. Before the first pass nothing changes.
+- **Buy ship (Jon):** when `GameState.buy_ship` made a ship (the ship count grew), the design screen goes back to the orbit map at once (`construction_return` reset to main.tscn); when the purchase fails the screen stays and shows the reason.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/orbit_view.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.4.35 Testing
+
+## 0.4.36 Stable - new default settings and default ship
+Install 0.4.35 first: this build changes only the files below. This is the stable end of version 0.4 (menu label "Alpha v0.4.36 Stable").
+- **Settings defaults (Jon, 26 December):** number of starting ships 1 (the start place of ship 1 was Earth already); the dialogs for events of other ships are all off except "a ship is lost" (`pause_event_*` in `UserSettings`). A game or settings file that exists keeps its stored values: use the reset of the settings to get the new ones.
+- **Default ship:** `data/default_design.json` (new): payload 3000 kg, heat shield 15 cm, stage 1 kerolox 50000 kg propellant 1000 kN, stage 2 hydrolox 10000 kg propellant 100 kN, durability 0.5 (10 g) for both; delta-v 8.03 km/s with the payload, 10.28 km/s without; price about 139 million EUR. The numbers were calculated with the formulas of `ShipCalc` and the design screen (the shield area and mass settle in four rounds). `GameState.load_ship_design` reads this file for the starting ship (Reset game, new game); the old user file `ship_design.json` is not read any more. The design screen starts new designs from the same values (`DEFAULT_STAGES`, `DEFAULT_PAYLOAD_KG` in ship_design_view.gd). A ship design saved earlier (`new_ship_design.json`, the designs of the ships of a saved game) is not changed.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/user_settings.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/default_design.json, data/DATA_NOTES.md
+- Build label: Alpha v0.4.36 Stable

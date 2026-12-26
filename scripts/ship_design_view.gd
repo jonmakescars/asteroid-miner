@@ -13,12 +13,12 @@ const PROPELLANT_RANGE := Vector2(100.0, 2000000.0)   # kg
 const SHIELD_RANGE := Vector2(0.0, 30.0)               # cm
 const THRUST_RANGE := Vector2(1.0, 50000.0)           # kN
 
-# Starting design: roughly a 10 km/s ship with a 5 t payload.
+# Starting design (0.4.36, Jon): 3 t payload, 15 cm heat shield (GameState.DEFAULT_SHIELD_CM); data/default_design.json has the same ship as the starting ship.
 const DEFAULT_STAGES := [
-	{"engine": "kerolox", "propellant": 100000.0, "thrust": 1500.0, "durability": 0.5},
-	{"engine": "hydrolox", "propellant": 20000.0, "thrust": 110.0, "durability": 0.5},
+	{"engine": "kerolox", "propellant": 50000.0, "thrust": 1000.0, "durability": 0.5},
+	{"engine": "hydrolox", "propellant": 10000.0, "thrust": 100.0, "durability": 0.5},
 ]
-const DEFAULT_PAYLOAD_KG := 5000.0
+const DEFAULT_PAYLOAD_KG := 3000.0
 
 # Rough values from memory, only as a yardstick until the mission planner (step 6) calculates them.
 const REFERENCE_DV := [
@@ -621,7 +621,13 @@ func _on_buy_ship() -> void:
 	if yard_picker == null or yard_ids.is_empty() or yard_picker.selected < 0:
 		return
 	_refresh()   # (the design is saved by every refresh: the ship is built from the saved design)
+	var ships_before := GameState.ships.size()
 	buy_message = GameState.buy_ship(str(yard_ids[yard_picker.selected]))
+	if GameState.ships.size() > ships_before:
+		# (0.4.35, Jon) the ship is bought (and selected): back to the orbit map at once
+		UserSettings.construction_return = "res://main.tscn"
+		get_tree().change_scene_to_file("res://main.tscn")
+		return
 	_refresh()
 
 
@@ -637,7 +643,7 @@ func _update_buy_row() -> void:
 	price_label.text = "Price of the ship: %s EUR" % GameState.thousands(price)
 	var budget_after := GameState.budget_eur - price
 	var short := budget_after < 0.0
-	after_label.text = "Budget after buying: %s EUR%s" % [GameState.thousands(budget_after), "  Insufficient Budget!" if short else ""]   # (0.4.32, Jon)
+	after_label.text = "Budget after buying: %s EUR" % GameState.thousands(budget_after)   # (0.4.34, Jon) negative and orange is enough (the text was too long for the phone)
 	if short:
 		after_label.add_theme_color_override("font_color", UserSettings.colour("warning"))
 	else:

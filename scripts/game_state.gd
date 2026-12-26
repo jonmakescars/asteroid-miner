@@ -7,6 +7,7 @@ extends RefCounted
 const DATA_PATH := "res://data/bodies.json"
 const FACILITIES_PATH := "res://data/facilities.json"
 const SETTINGS_PATH := "res://data/settings.json"
+const DEFAULT_DESIGN_PATH := "res://data/default_design.json"   # (0.4.36) the starting ship
 const DESIGN_PATH := "user://ship_design.json"  # written by the ship design screen
 const NEW_DESIGN_PATH := "user://new_ship_design.json"  # (0.4.29) the design of the new ship (the ship design screen in the mode Build New Ship)
 const DEFAULT_SHIP_DV_KMS := 10.0
@@ -588,6 +589,11 @@ static func transfer_propellant(index: int, partner: int, new_kg: float) -> floa
 
 
 ## (0.4.15) Diagnostic line for the console (dock dialog that did not appear, 0.4.14 test 2).
+## (0.4.34) One line for the console for each pass a ship takes and each loss it is scheduled for (the ship's name and index, the game time): to follow the passes of docked ships.
+static func _damage_log(text: String) -> void:
+	print("[Damage] t=%.5f ship %d '%s' (entered %d, selected %d): %s" % [time_jd, _cur_index(), ship_name, entered_index, active_ship, text])
+
+
 static func _dock_log(text: String) -> void:
 	print("[Dock] t=%.5f active=%d entered=%d firing=%s  %s" % [time_jd, active_ship, entered_index, str(firing_event), text])
 
@@ -873,13 +879,16 @@ static func _events_of_ship(index: int) -> Array:
 				var decay_step: Dictionary = decay_steps[i]
 				if float(decay_step["t_entry"]) >= orbit_end:
 					break
-				if bool(decay_step["lost"]) and float(decay_step["t"]) > time_jd:
+				if bool(decay_step["lost"]):
 					if destroyed_t < 0.0 or float(decay_step["t"]) <= destroyed_t:
-						out.append(_event(float(decay_step["t"]), index, "loss", "%s is lost." % name))
+						# (0.4.34) A ship that is not selected is only brought up to date at its events, so a pass can be over already (its step is still to come for the ship):
+						# the loss is then due now (0.4.33 test 6: the event was dropped because its time was in the past).
+						out.append(_event(maxf(float(decay_step["t"]), time_jd), index, "loss", "%s is lost." % name))
 						destroyed_t = -1.0
 					break
-			if destroyed_t > time_jd:
-				out.append(_event(destroyed_t, index, "loss", "%s is destroyed." % name))
+			if destroyed_t >= 0.0:
+				_damage_log("loss predicted for the ship at t=%.5f (shield used %.1f, health %.3f, passes ahead %d)" % [destroyed_t, shield_used_mj_m2, ship_health, step_passes.size()])
+				out.append(_event(maxf(destroyed_t, time_jd), index, "loss", "%s is destroyed." % name))
 		var entry := _next_atmosphere_entry()
 		var decay_entry := _next_decay_entry(time_jd + EVENT_HORIZON_DAYS)
 		if decay_entry > 0.0 and (entry < 0.0 or decay_entry < entry):
@@ -929,7 +938,9 @@ static func _process_events() -> void:
 	if ships.size() < 2:
 		return
 	_ensure_event_list()
-	while not event_list.is_empty() and float((event_list[0] as Dictionary)["t"]) <= time_jd:
+	var fired := 0
+	while not event_list.is_empty() and float((event_list[0] as Dictionary)["t"]) <= time_jd and fired < 40:   # (0.4.34) 40: an event that is due now cannot loop for ever
+		fired += 1
 		_fire_event(event_list[0] as Dictionary)
 		event_list_valid = false   # (the other entries of that ship are out of date now)
 		_ensure_event_list()
@@ -1001,8 +1012,10 @@ static func _design_values(design: Dictionary) -> Dictionary:
 ## Reads the first ship's name, delta-v and tank data from the ship design screen's saved design (the start of a game; since 0.4.30 every ship has its own
 ## design, which is changed by Refit: see refit_ship).
 static func load_ship_design(take_name: bool = false) -> void:
-	if FileAccess.file_exists(DESIGN_PATH):
-		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(DESIGN_PATH))
+	# (0.4.36, Jon) The starting ship is the default ship of data/default_design.json (the old user file of the design screen is not read any more: since 0.4.30 it is not
+	# written either, so it only held an old design).
+	if FileAccess.file_exists(DEFAULT_DESIGN_PATH):
+		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(DEFAULT_DESIGN_PATH))
 		if typeof(parsed) == TYPE_DICTIONARY and parsed.has("total_dv_ms"):
 			var design: Dictionary = parsed
 			var values := _design_values(design)
@@ -1057,7 +1070,12 @@ static func refit_ship(new_design: Dictionary, new_name: String) -> String:
 	_after_design_change(true)   # (0.4.30, B-104 test 11) a refit keeps the propellant the ship has (a larger tank is not filled up)
 	event_list_valid = false
 	GameSave.save()
-	return "The ship %s is refitted: delta-v %s km/s with the propellant on board." % [ship_name, String.num(dv_left_kms(), 2)]
+	# (0.4.34, Jon) the same delta-v as the Review of the design screen: full tanks, no payload
+	var full_dv_kms := float(new_design.get("empty_dv_ms", 0.0)) / 1000.0
+	if full_dv_kms <= 0.0:
+		return "The ship %s is refitted: delta-v %s km/s with the propellant on board." % [ship_name, String.num(dv_left_kms(), 2)]
+	return "The ship %s is refitted: delta-v %s km/s with full tanks and no payload (%s km/s with the propellant on board)." % [
+			ship_name, String.num(full_dv_kms, 2), String.num(dv_left_kms(), 2)]
 
 
 ## (0.3.69) The acceleration limit of an older saved design (no "g_limit"): from the durability of its weakest stage; 10 g if there is none.
@@ -2012,6 +2030,9 @@ static func _take_aerobraking_effects(aero: Dictionary) -> String:
 	var capacity := AeroBraking.shield_capacity_mj_m2(ship_shield_cm)
 	var result := damage_of_passes(passes, shield_used_mj_m2, ship_health, capacity, AeroBraking.g_limit())
 	var damage := float(result["damage_total"])
+	_damage_log("pass(es) taken: heat %.2f MJ/m2, damage %.3f, shield used %.1f of %.1f, health %.3f -> %.3f, destroyed_at %d" % [
+			heat, damage, shield_used_mj_m2 + heat, capacity, ship_health, float(result["health_after"]), int(result["destroyed_at"])])
+	event_list_valid = false   # (0.4.34) the loss times of the other ships were made with the shields and health of before
 	shield_used_mj_m2 += heat
 	ship_health = float(result["health_after"])
 	var text := "The ship has no heat shield." if capacity <= 0.0 else "Aerobraking used %.0f%% of the heat shield; %.0f%% of it is left." % [
