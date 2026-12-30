@@ -37,6 +37,11 @@ const LANDING_SINK_SPEED_MS := 8.0
 const LANDING_CHUTE_KG_M2 := 0.5
 const LANDING_WING_FRACTION := 0.12
 const EARTH_AIR_DENSITY_KG_M3 := 1.217
+## (0.5.12) The drogue chute (data from Mars missions, Mars 2020: 21.5 m, 81 kg, about 0.22 kg/m2 of nominal area; descent speeds of 60 to 100 m/s under the chute): it is sized for a
+## terminal speed of DROGUE_SPEED_MS at drag coefficient DROGUE_CD, so it slows the ship a lot but never lands it without propulsion.
+const DROGUE_SPEED_MS := 80.0
+const DROGUE_CD := 0.6
+const DROGUE_KG_M2 := 0.22
 
 
 static func landing_aid_mass_kg(aid: String, landing_mass_kg: float, gravity_ms2: float, air_density_kg_m3: float) -> float:
@@ -45,9 +50,21 @@ static func landing_aid_mass_kg(aid: String, landing_mass_kg: float, gravity_ms2
 	if aid == "parachutes":
 		var area := 2.0 * landing_mass_kg * gravity_ms2 / (air_density_kg_m3 * 1.5 * LANDING_SINK_SPEED_MS * LANDING_SINK_SPEED_MS)
 		return area * LANDING_CHUTE_KG_M2
+	if aid == "drogue":
+		var drogue_area := 2.0 * landing_mass_kg * gravity_ms2 / (air_density_kg_m3 * DROGUE_CD * DROGUE_SPEED_MS * DROGUE_SPEED_MS)
+		return drogue_area * DROGUE_KG_M2
 	if aid == "wings":
 		return LANDING_WING_FRACTION * landing_mass_kg * sqrt(EARTH_AIR_DENSITY_KG_M3 / air_density_kg_m3)
 	return 0.0
+
+
+## (0.5.11, Jon) Standard parachutes (and, since 0.5.12, wings) are offered only for bodies where the aid that lands the ship without propulsion weighs at most this share of the landing mass.
+const PARACHUTE_MAX_MASS_FRACTION := 0.25
+
+
+## (0.5.11) The mass of a landing aid as a share of the landing mass it is designed for (both aids grow in proportion to the landing mass).
+static func landing_aid_fraction(aid: String, gravity_ms2: float, air_density_kg_m3: float) -> float:
+	return landing_aid_mass_kg(aid, 1.0, gravity_ms2, air_density_kg_m3)
 
 
 ## (0.4.27) Prices of what is bought on Earth (data/prices.json); a missing file or value gives the default.
@@ -139,6 +156,8 @@ static func landing_requirement(aids: String, atmosphere: String, wings_work: bo
 			return {"rule": 1, "free": true, "twr": 0.0, "text": "parachutes, no fuel needed (rule 1)"}
 		if atmosphere == "thin":
 			return {"rule": 5, "free": false, "twr": LANDING_TWR_PARACHUTE_THIN, "text": "parachutes in the thin air lower the thrust-to-weight needed (rule 5)"}
+	elif aids == "drogue" and atmosphere != "none":
+		return {"rule": 5, "free": false, "twr": LANDING_TWR_PARACHUTE_THIN, "text": "the drogue chute slows the descent, which lowers the thrust-to-weight needed and the delta-v (rule 5)"}
 	elif aids == "wings":
 		if wings_work and has_strip:
 			return {"rule": 2, "free": true, "twr": 0.0, "text": "wings on the landing strip, no fuel needed (rule 2)"}

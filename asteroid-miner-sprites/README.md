@@ -1,8 +1,8 @@
 # Asteroid Miner sprites
 
-143 sprites (231 PNG files) made from the approved sample canvas, plus new sprites for the Sun, all eight planets, Ceres and 20 moons, and the step 11 additions: Earth's city lights and the atmosphere halo.
+153 sprites (241 PNG files) made from the approved sample canvas, plus new sprites for the Sun, all eight planets, Ceres and 20 moons, the step 11 additions (Earth's city lights and the atmosphere halo), and the lift-off pieces of 30 December 2026: a new top-down lifting body, the launch site, taller skies, two exhaust effects, and `liftoff.json` with the timings of the lift-off scenes.
 
-`overview.png` shows every sprite from the first package. `overview_step11.png` shows the step 11 additions on Earth and Mars, lit as the game should light them. The ships, asteroids and bodies in it are shown lit by their normal maps, the way the shader will light them.
+`overview.png` shows every sprite from the first package (its lifting body is the old one). `overview_step11.png` shows the step 11 additions on Earth and Mars, lit as the game should light them. `overview_liftoff.png` shows the lift-off additions, with the new lifting body lit. The ships, asteroids and bodies in it are shown lit by their normal maps, the way the shader will light them.
 
 ## Installing
 
@@ -61,6 +61,8 @@ For the Android export, PNG files are packed automatically. `sprites.json` is on
 ### `ships/`
 The nine hull types, seen from above. Pivot is the middle of the hull.
 
+`lifting_body` is new: a double-delta wing, payload bay doors as line detail, one tail fin seen edge-on and two main engines, matching the side view in `ships/ssto_side/`. It is larger than the old one (224 units long instead of about 180), so check how the game scales it. `lifting_body_fin_shadow` is the fin's shadow as its own layer, shaped like the fin's side profile and falling to the ship's right. Draw it over the hull with the same position, rotation and scale; set `scale.y = -1` when the sun is on the ship's right side and its opacity to `abs(sun_dir.y)` in the sprite's own space, so it is strongest with the sun abeam and gone with the sun ahead or behind.
+
 ### `ships/habitat_parts/`
 For the rotating habitat with turning rings. Draw in this order:
 1. `habitat_aft`
@@ -103,11 +105,27 @@ The Sun, the eight planets, Ceres, and the Moon, Phobos and Deimos. The other 17
 - **Burn-up:** `fireball`, eight `fragments/fragment_*` and `fragments/fragment_flame` (drawn over a fragment).
 - **Generic:** `glow_white` and `puff_white` are white so they can be tinted. Use them for flashes, sparks, dust, smoke and tyre smoke.
 - **Landing:** `dust_sheet`, `splash_spray` and `ripple_ring`.
+- **Lift-off:** `exhaust_trail` is a white smoke column (pivot at its foot): place it on the pad, stretch `scale.y` up to the vehicle's engines, widen it as it ages, and tint it (white on Earth, dusty on Mars). `dust_spray_side` is a flat sheet of dust blown along airless ground (pivot at its inner end under the engine), drawn spraying right; mirror it for the left. The billowing clouds use `puff_white`, tinted.
 - **Atmosphere halo:** `atmo_day` (haze over the sunlit half, brightening toward the limb, plus a soft glow just above the day-side limb) and `atmo_twilight` (a glow along the day/night terminator, strongest where it meets the limb). Both are white with the strength in alpha, 460 x 460 px with the pivot in the middle and the same 192 px disc radius as the bodies. For each body with an `atmosphere` entry, draw both at the body's position and scale, with a `CanvasItemMaterial` set to additive blending, `modulate` set to the tint and `modulate.a` set to `strength`. They are drawn with the Sun to the right: set their rotation to the direction of the Sun on screen. They do not turn with the body or its tilt, because seen from above the terminator is always a straight line through the centre.
 
 ### `scenery/`
 Layers for the side-view landing scenes: `sky/`, `background/`, `props/`, `buildings/` and `ground/`. Backgrounds, ground tiles and the runway repeat seamlessly every 800 units (1600 px). The Moon ground is a fixed 640-unit piece. Pivots are at the bottom left, on the horizon or ground line.
 
+For the lift-off scenes:
+- `sky/sky_earth_tall`, `sky/sky_mars_tall` and `sky/sky_stars_tall` are 698 units tall: the bottom 178 units match the normal sky and the rest goes on above it, darker on Earth and Mars, so the view can pan up.
+- `buildings/launch_tower` is the service tower without a vehicle (pivot the middle of its base). `props/swing_arm` is one arm, pivot on its hinge; stretch it with `scale.x` to reach the vehicle and turn it to -62 degrees to swing it away. `props/launch_pad` is the deck with the flame trench (pivot the middle of the deck top, where the engines stand). `props/lightning_mast` stands beside the pad.
+- The existing `buildings/launch_gantry_with_launch_stack` stays as a distant background piece.
+
+## Lift-off scenes
+
+`sprites/liftoff.json` holds the numbers behind the "Lift-off" board of the sample canvas: the lander leaving the Moon with no infrastructure, the launch stack leaving the pad on Earth, the Moon and Mars, and the lifting body standing on its tail on Earth. Positions are in the same 640 x 240 unit frame as the landing scenes, with the horizon at y 176.
+
+- **Timing:** a 6.5 second loop. The engines start at 0.6 s, the lander lifts off at 0.75 s and the gantry vehicles at 0.95 s, and each has left the top of the frame by 5.75 s.
+- **Motion:** the rise is `s = v0 * tau + acceleration * tau^2 / 2` after lift-off. The camera follows by moving everything on the ground down by `pan_factor * s`, so the vehicle still climbs out of the frame; stars and high clouds move less.
+- **Lander:** starts from the last frame of the lunar landing. Its legs fold (to 185 degrees, as stowed) from 1.0 to 1.8 s, the landing dust grows and fades under it, and its shadow fades as it rises.
+- **Gantry:** the arms swing away from 0.15 to 0.55 s, before ignition. Draw the vehicle behind the tower and arms, and the flames clipped at the deck top so they go down into the trench. The launch stack is drawn nose up at 0.46 of its drawing units, the lifting body at 0.5, both with their engine exits on the deck.
+- **Exhaust by world:** Earth has the atmosphere flame, two sets of white `puff_white` clouds billowing out of the trench and a white `exhaust_trail`. Mars has the atmosphere flame, smaller red-brown clouds and a faint dusty trail. The Moon has the vacuum flame, no clouds or trail, and two `dust_spray_side` sheets with grit particles that fall straight back.
+
 ## What is not here
 
-The motion itself. The canvas samples animate these pieces; in the game that motion has to be driven by code or an AnimationPlayer. Timings and distances for each animation are in the captions on the sample canvas.
+The motion itself. The canvas samples animate these pieces; in the game that motion has to be driven by code or an AnimationPlayer. Timings and distances for the lift-off scenes are in `liftoff.json`; for the other animations they are in the captions on the sample canvas.

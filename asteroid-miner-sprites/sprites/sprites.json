@@ -2109,15 +2109,15 @@
    "lifting_body_glow.png"
   ],
   "size": [
-   588,
-   354
+   690,
+   438
   ],
   "pivot": [
-   273.0,
-   177.0
+   345,
+   219
   ],
   "px_per_unit": 3,
-  "note": "Lifting body craft seen from above, nose right"
+  "note": "Lifting body / SSTO seen from above, nose right (new on 30 December 2026, matching the side view): double-delta wing, payload bay doors as line detail, one tail fin seen edge-on, two main engines. Engine nozzle exits at 50 units, i.e. 112 units aft of the pivot, 7.5 units either side of the centre line. Draw lifting_body_fin_shadow over it for the fin's shadow"
  },
  "ships/linear_truss": {
   "files": [
@@ -2267,5 +2267,155 @@
   "px_per_unit": 2,
   "disc_radius_px": 192,
   "note": "Twilight glow along the day/night terminator, strongest where the terminator meets the limb and sitting just on the night side. White, strength in alpha: draw additively over the body and atmo_day, tinted with modulate = atmosphere.twilight_tint, with its alpha set to atmosphere.strength. Same placement and rotation as atmo_day"
+ },
+ "ships/lifting_body_fin_shadow": {
+  "files": [
+   "lifting_body_fin_shadow.png"
+  ],
+  "size": [
+   690,
+   438
+  ],
+  "pivot": [
+   345,
+   219
+  ],
+  "px_per_unit": 3,
+  "note": "Shadow of the tail fin, shaped like the fin's side profile, falling to the ship's right (down in the image). Same size and pivot as lifting_body. Draw it over the hull with scale.y = -1 when the sun is on the ship's right, and set its opacity to the sideways part of the sun direction, |sun_dir.y| in the sprite's own space"
+ },
+ "scenery/buildings/launch_tower": {
+  "files": [
+   "launch_tower.png"
+  ],
+  "size": [
+   56,
+   328
+  ],
+  "pivot": [
+   28.0,
+   324
+  ],
+  "px_per_unit": 2,
+  "note": "Service tower for the lift-off scenes, without a vehicle. Pivot is the middle of its base on the pad deck. 134 units tall; the swing-arm hinges are on its right edge, 9 units right of the pivot"
+ },
+ "scenery/props/swing_arm": {
+  "files": [
+   "swing_arm.png"
+  ],
+  "size": [
+   86,
+   24
+  ],
+  "pivot": [
+   4,
+   10
+  ],
+  "px_per_unit": 2,
+  "note": "One swing arm, pivot on its hinge at the tower, 37 units long pointing right. Set scale.x = reach / 37. It swings away by turning to -62 degrees (upward) before ignition"
+ },
+ "scenery/props/launch_pad": {
+  "files": [
+   "launch_pad.png"
+  ],
+  "size": [
+   456,
+   28
+  ],
+  "pivot": [
+   228,
+   4
+  ],
+  "px_per_unit": 2,
+  "note": "Launch pad deck, 192 units wide, with the dark flame trench in the middle. Pivot is the middle of the deck top: stand the vehicle's engine exits here. Its feet reach the ground line 10 units below"
+ },
+ "scenery/props/lightning_mast": {
+  "files": [
+   "lightning_mast.png"
+  ],
+  "size": [
+   8,
+   300
+  ],
+  "pivot": [
+   4,
+   298
+  ],
+  "px_per_unit": 2,
+  "note": "Thin lightning mast, 148 units tall, pivot at its foot on the pad deck, 70 units right of the vehicle"
+ },
+ "scenery/sky/sky_earth_tall": {
+  "files": [
+   "sky_earth_tall.png"
+  ],
+  "size": [
+   640,
+   698
+  ],
+  "pivot": [
+   0.0,
+   698.0
+  ],
+  "px_per_unit": 1,
+  "note": "Sky for scenes that pan upward: 698 units tall, the bottom 178 units match the normal sky, darker above. Pivot bottom left on the horizon"
+ },
+ "scenery/sky/sky_mars_tall": {
+  "files": [
+   "sky_mars_tall.png"
+  ],
+  "size": [
+   640,
+   698
+  ],
+  "pivot": [
+   0.0,
+   698.0
+  ],
+  "px_per_unit": 1,
+  "note": "Sky for scenes that pan upward: 698 units tall, the bottom 178 units match the normal sky, darker above. Pivot bottom left on the horizon"
+ },
+ "scenery/sky/sky_stars_tall": {
+  "files": [
+   "sky_stars_tall.png"
+  ],
+  "size": [
+   1280,
+   1396
+  ],
+  "pivot": [
+   0.0,
+   1396.0
+  ],
+  "px_per_unit": 2,
+  "note": "Star sky 698 units tall for scenes that pan upward. Pivot bottom left on the horizon"
+ },
+ "effects/exhaust_trail": {
+  "files": [
+   "exhaust_trail.png"
+  ],
+  "size": [
+   80,
+   412
+  ],
+  "pivot": [
+   40.0,
+   408.0
+  ],
+  "px_per_unit": 2,
+  "note": "Smoke column left behind by a launch, white so it can be tinted, 24 units wide and 200 tall, fading toward the top. Pivot is the middle of its foot: place it on the pad and stretch scale.y so the top reaches the vehicle's engines; widen scale.x as it ages"
+ },
+ "effects/dust_spray_side": {
+  "files": [
+   "dust_spray_side.png"
+  ],
+  "size": [
+   450,
+   132
+  ],
+  "pivot": [
+   30,
+   108
+  ],
+  "px_per_unit": 3,
+  "note": "Flat sheet of dust blown along airless ground by an engine, spraying to the right, 130 units long. Pivot is its inner end on the ground under the engine; mirror with scale.x = -1 for the left side. Grows and falls back within about three seconds (see liftoff.json)"
  }
 }

@@ -145,7 +145,7 @@
       "mass_kg": 6.4169e+23,
       "radius_km": 3389.5,
       "default_orbit_altitude_km": 400.0,
-      "landing": { "atmosphere": "thin", "wings": true },
+      "landing": { "atmosphere": "thin", "wings": false },
       "atmosphere": {
         "surface_density_kg_m3": 0.016,
         "scale_height_km": 11.0,

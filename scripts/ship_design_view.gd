@@ -19,7 +19,7 @@ const DEFAULT_STAGES := [
 	{"engine": "hydrolox", "propellant": 10000.0, "thrust": 100.0, "durability": 0.5},
 ]
 const DEFAULT_PAYLOAD_KG := 3000.0
-const LANDING_AIDS := [["none", "No landing aid"], ["parachutes", "Parachutes"], ["wings", "Wings"]]   # (0.5.8) one choice per stage, with a mass
+const LANDING_AIDS := [["none", "No landing aid"], ["parachutes", "Parachutes"], ["wings", "Wings"], ["drogue", "Drogue chute"]]   # (0.5.8) one choice per stage, with a mass
 const AID_MASS_RANGE := Vector2(500.0, 500000.0)   # kg, the maximum combined landing mass a landing aid is designed for
 const AID_MASS_DEFAULT := 5000.0
 const DEFAULT_EXPECTED_CARGO := "electronics"   # (0.5.2) the lightest of the goods that are bought at the yard: every imported good fits the payload by volume
@@ -476,6 +476,8 @@ func _refresh() -> void:
 		return
 	var payload_kg := _value_of(payload_ctl)
 	_update_label(payload_ctl)
+	for body_ctls in stage_ctls:
+		_update_aid_bodies(body_ctls)
 	_update_aid_mass_ranges(payload_kg)
 	var stages: Array = []
 	for ctls in stage_ctls:
@@ -538,9 +540,11 @@ func _refresh() -> void:
 		var result: Dictionary = analysis["stages"][i]
 		var accel := float(result["accel_start_ms2"])
 		lines.append("")
+		# (0.5.10, Jon) The heat shield rides on the top stage: its mass is part of the dry mass shown there.
+		var shown_dry_kg := float(result["dry_kg"]) + (shield_mass_kg if i == stages.size() - 1 else 0.0)
 		lines.append("Stage %d: %s %s | dry mass %s %s | start mass %s %s" % [
 				i + 1, _num(UnitFormat.speed_kms(float(result["dv_ms"]) / 1000.0)), speed_unit,
-				_num(UnitFormat.mass_t(float(result["dry_kg"]) / 1000.0)), tons_unit,
+				_num(UnitFormat.mass_t(shown_dry_kg / 1000.0)), tons_unit,
 				_num(UnitFormat.mass_t(float(result["mass_start_kg"]) / 1000.0)), tons_unit])
 		lines.append("   start acceleration %s %s (%s g) | burn time %s s" % [
 				_num(UnitFormat.accel_ms2(accel)), UnitFormat.accel_unit(), _num(accel / ShipCalc.G0), _num(float(result["burn_time_s"]))])
@@ -676,30 +680,62 @@ func _aids_index(id: String) -> int:
 	return -1
 
 
-## (0.5.9, Jon) The slider for the maximum combined landing mass of a stage runs from the empty mass of the stage and everything above it (without payload) to the mass of the
-## same stack with full tanks and a full payload. The aids themselves are left out of these masses, which keeps the range from depending on its own slider.
+## (0.5.11, Jon) The slider for the maximum combined landing mass of a stage runs from the dry mass of the stack (the stage, everything above it and the heat shield, empty and without payload)
+## to the same stack with full tanks and a full payload, both including the landing aids. An aid is a fixed share k of the landing mass it is designed for, so the mass of the stack that
+## includes it is the mass without it divided by (1 - k): the range does not depend on the slider itself. The aids of the stages above count with the mass they have now.
 func _update_aid_mass_ranges(payload_kg: float) -> void:
-	var plain: Array = []
-	for ctls in stage_ctls:
+	var empty_above := shield_mass_kg
+	var full_above := shield_mass_kg + payload_kg
+	for i in range(stage_ctls.size() - 1, -1, -1):
+		var ctls: Dictionary = stage_ctls[i]
 		var picker: OptionButton = ctls["engine"]
-		plain.append({
+		var stage := {
 			"engine_id": engine_order[picker.selected],
 			"propellant_kg": maxf(_value_of(ctls["propellant"]), float(rules["min_stage_propellant_kg"])),
 			"thrust_kn": _value_of(ctls["thrust"]),
 			"durability": ShipCalc.durability_of(_value_of(ctls["durability"])),
-		})
-	var empty_above := shield_mass_kg
-	var full_above := shield_mass_kg + payload_kg
-	for i in range(plain.size() - 1, -1, -1):
-		var stage: Dictionary = plain[i]
+		}
 		var dry := ShipCalc.stage_dry_mass_kg(stage, engines[stage["engine_id"]], rules)
-		empty_above += dry
-		full_above += dry + float(stage["propellant_kg"])
-		var control: Dictionary = (stage_ctls[i] as Dictionary)["aid_mass"]
-		var low := maxf(empty_above, 1.0)
-		var high := maxf(full_above, low * 1.01)
+		var fraction := minf(_aid_fraction_of(ctls), 0.9)
+		var control: Dictionary = ctls["aid_mass"]
+		var low := maxf((empty_above + dry) / (1.0 - fraction), 1.0)
+		var high := maxf((full_above + dry + float(stage["propellant_kg"])) / (1.0 - fraction), low * 1.01)
 		control["range"] = Vector2(low, high)
 		_set_control(control, clampf(float(control["value"]), low, high))
+		var aid_kg := fraction * float(control["value"])
+		empty_above += dry + aid_kg
+		full_above += dry + aid_kg + float(stage["propellant_kg"])
+
+
+## (0.5.11, Jon) The mass of the aid as a share of the landing mass, for the aid and the body chosen on a stage (0 without an aid).
+func _aid_fraction_of(ctls: Dictionary) -> float:
+	var aid_id := _aid_of(ctls)
+	var picker: OptionButton = ctls["aid_body"]
+	if aid_id == "none" or picker.selected < 0 or picker.selected >= aid_body_ids.size():
+		return 0.0
+	var body_id := str(aid_body_ids[picker.selected])
+	var atmosphere: Variant = GameState.bodies[body_id].get("atmosphere", null)
+	var air := float((atmosphere as Dictionary).get("surface_density_kg_m3", 0.0)) if typeof(atmosphere) == TYPE_DICTIONARY else 0.0
+	return ShipCalc.landing_aid_fraction(aid_id, GameState.surface_gravity_ms2(body_id), air)
+
+
+## (0.5.11, Jon) Standard parachutes (and, since 0.5.12, wings) are offered only on bodies where they would weigh at most 25% of the landing mass: the other bodies are greyed out in the list while they
+## are chosen, and a body that is greyed out is replaced by the first one that is offered.
+func _update_aid_bodies(ctls: Dictionary) -> void:
+	var picker: OptionButton = ctls["aid_body"]
+	var aid_id := _aid_of(ctls)
+	var first_ok := -1
+	for i in aid_body_ids.size():
+		var body_id := str(aid_body_ids[i])
+		var atmosphere: Variant = GameState.bodies[body_id].get("atmosphere", null)
+		var air := float((atmosphere as Dictionary).get("surface_density_kg_m3", 0.0)) if typeof(atmosphere) == TYPE_DICTIONARY else 0.0
+		var too_heavy := aid_id in ["parachutes", "wings"] and ShipCalc.landing_aid_fraction(aid_id, GameState.surface_gravity_ms2(body_id), air) > ShipCalc.PARACHUTE_MAX_MASS_FRACTION
+		picker.set_item_disabled(i, too_heavy)
+		picker.set_item_text(i, ("%s (air too thin for %s)" % [str(GameState.bodies[body_id]["name"]), "parachutes" if aid_id == "parachutes" else "wings"]) if too_heavy else str(GameState.bodies[body_id]["name"]))
+		if not too_heavy and first_ok < 0:
+			first_ok = i
+	if picker.selected >= 0 and picker.is_item_disabled(picker.selected) and first_ok >= 0:
+		picker.selected = first_ok
 
 
 func _aid_of(ctls: Dictionary) -> String:

@@ -2660,9 +2660,9 @@ func _info_text() -> String:
 			lines.append(str(facility["name"]))
 			continue
 		var plant_unit := UnitFormat.mass_kg_unit()
-		lines.append("%s: %s %s of %s %s (+%s %s/day)" % [facility["name"], GameState.thousands(UnitFormat.mass_kg(float(facility["stock_kg"]))), plant_unit,
+		lines.append("%s: %s %s of %s %s (+%s %s/day, power %d%%)" % [facility["name"], GameState.thousands(UnitFormat.mass_kg(float(facility["stock_kg"]))), plant_unit,
 				GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), plant_unit,
-				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), plant_unit])
+				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), plant_unit, roundi(100.0 * GameState.power_share(facility))])
 	if plan.is_empty():
 		if not route_draft.is_empty():
 			lines.append("Plan: %s %s (route not calculated yet)" % ["new orbit around" if str(route_draft["target_id"]) == str(GameState.ship_body()) else "to", bodies[str(route_draft["target_id"])]["name"]])

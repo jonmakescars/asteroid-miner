@@ -1,0 +1,379 @@
+{
+ "about": "Lift-off scenes, as on the \"Lift-off\" board of the sample canvas. Side view in a 640 x 240 unit frame with the horizon at y 176 (y grows downward). Times in seconds from the start of the loop; distances in scene units.",
+ "loop_s": 6.5,
+ "ignition_s": 0.6,
+ "motion_formula": "rise s(t) = v0*tau + acceleration*tau^2/2 with tau = t - liftoff_s, until exit_s (0 before lift-off). The camera follows: everything on the ground moves down by pan = pan_factor * s. Far layers (stars, high clouds) move only (1 - far_parallax) * pan. At exit_s the vehicle has left the top of the frame.",
+ "flame_growth": {
+  "start_s": 0.6,
+  "note": "hidden before ignition, then scale.x along the plume grows from about 0.2 to 1.15 (lander) or 1.5 (launch stack and SSTO) within 0.2 to 0.3 s, on top of the usual sizing of the flame sprite to the engine bell; the stack has a large core flame and two smaller booster flames"
+ },
+ "lander": {
+  "world": "moon",
+  "sky": "sky_stars_tall",
+  "background": [
+   "moon_hills"
+  ],
+  "ground": "moon_ground",
+  "start": "the last frame of the lunar landing: legs out, engine off",
+  "placement": "lander nose up, drawn at 0.6 of its drawing units, engine exit at (320, 201.6)",
+  "motion": {
+   "liftoff_s": 0.75,
+   "exit_s": 5.75,
+   "rise_at_exit": 385,
+   "v0": 12,
+   "acceleration": 26.0,
+   "pan_factor": 0.4,
+   "far_parallax": 0.55
+  },
+  "flame": {
+   "sprite": "flame_vacuum",
+   "full_s": 0.82,
+   "length_scale": [
+    0.25,
+    1.15
+   ]
+  },
+  "legs_fold": {
+   "start_s": 1.0,
+   "end_s": 1.8,
+   "angle_deg": 185
+  },
+  "dust": {
+   "sprite": "dust_sheet",
+   "note": "the landing dust under the lander, mirrored to both sides",
+   "scale": [
+    [
+     0.6,
+     0.3
+    ],
+    [
+     1.0,
+     1.0
+    ],
+    [
+     1.85,
+     1.25
+    ],
+    [
+     2.95,
+     1.4
+    ]
+   ],
+   "opacity": [
+    [
+     0.6,
+     0.0
+    ],
+    [
+     0.75,
+     0.7
+    ],
+    [
+     1.0,
+     1.0
+    ],
+    [
+     1.65,
+     0.85
+    ],
+    [
+     2.95,
+     0.0
+    ]
+   ]
+  },
+  "shadow": {
+   "note": "dark ellipse on the ground, 38 x 4.5 units, centre (336, 212), opacity 0.62; it moves to x 372, shrinks to 20 units and fades out over 1.6 s after lift-off"
+  }
+ },
+ "gantry": {
+  "pad": {
+   "sprite": "launch_pad",
+   "x": 250,
+   "y": 168
+  },
+  "tower": {
+   "sprite": "launch_tower",
+   "x": 197,
+   "y": 168,
+   "top_y": 34
+  },
+  "lightning_mast": {
+   "sprite": "lightning_mast",
+   "x": 320,
+   "y": 168
+  },
+  "arms_retract": {
+   "start_s": 0.15,
+   "end_s": 0.55,
+   "angle_deg": -62
+  },
+  "draw_order": [
+   "sky",
+   "far layer (high clouds or stars)",
+   "background",
+   "buildings",
+   "ground",
+   "pad",
+   "lightning mast",
+   "trail",
+   "flames (clipped at the deck top)",
+   "vehicle",
+   "tower and arms (the vehicle passes behind them)",
+   "smoke puffs or dust spray"
+  ],
+  "puffs_note": "puff_white tinted, half to each side of the trench, starting 0.7 to 0.95 s, spreading sideways by spread * (0.35..1), rising by rise * (0..1), growing between the two radii until about 3 s, then drifting a little further and fading out by the end of the loop",
+  "trail_note": "exhaust_trail from the deck top up to the vehicle's engine exits, fading in over 0.3 s after lift-off and out by the end of the loop, widening between the two widths over the climb",
+  "vehicles": {
+   "launch_stack": {
+    "sprite": "ships/launch_stack",
+    "scale": 0.46,
+    "engine_exit": [
+     250,
+     168
+    ],
+    "motion": {
+     "liftoff_s": 0.95,
+     "exit_s": 5.75,
+     "rise_at_exit": 425,
+     "v0": 6,
+     "acceleration": 34.39,
+     "pan_factor": 0.45,
+     "far_parallax": 0.5
+    },
+    "arms": [
+     {
+      "hinge": [
+       206,
+       53
+      ],
+      "reach": 37
+     },
+     {
+      "hinge": [
+       206,
+       99
+      ],
+      "reach": 26
+     },
+     {
+      "hinge": [
+       206,
+       140
+      ],
+      "reach": 26
+     }
+    ]
+   },
+   "lifting_body": {
+    "sprite": "ships/lifting_body",
+    "scale": 0.5,
+    "engine_exit": [
+     250,
+     168
+    ],
+    "note": "stands on its tail, nose up, using the top-down sprite so its wings show; its fin shadow falls to the right of the fin",
+    "motion": {
+     "liftoff_s": 0.95,
+     "exit_s": 5.75,
+     "rise_at_exit": 425,
+     "v0": 6,
+     "acceleration": 34.39,
+     "pan_factor": 0.45,
+     "far_parallax": 0.5
+    },
+    "arms": [
+     {
+      "hinge": [
+       206,
+       90
+      ],
+      "reach": 35
+     },
+     {
+      "hinge": [
+       206,
+       73
+      ],
+      "reach": 36
+     }
+    ],
+    "worlds": [
+     "earth"
+    ]
+   }
+  },
+  "worlds": {
+   "earth": {
+    "sky": "sky_earth_tall",
+    "background": [
+     "green_hills"
+    ],
+    "ground": "grass",
+    "buildings": [
+     {
+      "sprite": "assembly_building",
+      "x": 400,
+      "scale": 0.75
+     },
+     {
+      "sprite": "control_tower",
+      "x": 40,
+      "scale": 0.75
+     }
+    ],
+    "high_clouds": "clouds.png at its normal place, plus a few more between 60 and 240 units above the horizon",
+    "flame": "flame_atmosphere",
+    "puffs": [
+     {
+      "count": 26,
+      "tint": "#EEF0F3",
+      "spread": 150,
+      "rise": 34,
+      "radius": [
+       6,
+       22
+      ]
+     },
+     {
+      "count": 12,
+      "tint": "#D9DDE3",
+      "spread": 90,
+      "rise": 20,
+      "radius": [
+       5,
+       16
+      ]
+     }
+    ],
+    "trail": {
+     "tint": "#FFFFFF",
+     "alpha": 1.0,
+     "width": [
+      12,
+      30
+     ]
+    }
+   },
+   "moon": {
+    "sky": "sky_stars_tall",
+    "background": [
+     "moon_hills"
+    ],
+    "ground": "moon_ground",
+    "buildings": [
+     {
+      "sprite": "habitat_domes",
+      "x": 380,
+      "scale": 0.75
+     }
+    ],
+    "flame": "flame_vacuum",
+    "puffs": [],
+    "trail": null,
+    "dust_spray": {
+     "sprite": "dust_spray_side",
+     "both_sides": true,
+     "start_s": 0.65,
+     "scale": [
+      [
+       0.65,
+       0.2,
+       0.5
+      ],
+      [
+       1.1,
+       1.0,
+       1.0
+      ],
+      [
+       2.15,
+       1.5,
+       0.75
+      ],
+      [
+       3.6,
+       1.8,
+       0.45
+      ]
+     ],
+     "opacity": [
+      [
+       0.65,
+       1.0
+      ],
+      [
+       1.95,
+       0.9
+      ],
+      [
+       3.6,
+       0.0
+      ]
+     ],
+     "grit": {
+      "count": 14,
+      "sprite": "glow_white",
+      "tint": "#B9BCC2",
+      "vx": [
+       60,
+       150
+      ],
+      "vy_up": [
+       25,
+       70
+      ],
+      "gravity": 90,
+      "life_s": 1.5
+     }
+    }
+   },
+   "mars": {
+    "sky": "sky_mars_tall",
+    "background": [
+     "mars_ridges"
+    ],
+    "ground": "mars_ground",
+    "buildings": [
+     {
+      "sprite": "industrial_facility",
+      "x": 380,
+      "scale": 0.75
+     }
+    ],
+    "flame": "flame_atmosphere",
+    "puffs": [
+     {
+      "count": 18,
+      "tint": "#C98A62",
+      "spread": 130,
+      "rise": 26,
+      "radius": [
+       5,
+       17
+      ]
+     },
+     {
+      "count": 10,
+      "tint": "#B8754E",
+      "spread": 80,
+      "rise": 14,
+      "radius": [
+       4,
+       12
+      ]
+     }
+    ],
+    "puff_opacity": 0.85,
+    "trail": {
+     "tint": "#D4A27C",
+     "alpha": 0.6,
+     "width": [
+      8,
+      22
+     ]
+    }
+   }
+  }
+ }
+}

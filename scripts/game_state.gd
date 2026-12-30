@@ -6,6 +6,7 @@ extends RefCounted
 
 const DATA_PATH := "res://data/bodies.json"
 const FACILITIES_PATH := "res://data/facilities.json"
+const RECIPES_PATH := "res://data/recipes.json"   # (0.5.10, E7)
 const SETTINGS_PATH := "res://data/settings.json"
 const RESOURCES_PATH := "res://data/resources.json"   # (0.5.1)
 const DEFAULT_DESIGN_PATH := "res://data/default_design.json"   # (0.4.36) the starting ship
@@ -33,6 +34,7 @@ static var data_loaded := false
 static var bodies: Dictionary = {}          # id -> body dictionary
 static var children: Dictionary = {}        # id -> array of child ids
 static var facility_types: Dictionary = {}  # id -> facility type dictionary
+static var recipes: Dictionary = {}  # (0.5.10) id -> recipe dictionary
 static var start_facilities: Array = []
 static var start_budget_eur := 0.0
 static var propellant_price_eur_per_kg := 0.0
@@ -142,6 +144,11 @@ static func load_data() -> bool:
 		if typeof(facility_data) == TYPE_DICTIONARY:
 			for type in facility_data["types"]:
 				facility_types[type["id"]] = type
+		recipes = {}
+		var recipe_data: Variant = JSON.parse_string(FileAccess.get_file_as_string(RECIPES_PATH))
+		if typeof(recipe_data) == TYPE_DICTIONARY:
+			for recipe: Dictionary in (recipe_data as Dictionary)["recipes"]:
+				recipes[str(recipe["id"])] = recipe
 		_load_resources()
 		var settings: Variant = JSON.parse_string(FileAccess.get_file_as_string(SETTINGS_PATH))
 		if typeof(settings) == TYPE_DICTIONARY:
@@ -1152,11 +1159,14 @@ static func landing_check(body_id: String, aid_list: Array, thrust_kn: float, ma
 	var strip := has_ground_facility(body_id)
 	var best := ShipCalc.landing_requirement("none", str(data.get("atmosphere", "none")), bool(data.get("wings", false)), strip)
 	# (0.5.9) The parachutes on board add drag area even where they are not designed for this body or this mass: they slow the descent and so lower the delta-v of a propulsive landing.
-	var chute_area := 0.0
+	# (0.5.12) a drogue chute counts the same way, with its own drag coefficient: the drag area (Cd x A) of all chutes on board is added.
+	var chute_cda := 0.0
 	for chute: Dictionary in aid_list:
 		if str(chute.get("aid", "")) == "parachutes":
-			chute_area += float(chute.get("mass_kg", 0.0)) / ShipCalc.LANDING_CHUTE_KG_M2
-	var dv := landing_dv_kms(body_id, landing_mass_kg, chute_area)
+			chute_cda += 1.5 * float(chute.get("mass_kg", 0.0)) / ShipCalc.LANDING_CHUTE_KG_M2
+		elif str(chute.get("aid", "")) == "drogue":
+			chute_cda += ShipCalc.DROGUE_CD * float(chute.get("mass_kg", 0.0)) / ShipCalc.DROGUE_KG_M2
+	var dv := landing_dv_kms(body_id, landing_mass_kg, chute_cda)
 	best["dv_kms"] = dv
 	var unused := 0
 	# (0.5.8) Every landing aid of the stages counts only for the body it was designed for and up to the combined landing mass it was designed for; the best one counts.
@@ -1208,18 +1218,18 @@ static func liftoff_dv_kms(body_id: String) -> float:
 	return 1.1 * sqrt(float(bodies[body_id]["gm_km3_s2"]) / radius)
 
 
-## (0.5.9) The delta-v (km/s) of a propulsive landing, for a ship of this mass (kg) with this much parachute area (m2). Without an atmosphere: the same as a lift-off.
+## (0.5.9) The delta-v (km/s) of a propulsive landing, for a ship of this mass (kg) with this much chute drag area (Cd x A, m2; 0.5.12). Without an atmosphere: the same as a lift-off.
 ## With an atmosphere the air brakes the ship first, to its terminal speed v = sqrt(2 m g / (rho cd A)) with cd 1.5 and the frontal area A of the ship (a sphere of average
 ## density, as for the heat shield) plus the parachutes; the landing then costs a deorbit burn of 0.1 km/s plus 1.1 times that speed. The heating of the entry is not counted yet.
-static func landing_dv_kms(body_id: String, mass_kg: float = 0.0, chute_area_m2: float = 0.0) -> float:
+static func landing_dv_kms(body_id: String, mass_kg: float = 0.0, chute_cda_m2: float = 0.0) -> float:
 	var atmosphere: Variant = bodies[body_id].get("atmosphere", null)
 	if typeof(atmosphere) != TYPE_DICTIONARY or mass_kg <= 0.0:
 		return liftoff_dv_kms(body_id)
 	var rho := float((atmosphere as Dictionary).get("surface_density_kg_m3", 0.0))
 	if rho <= 0.0:
 		return liftoff_dv_kms(body_id)
-	var area := AeroBraking.area_for_mass(mass_kg) + chute_area_m2
-	var terminal_ms := sqrt(2.0 * mass_kg * surface_gravity_ms2(body_id) / (rho * 1.5 * area))
+	var drag_area := 1.5 * AeroBraking.area_for_mass(mass_kg) + chute_cda_m2   # (0.5.12) Cd x A of the ship plus the chutes
+	var terminal_ms := sqrt(2.0 * mass_kg * surface_gravity_ms2(body_id) / (rho * drag_area))
 	return minf(0.1 + 1.1 * terminal_ms / 1000.0, liftoff_dv_kms(body_id))
 
 
@@ -2377,12 +2387,39 @@ static func _update_facilities() -> void:
 					float(facility["storage_capacity_kg"]))
 
 
-## Production per day (kg) of a facility right now (zero for facilities that do not produce).
+## (0.5.10) The recipe of a facility (an empty dictionary if it makes nothing). Facilities saved before 0.5.10 have no recipe field: a propellant plant makes propellant from water.
+static func recipe_of(facility: Dictionary) -> Dictionary:
+	var recipe_id := str(facility.get("recipe", "propellant_from_water" if facility["kind"] == "propellant_plant" else ""))
+	return (recipes[recipe_id] as Dictionary) if recipes.has(recipe_id) else {}
+
+
+## (0.5.10) Distance of a body from the Sun in AU: the mean distance of the planet or dwarf planet it belongs to (a moon counts as its planet).
+static func sun_distance_au(body_id: String) -> float:
+	var id := body_id
+	while id != "" and bodies.has(id) and bodies[id]["parent"] != null and str(bodies[id]["parent"]) != "sun":
+		id = str(bodies[id]["parent"])
+	if id == "" or not bodies.has(id) or bodies[id]["orbit_segments"].is_empty():
+		return 1.0
+	return float((bodies[id]["orbit_segments"] as Array)[0]["semi_major_axis_km"]) / 149597870.7
+
+
+## (0.5.10) The share (0 to 1) of its full power that a facility gets: the solar power of its array, falling with the square of the distance from the Sun, over the power its recipe needs.
+static func power_share(facility: Dictionary) -> float:
+	var recipe := recipe_of(facility)
+	if recipe.is_empty() or float(recipe.get("power_mw", 0.0)) <= 0.0:
+		return 1.0
+	var distance_au := maxf(sun_distance_au(str(facility["body"])), 0.05)
+	var supply_mw := float(facility.get("power_supply_mw_at_1au", recipe["power_mw"])) / (distance_au * distance_au)
+	return clampf(supply_mw / float(recipe["power_mw"]), 0.0, 1.0)
+
+
+## Production per day (kg) of a facility right now (zero for facilities that do not produce): the peak output of the recipe times the availability of the input on the body times the power share.
 static func facility_output_per_day(facility: Dictionary) -> float:
-	if facility["kind"] != "propellant_plant":
+	var recipe := recipe_of(facility)
+	if recipe.is_empty() or str(recipe.get("output", "")) != "propellant":
 		return 0.0
-	var resource: Dictionary = bodies[facility["body"]]["resources"].get(facility["resource"], {})
-	return float(facility["peak_output_kg_per_day"]) * float(resource.get("availability", 0.0)) * float(facility["conversion"])
+	var resource: Dictionary = bodies[facility["body"]]["resources"].get(str(recipe["input"]), {})
+	return float(recipe["peak_output_kg_per_day"]) * float(resource.get("availability", 0.0)) * float(recipe["conversion"]) * power_share(facility)
 
 
 ## The facilities at a body.

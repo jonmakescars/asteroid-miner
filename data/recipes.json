@@ -1,0 +1,15 @@
+{
+  "format_version": 1,
+  "notes": "(0.5.10, E7) Recipes: what a facility makes. input: the resource used (its availability on the body scales the output, as before); output: what comes out (only 'propellant' for now: it goes into the stock of the facility); conversion: kg of output per kg of input; peak_output_kg_per_day: the output at full power on a body where the input has availability 1.0; power_mw: the electric power needed for the full output. Placeholder values. The power share of a facility = power supplied / power_mw, at most 1; the supply is the facility's solar array: power_supply_mw_at_1au / (distance from the Sun in AU)^2.",
+  "recipes": [
+    {
+      "id": "propellant_from_water",
+      "name": "Water to propellant",
+      "input": "water",
+      "output": "propellant",
+      "conversion": 1.0,
+      "peak_output_kg_per_day": 1000.0,
+      "power_mw": 5.0
+    }
+  ]
+}

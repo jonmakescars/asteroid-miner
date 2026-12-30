@@ -8,8 +8,8 @@
       "kind": "propellant_plant",
       "on_ground": true,
       "resource": "water",
-      "conversion": 1.0,
-      "peak_output_kg_per_day": 1000.0,
+      "recipe": "propellant_from_water",
+      "power_supply_mw_at_1au": 5.0,
       "storage_capacity_kg": 500000.0,
       "start_stock_kg": 0.0,
       "kit": { "mass_kg": 3000.0, "cost_eur": 200000000.0 }
