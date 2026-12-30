@@ -19,6 +19,10 @@ const DEFAULT_STAGES := [
 	{"engine": "hydrolox", "propellant": 10000.0, "thrust": 100.0, "durability": 0.5},
 ]
 const DEFAULT_PAYLOAD_KG := 3000.0
+const LANDING_AIDS := [["none", "No landing aid"], ["parachutes", "Parachutes"], ["wings", "Wings"]]   # (0.5.8) one choice per stage, with a mass
+const AID_MASS_RANGE := Vector2(500.0, 500000.0)   # kg, the maximum combined landing mass a landing aid is designed for
+const AID_MASS_DEFAULT := 5000.0
+const DEFAULT_EXPECTED_CARGO := "electronics"   # (0.5.2) the lightest of the goods that are bought at the yard: every imported good fits the payload by volume
 
 # Rough values from memory, only as a yardstick until the mission planner (step 6) calculates them.
 const REFERENCE_DV := [
@@ -34,6 +38,10 @@ var last_price: Dictionary = {}  # (0.4.27) the price of the design now (ShipCal
 var engine_order: Array = []     # ids in file order
 var rules: Dictionary = {}
 var payload_ctl: Dictionary = {}
+var cargo_picker: OptionButton   # (0.5.2, Jon) the expected cargo: sets the cargo bay volume from the payload
+var cargo_ids: Array = []
+var start_cargo := DEFAULT_EXPECTED_CARGO
+var aid_body_ids: Array = []   # (0.5.8) the bodies a landing aid can be designed for (bodies with an atmosphere)
 var stage_ctls: Array = []       # per stage: {"engine": OptionButton, "propellant": ctl, "thrust": ctl, "durability": ctl}
 var ship_name := "Ship 1"
 var start_payload_kg := DEFAULT_PAYLOAD_KG
@@ -113,6 +121,7 @@ func _apply_saved_design() -> void:
 		return
 	start_payload_kg = clampf(float(saved.get("payload_kg", start_payload_kg)), PAYLOAD_RANGE.x, PAYLOAD_RANGE.y)
 	start_shield_cm = clampf(float(saved.get("shield_cm", start_shield_cm)), 0.0, SHIELD_RANGE.y)
+	start_cargo = str(saved.get("expected_cargo", DEFAULT_EXPECTED_CARGO))
 	var saved_stages: Variant = saved.get("stages", [])
 	if typeof(saved_stages) != TYPE_ARRAY or saved_stages.size() != start_stages.size():
 		return
@@ -125,7 +134,13 @@ func _apply_saved_design() -> void:
 			"propellant": clampf(float(stage["propellant_kg"]), PROPELLANT_RANGE.x, PROPELLANT_RANGE.y),
 			"thrust": clampf(float(stage["thrust_kn"]), THRUST_RANGE.x, THRUST_RANGE.y),
 			"durability": clampf(float(stage["durability"]), 0.0, 1.0),
+			"aid": str(stage.get("aid", "none")),
+			"aid_mass": clampf(float(stage.get("aid_landing_kg", AID_MASS_DEFAULT)), AID_MASS_RANGE.x, AID_MASS_RANGE.y),
+			"aid_body": str(stage.get("aid_body", "earth")),
 		}
+		# (0.5.8) A design of 0.5.5 to 0.5.7 has one ship-wide choice: it becomes the aid of the last stage, designed for Earth.
+		if i == start_stages.size() - 1 and not stage.has("aid") and str(saved.get("landing_aids", "none")) != "none":
+			start_stages[i]["aid"] = str(saved.get("landing_aids", "none"))
 
 
 func _build_ui() -> void:
@@ -175,9 +190,9 @@ func _build_ui() -> void:
 		yard_picker = OptionButton.new()
 		yard_picker.custom_minimum_size = Vector2(0, 40)
 		yard_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		yard_ids = GameState.shipyard_bodies()
-		for body_id: String in yard_ids:
-			yard_picker.add_item(str(GameState.bodies[body_id]["name"]))
+		yard_ids = GameState.shipyard_ids()
+		for yard_id: String in yard_ids:
+			yard_picker.add_item(GameState.yard_label(yard_id))   # (0.5.7) Earth (Surface), Earth (Orbit)
 		yard_picker.item_selected.connect(func(_index: int) -> void:
 			buy_message = ""
 			_refresh())
@@ -252,8 +267,27 @@ func _build_ui() -> void:
 		_refresh())
 	name_row.add_child(name_edit)
 	payload_ctl = _add_slider(box, "Payload", PAYLOAD_RANGE, true, start_payload_kg, "kg")
+	var cargo_label := Label.new()
+	cargo_label.text = "Expected cargo (an example: the cargo bay volume is the payload divided by its density)"
+	cargo_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	cargo_label.custom_minimum_size = Vector2(100, 0)
+	box.add_child(cargo_label)
+	cargo_picker = OptionButton.new()
+	cargo_picker.custom_minimum_size = Vector2(0, 40)
+	cargo_ids = GameState.resource_order.duplicate()
+	for id: String in cargo_ids:
+		cargo_picker.add_item("%s, %s kg/m3" % [str(GameState.resource_types[id]["name"]), GameState.thousands(float(GameState.resource_types[id]["density_kg_m3"]))])
+	cargo_picker.selected = maxi(cargo_ids.find(start_cargo), 0)
+	cargo_picker.item_selected.connect(func(_index: int) -> void: _refresh())
+	box.add_child(cargo_picker)
 	shield_ctl = _add_slider(box, "Heat shield thickness", SHIELD_RANGE, false, start_shield_cm, "cm")
 
+	GameState.load_data()
+	aid_body_ids = []
+	for body_id: String in GameState.bodies:
+		if str(GameState.bodies[body_id].get("type", "")) != "ship" and GameState.has_hard_surface(body_id) \
+				and str(GameState.landing_data(body_id).get("atmosphere", "none")) != "none":
+			aid_body_ids.append(body_id)
 	for i in start_stages.size():
 		var defaults: Dictionary = start_stages[i]
 		_add_heading(box, "Stage %d%s" % [i + 1, " (fires first)" if i == 0 else ""])
@@ -270,6 +304,34 @@ func _build_ui() -> void:
 			"thrust": _add_slider(box, "Thrust", THRUST_RANGE, true, float(defaults["thrust"]), "kN"),
 			"durability": _add_slider(box, "Hull acceleration limit", Vector2(ShipCalc.G_LIMIT_MIN, ShipCalc.G_LIMIT_MAX), false, ShipCalc.g_limit_of(float(defaults["durability"])), "g"),
 		})
+		# (0.5.8) The landing aid of this stage: its kind, the maximum combined landing mass it is designed for and the body it is designed for.
+		var entry: Dictionary = stage_ctls[stage_ctls.size() - 1]
+		var aid_picker := OptionButton.new()
+		aid_picker.custom_minimum_size = Vector2(0, 40)
+		for aid: Array in LANDING_AIDS:
+			aid_picker.add_item(str(aid[1]))
+		aid_picker.selected = maxi(_aids_index(str(defaults.get("aid", "none"))), 0)
+		aid_picker.item_selected.connect(func(_index: int) -> void: _refresh())
+		box.add_child(aid_picker)
+		entry["aid"] = aid_picker
+		entry["aid_mass"] = _add_slider(box, "Maximum combined landing mass", AID_MASS_RANGE, true, float(defaults.get("aid_mass", AID_MASS_DEFAULT)), "kg")
+		var body_label := Label.new()
+		body_label.text = "Designed for the body"
+		box.add_child(body_label)
+		var body_picker := OptionButton.new()
+		body_picker.custom_minimum_size = Vector2(0, 40)
+		for body_id: String in aid_body_ids:
+			body_picker.add_item(str(GameState.bodies[body_id]["name"]))
+		body_picker.selected = maxi(aid_body_ids.find(str(defaults.get("aid_body", "earth"))), 0)
+		body_picker.item_selected.connect(func(_index: int) -> void: _refresh())
+		box.add_child(body_picker)
+		entry["aid_body"] = body_picker
+		entry["aid_body_label"] = body_label
+		var aid_info := Label.new()
+		aid_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		aid_info.custom_minimum_size = Vector2(100, 0)
+		box.add_child(aid_info)
+		entry["aid_info"] = aid_info
 
 	_add_heading(box, "Result")
 	result_label = Label.new()
@@ -285,10 +347,14 @@ func _lock_controls() -> void:
 	if name_edit != null:
 		name_edit.editable = true   # (0.4.29) the name of a ship can always be changed
 	var controls: Array = [payload_ctl, shield_ctl]
+	if cargo_picker != null:
+		cargo_picker.disabled = true
 	for ctls in stage_ctls:
-		for key in ["propellant", "thrust", "durability"]:
+		for key in ["propellant", "thrust", "durability", "aid_mass"]:
 			controls.append(ctls[key])
 		(ctls["engine"] as OptionButton).disabled = true
+		(ctls["aid"] as OptionButton).disabled = true
+		(ctls["aid_body"] as OptionButton).disabled = true
 	for control: Dictionary in controls:
 		(control["edit"] as LineEdit).editable = false
 		(control["slider"] as HSlider).editable = false
@@ -410,16 +476,35 @@ func _refresh() -> void:
 		return
 	var payload_kg := _value_of(payload_ctl)
 	_update_label(payload_ctl)
+	_update_aid_mass_ranges(payload_kg)
 	var stages: Array = []
 	for ctls in stage_ctls:
-		for key in ["propellant", "thrust", "durability"]:
+		for key in ["propellant", "thrust", "durability", "aid_mass"]:
 			_update_label(ctls[key])
 		var picker: OptionButton = ctls["engine"]
+		# (0.5.8) the landing aid of the stage and its mass, from the landing mass and the body it is designed for
+		var aid_id := _aid_of(ctls)
+		var aid_body := str(aid_body_ids[(ctls["aid_body"] as OptionButton).selected]) if not aid_body_ids.is_empty() and (ctls["aid_body"] as OptionButton).selected >= 0 else ""
+		var aid_landing_kg := _value_of(ctls["aid_mass"])
+		var aid_mass := 0.0
+		var air := 0.0
+		if aid_id != "none" and aid_body != "":
+			var atmosphere: Variant = GameState.bodies[aid_body].get("atmosphere", null)
+			if typeof(atmosphere) == TYPE_DICTIONARY:
+				air = float((atmosphere as Dictionary).get("surface_density_kg_m3", 0.0))
+			aid_mass = ShipCalc.landing_aid_mass_kg(aid_id, aid_landing_kg, GameState.surface_gravity_ms2(aid_body), air)
+		_show_aid_controls(ctls, aid_id != "none")
+		(ctls["aid_info"] as Label).text = "" if aid_id == "none" else "%s for %s: %s %s, counted in the dry mass of the stage." % [
+				_aid_name_of(aid_id), str(GameState.bodies[aid_body]["name"]) if aid_body != "" else "no body", _num(UnitFormat.mass_kg(aid_mass)), UnitFormat.mass_kg_unit()]
 		stages.append({
 			"engine_id": engine_order[picker.selected],
 			"propellant_kg": maxf(_value_of(ctls["propellant"]), float(rules["min_stage_propellant_kg"])),
 			"thrust_kn": _value_of(ctls["thrust"]),
 			"durability": ShipCalc.durability_of(_value_of(ctls["durability"])),   # (0.3.69) the slider is the acceleration limit (g)
+			"aid": aid_id,
+			"aid_body": aid_body,
+			"aid_landing_kg": aid_landing_kg,
+			"aid_mass_kg": aid_mass,
 		})
 
 	_update_label(shield_ctl)
@@ -440,11 +525,12 @@ func _refresh() -> void:
 	lines.append("Delta-v with full payload (%s %s): %s %s" % [
 			_num(UnitFormat.mass_kg(payload_kg)), UnitFormat.mass_kg_unit(),
 			_num(UnitFormat.speed_kms(float(analysis["total_dv_ms"]) / 1000.0)), speed_unit])
+	lines.append("Cargo bay: %s m3 (the payload as %s)" % [String.num(payload_kg / _expected_density(), 1), _expected_name().to_lower()])
 	lines.append("Total mass at launch: %s %s" % [_num(UnitFormat.mass_t(float(analysis["total_mass_kg"]) / 1000.0)), tons_unit])
 	last_price = ShipCalc.price_of_ship(stages, engines, rules, shield_mass_kg, GameState.shield_cost_eur_per_kg, prices)
-	lines.append("Price of a new ship: %s EUR (engines %s, tanks %s, heat shield %s, launch to orbit %s; the propellant is bought separately)" % [
+	lines.append("Price of a new ship: %s EUR (engines %s, tanks %s, landing aids %s, heat shield %s, launch to orbit %s; the propellant is bought separately)" % [
 			GameState.thousands(float(last_price["total"])), GameState.thousands(float(last_price["engines"])), GameState.thousands(float(last_price["tanks"])),
-			GameState.thousands(float(last_price["shield"])), GameState.thousands(float(last_price["launch"]))])
+			GameState.thousands(float(last_price["aids"])), GameState.thousands(float(last_price["shield"])), GameState.thousands(float(last_price["launch"]))])
 	lines.append("Heat shield: %s %s over %s %s, takes %s MJ/m2 of heat (used for aerobraking at Earth and Mars)" % [
 			_num(UnitFormat.mass_t(shield_mass_kg / 1000.0)), tons_unit, _num(UnitFormat.area_m2(shield_area_m2)), UnitFormat.area_unit(),
 			_num(AeroBraking.shield_capacity_mj_m2(shield_cm))])
@@ -476,6 +562,21 @@ func _refresh() -> void:
 				GameState.bodies[body_id]["name"], _num(gravity / ShipCalc.G0), _num(twr),
 				"can lift off" if twr >= ShipCalc.LIFTOFF_MIN_TWR else "too little thrust",
 				_num(UnitFormat.to_display("kN", ShipCalc.liftoff_min_thrust_kn(liftoff_mass, gravity))), UnitFormat.display_unit("kN")])
+	lines.append("")
+	lines.append("Landing (thrust-to-weight of the first stage with full tanks; the landing aids of the stages count for the body and the landing mass they are designed for; the rules of the design document):")
+	var landing_mass := liftoff_mass
+	for stage_item: Dictionary in stages:
+		landing_mass -= float(stage_item["propellant_kg"])   # (the aids are checked with the tanks empty)
+	for body_id in GameState.bodies:
+		if str(GameState.bodies[body_id].get("type", "")) == "ship" or not GameState.has_hard_surface(body_id):
+			continue
+		var landing := GameState.landing_check(body_id, GameState.aids_of_stages(stages), liftoff_thrust, liftoff_mass, landing_mass)
+		var verdict := "can land" if bool(landing["can"]) else "too little thrust"
+		if bool(landing["free"]):
+			lines.append("   %s: %s, %s" % [GameState.bodies[body_id]["name"], verdict, str(landing["text"])])
+		else:
+			lines.append("   %s: %s, thrust-to-weight %s of %s needed, propulsive landing %s %s, %s" % [GameState.bodies[body_id]["name"], verdict, _num(float(landing["twr_ship"])), _num(float(landing["twr"])),
+					_num(UnitFormat.speed_kms(float(landing["dv_kms"]))), speed_unit, str(landing["text"])])
 	lines.append("")
 	lines.append("For comparison (approximate, from Earth orbit):")
 	for reference in REFERENCE_DV:
@@ -545,6 +646,8 @@ func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_
 	current_design = {
 		"name": ship_name.strip_edges() if ship_name.strip_edges() != "" else "Unnamed ship",
 		"payload_kg": payload_kg,
+		"expected_cargo": _expected_id(),
+		"hold_m3": payload_kg / _expected_density(),
 		"thrust_kn": float(stages[0]["thrust_kn"]) if not stages.is_empty() else 0.0,
 		"g_limit": _weakest_g_limit(stages),
 		"shield_cm": _value_of(shield_ctl),
@@ -559,9 +662,80 @@ func _save_design(stages: Array, payload_kg: float, analysis: Dictionary, empty_
 		"dry_empty_kg": dry_empty,
 		"empty_dv_ms": float(empty_analysis["total_dv_ms"]),
 		"price_eur": float(last_price.get("total", 0.0)),
+		"launch_eur": float(last_price.get("launch", 0.0)),   # (0.5.7) not paid at a shipyard on the ground
 	}
 	if file != null:
 		file.store_string(JSON.stringify(current_design, "\t"))
+
+
+## (0.5.5) The landing aids chosen in the list.
+func _aids_index(id: String) -> int:
+	for i in LANDING_AIDS.size():
+		if str((LANDING_AIDS[i] as Array)[0]) == id:
+			return i
+	return -1
+
+
+## (0.5.9, Jon) The slider for the maximum combined landing mass of a stage runs from the empty mass of the stage and everything above it (without payload) to the mass of the
+## same stack with full tanks and a full payload. The aids themselves are left out of these masses, which keeps the range from depending on its own slider.
+func _update_aid_mass_ranges(payload_kg: float) -> void:
+	var plain: Array = []
+	for ctls in stage_ctls:
+		var picker: OptionButton = ctls["engine"]
+		plain.append({
+			"engine_id": engine_order[picker.selected],
+			"propellant_kg": maxf(_value_of(ctls["propellant"]), float(rules["min_stage_propellant_kg"])),
+			"thrust_kn": _value_of(ctls["thrust"]),
+			"durability": ShipCalc.durability_of(_value_of(ctls["durability"])),
+		})
+	var empty_above := shield_mass_kg
+	var full_above := shield_mass_kg + payload_kg
+	for i in range(plain.size() - 1, -1, -1):
+		var stage: Dictionary = plain[i]
+		var dry := ShipCalc.stage_dry_mass_kg(stage, engines[stage["engine_id"]], rules)
+		empty_above += dry
+		full_above += dry + float(stage["propellant_kg"])
+		var control: Dictionary = (stage_ctls[i] as Dictionary)["aid_mass"]
+		var low := maxf(empty_above, 1.0)
+		var high := maxf(full_above, low * 1.01)
+		control["range"] = Vector2(low, high)
+		_set_control(control, clampf(float(control["value"]), low, high))
+
+
+func _aid_of(ctls: Dictionary) -> String:
+	var picker: OptionButton = ctls["aid"]
+	if picker.selected < 0 or picker.selected >= LANDING_AIDS.size():
+		return "none"
+	return str((LANDING_AIDS[picker.selected] as Array)[0])
+
+
+func _aid_name_of(id: String) -> String:
+	var index := _aids_index(id)
+	return str((LANDING_AIDS[index] as Array)[1]) if index >= 0 else "No landing aid"
+
+
+## The slider, the body list and their labels of a stage's landing aid are only shown when the stage has an aid.
+func _show_aid_controls(ctls: Dictionary, shown: bool) -> void:
+	(((ctls["aid_mass"] as Dictionary)["edit"] as LineEdit).get_parent() as Control).visible = shown
+	((ctls["aid_mass"] as Dictionary)["slider"] as HSlider).visible = shown
+	(ctls["aid_body"] as OptionButton).visible = shown
+	(ctls["aid_body_label"] as Label).visible = shown
+	(ctls["aid_info"] as Label).visible = shown
+
+
+## (0.5.2) The expected cargo chosen in the list: its id, its name and its density (kg/m3).
+func _expected_id() -> String:
+	if cargo_picker == null or cargo_picker.selected < 0 or cargo_picker.selected >= cargo_ids.size():
+		return DEFAULT_EXPECTED_CARGO
+	return str(cargo_ids[cargo_picker.selected])
+
+
+func _expected_name() -> String:
+	return str(GameState.resource_types.get(_expected_id(), {}).get("name", "cargo"))
+
+
+func _expected_density() -> float:
+	return maxf(float(GameState.resource_types.get(_expected_id(), {}).get("density_kg_m3", GameState.hold_reference_density_kg_m3)), 1.0)
 
 
 ## (0.4.30) Remembers the values of the controls as the values to which Cancel goes back: when the screen was opened, and after a Refit.
@@ -569,6 +743,7 @@ func _remember_start() -> void:
 	start_name = ship_name
 	start_payload_kg = _value_of(payload_ctl)
 	start_shield_cm = _value_of(shield_ctl)
+	start_cargo = _expected_id()
 	start_stages = []
 	for ctls in stage_ctls:
 		var picker: OptionButton = ctls["engine"]
@@ -577,6 +752,9 @@ func _remember_start() -> void:
 			"propellant": _value_of(ctls["propellant"]),
 			"thrust": _value_of(ctls["thrust"]),
 			"durability": ShipCalc.durability_of(_value_of(ctls["durability"])),
+			"aid": _aid_of(ctls),
+			"aid_mass": _value_of(ctls["aid_mass"]),
+			"aid_body": str(aid_body_ids[(ctls["aid_body"] as OptionButton).selected]) if not aid_body_ids.is_empty() and (ctls["aid_body"] as OptionButton).selected >= 0 else "earth",
 		})
 
 
@@ -595,6 +773,8 @@ func _on_cancel() -> void:
 		name_edit.text = start_name
 	_set_control(payload_ctl, start_payload_kg)
 	_set_control(shield_ctl, start_shield_cm)
+	if cargo_picker != null:
+		cargo_picker.selected = maxi(cargo_ids.find(start_cargo), 0)
 	for i in stage_ctls.size():
 		var ctls: Dictionary = stage_ctls[i]
 		var values: Dictionary = start_stages[i]
@@ -602,6 +782,9 @@ func _on_cancel() -> void:
 		_set_control(ctls["propellant"], float(values["propellant"]))
 		_set_control(ctls["thrust"], float(values["thrust"]))
 		_set_control(ctls["durability"], ShipCalc.g_limit_of(float(values["durability"])))
+		(ctls["aid"] as OptionButton).selected = maxi(_aids_index(str(values["aid"])), 0)
+		_set_control(ctls["aid_mass"], float(values["aid_mass"]))
+		(ctls["aid_body"] as OptionButton).selected = maxi(aid_body_ids.find(str(values["aid_body"])), 0)
 	buy_message = ""
 	if refit_label != null:
 		refit_label.text = ""
@@ -637,7 +820,7 @@ func _update_buy_row() -> void:
 		return
 	var yard := str(yard_ids[yard_picker.selected]) if yard_picker != null and yard_picker.selected >= 0 and yard_picker.selected < yard_ids.size() else ""
 	var problem := GameState.buy_ship_problem(yard)
-	var price := float(last_price.get("total", 0.0))
+	var price := GameState.ship_price_at_yard(yard, float(last_price.get("total", 0.0)), float(last_price.get("launch", 0.0)))   # (0.5.7)
 	buy_button.disabled = problem != ""
 	budget_label.text = "Budget: %s EUR" % GameState.thousands(GameState.budget_eur)
 	price_label.text = "Price of the ship: %s EUR" % GameState.thousands(price)

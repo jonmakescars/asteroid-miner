@@ -12,6 +12,7 @@ signal view_pressed
 const SCREENS := [
 	["Map", "res://main.tscn"],
 	["Construction", "res://construction.tscn"],
+	["Cargo", "res://cargo.tscn"],   # (0.5.2, Jon) with the other screen buttons; the goods belong to the selected ship
 	["Bodies", "res://body_index.tscn"],
 	["Settings", "res://settings.tscn"],
 	["Menu", "res://menu.tscn"],

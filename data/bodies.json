@@ -45,6 +45,7 @@
       "mass_kg": 5.9722e+24,
       "radius_km": 6371.0,
       "default_orbit_altitude_km": 400.0,
+      "landing": { "atmosphere": "thick", "wings": true },
       "atmosphere": {
         "surface_density_kg_m3": 1.217,
         "scale_height_km": 8.5,
@@ -88,11 +89,28 @@
       "mass_kg": 7.349e+22,
       "radius_km": 1737.4,
       "default_orbit_altitude_km": 100.0,
+      "landing": { "atmosphere": "none", "wings": false },
       "atmosphere": null,
       "resources": {
         "water": {
           "quantity_kg": -1,
           "availability": 0.15
+        },
+        "rock": {
+          "quantity_kg": -1,
+          "availability": 1.0
+        },
+        "metal_ore": {
+          "quantity_kg": -1,
+          "availability": 0.3
+        },
+        "carbon": {
+          "quantity_kg": -1,
+          "availability": 0.02
+        },
+        "volatiles": {
+          "quantity_kg": -1,
+          "availability": 0.05
         }
       },
       "home": false,
@@ -127,6 +145,7 @@
       "mass_kg": 6.4169e+23,
       "radius_km": 3389.5,
       "default_orbit_altitude_km": 400.0,
+      "landing": { "atmosphere": "thin", "wings": true },
       "atmosphere": {
         "surface_density_kg_m3": 0.016,
         "scale_height_km": 11.0,
@@ -134,6 +153,22 @@
       },
       "resources": {
         "water": {
+          "quantity_kg": -1,
+          "availability": 0.3
+        },
+        "rock": {
+          "quantity_kg": -1,
+          "availability": 1.0
+        },
+        "metal_ore": {
+          "quantity_kg": -1,
+          "availability": 0.4
+        },
+        "carbon": {
+          "quantity_kg": -1,
+          "availability": 0.1
+        },
+        "volatiles": {
           "quantity_kg": -1,
           "availability": 0.3
         }
@@ -170,8 +205,26 @@
       "mass_kg": 1.061834199841182e+16,
       "radius_km": 11.08,
       "default_orbit_altitude_km": 20.0,
+      "landing": { "atmosphere": "none", "wings": false },
       "atmosphere": null,
-      "resources": {},
+      "resources": {
+        "rock": {
+          "quantity_kg": -1,
+          "availability": 1.0
+        },
+        "metal_ore": {
+          "quantity_kg": -1,
+          "availability": 0.1
+        },
+        "carbon": {
+          "quantity_kg": -1,
+          "availability": 0.5
+        },
+        "volatiles": {
+          "quantity_kg": -1,
+          "availability": 0.1
+        }
+      },
       "home": false,
       "impact_thresholds": {
         "safe_speed_km_s": null,
@@ -204,8 +257,26 @@
       "mass_kg": 1441349654645431.0,
       "radius_km": 6.2,
       "default_orbit_altitude_km": 20.0,
+      "landing": { "atmosphere": "none", "wings": false },
       "atmosphere": null,
-      "resources": {},
+      "resources": {
+        "rock": {
+          "quantity_kg": -1,
+          "availability": 1.0
+        },
+        "metal_ore": {
+          "quantity_kg": -1,
+          "availability": 0.1
+        },
+        "carbon": {
+          "quantity_kg": -1,
+          "availability": 0.5
+        },
+        "volatiles": {
+          "quantity_kg": -1,
+          "availability": 0.1
+        }
+      },
       "home": false,
       "impact_thresholds": {
         "safe_speed_km_s": null,
@@ -238,11 +309,28 @@
       "mass_kg": 9.38392e+20,
       "radius_km": 469.7,
       "default_orbit_altitude_km": 100.0,
+      "landing": { "atmosphere": "none", "wings": false },
       "atmosphere": null,
       "resources": {
         "water": {
           "quantity_kg": -1,
           "availability": 0.4
+        },
+        "rock": {
+          "quantity_kg": -1,
+          "availability": 0.8
+        },
+        "metal_ore": {
+          "quantity_kg": -1,
+          "availability": 0.2
+        },
+        "carbon": {
+          "quantity_kg": -1,
+          "availability": 0.6
+        },
+        "volatiles": {
+          "quantity_kg": -1,
+          "availability": 0.5
         }
       },
       "home": false,

@@ -179,6 +179,8 @@ var event_dialog: EventDialog   # (0.4.2) the dialog for an event of a ship that
 var skip_button: Button
 var refuel_button: Button
 var deploy_button: Button
+var land_button: Button   # (0.5.6) Land from orbit / Lift off
+var lift_button: Button
 var buy_button: Button
 var shield_button: Button
 var aero_row: HFlowContainer
@@ -531,6 +533,8 @@ func _build_ui() -> void:
 		kit_buttons[id] = kit_button
 	shield_button = _add_button(ops_row, "Replace heat shield", func() -> void: GameState.message = GameState.replace_shield())
 	deploy_button = _add_button(ops_row, "Deploy", _on_deploy)
+	land_button = _add_button(ops_row, "Land", func() -> void: GameState.message = GameState.land())
+	lift_button = _add_button(ops_row, "Lift off", func() -> void: GameState.message = GameState.lift_off())
 	_add_button(ops_row, "Reset game", _on_reset)
 
 	warning_label = Label.new()
@@ -2159,9 +2163,10 @@ func _on_aero_auto() -> void:
 
 
 func _on_buy() -> void:
+	var price := GameState.propellant_price_here()   # (0.5.7) cheaper on the ground
 	var amount := GameState.buy_propellant()
 	message = "Bought %s %s of propellant for %s EUR." % [GameState.thousands(UnitFormat.mass_kg(amount)), UnitFormat.mass_kg_unit(),
-			GameState.thousands(amount * GameState.propellant_price_eur_per_kg)] if amount > 0.0 else "Nothing to buy."
+			GameState.thousands(amount * price)] if amount > 0.0 else "Nothing to buy."
 
 
 func _on_deploy() -> void:
@@ -2316,17 +2321,25 @@ func _update_ui() -> void:
 	var waiting_for_burn: bool = not plan.is_empty() and bool(plan["committed"]) and not bool(plan["departure_done"])
 	skip_button.visible = plan.is_empty() or not bool(plan["committed"]) or (waiting_for_burn and time_jd < _skip_target_jd() - 1.0e-9)
 	var ship_body := GameState.ship_body()
-	var plant: Dictionary = GameState.facility_of_kind(ship_body, "propellant_plant") if ship_body != "" else {}
+	var plant: Dictionary = GameState.plant_here() if ship_body != "" else {}
 	refuel_button.visible = not plant.is_empty()
 	refuel_button.disabled = float(plant.get("stock_kg", 0.0)) <= 0.0 \
 			or GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001
-	var at_yard := ship_body != "" and not GameState.facility_of_kind(ship_body, "shipyard").is_empty()
+	var at_yard := ship_body != "" and not GameState.facility_here("shipyard").is_empty()
 	buy_button.visible = at_yard
 	buy_button.disabled = GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001 or GameState.budget_eur <= 0.0
 	for type_id in kit_buttons:
 		kit_buttons[type_id].visible = at_yard
 		kit_buttons[type_id].disabled = GameState.kit_load_problem(type_id) != ""
 	deploy_button.visible = GameState.deployable_type() != ""
+	var landing_text := GameState.landing_problem()
+	land_button.visible = GameState.landed_on == "" and ship_body != "" and GameState.has_hard_surface(ship_body) and not GameState.ship_lost
+	land_button.disabled = landing_text != ""
+	land_button.tooltip_text = landing_text
+	var lift_text := GameState.lift_off_problem()
+	lift_button.visible = GameState.landed_on != ""
+	lift_button.disabled = lift_text != ""
+	lift_button.tooltip_text = lift_text
 	var frame_id := _frame_id()
 	planner_row.visible = GameState.planner_available(frame_id)
 	ops_row.visible = true
@@ -2624,14 +2637,25 @@ func _info_text() -> String:
 	if turn_shown > 0.001 and turn_shown < 0.999:   # (a test line: shown while the ship turns)
 		lines.append("Turning: %.0f%% of a half turn | rate %.1f deg/s, a half turn takes %.1f s" % [
 				100.0 * turn_shown, GameState.rotation_rate_deg_s(), GameState.half_turn_days() * 86400.0])
-	if not GameState.cargo.is_empty():
+	if not GameState.cargo.is_empty() or not GameState.cargo_stock.is_empty():
 		var names: PackedStringArray = []
 		for type_id in GameState.cargo:
 			names.append(str(GameState.facility_types[type_id]["name"]))
+		for resource_id: String in GameState.resource_order:
+			if GameState.stock_of(resource_id) > 0.0:
+				names.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(GameState.stock_of(resource_id))), UnitFormat.mass_kg_unit()])   # (0.5.1)
 		lines.append("Cargo (%s of %s %s): %s" % [GameState.thousands(UnitFormat.mass_kg(GameState.cargo_mass_kg())),
 				GameState.thousands(UnitFormat.mass_kg(GameState.ship_payload_kg)), UnitFormat.mass_kg_unit(), ", ".join(names)])
 	for id in GameState.facilities:
 		var facility: Dictionary = GameState.facilities[id]
+		if facility["kind"] == "depot":   # (0.5.3) a cargo depot: the goods in it
+			var stored: PackedStringArray = []
+			var depot_goods := GameState.facility_goods(facility)
+			for resource_id: String in GameState.resource_order:
+				if float(depot_goods.get(resource_id, 0.0)) > 0.0:
+					stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(depot_goods[resource_id]))), UnitFormat.mass_kg_unit()])
+			lines.append("%s: %s" % [str(facility["name"]), ", ".join(stored) if not stored.is_empty() else "empty"])
+			continue
 		if facility["kind"] != "propellant_plant":
 			lines.append(str(facility["name"]))
 			continue
@@ -2783,6 +2807,8 @@ func _draw_map() -> void:
 				_draw_new_course(new_id, _screen_of(new_id), cam_scale)
 		line_alpha = 1.0
 	var ship_km := GameState.ship_rel(cam_body, time_jd)
+	if GameState.landed_on != "":
+		ship_km = GameState.body_rel_to(cam_body, GameState.landed_on, time_jd)   # (0.5.6) a landed ship stands on its body
 	var p := _to_screen(ship_km - cam_offset, centre, cam_scale)
 	# The ship points the way it flies (on the screen).
 	# (measured along the one leg the ship is on, so that the direction does not jump where the leg changes)
@@ -2866,6 +2892,8 @@ func _too_big_fade(radius_px: float, half_extent: float) -> float:
 ## drawn, whatever the scene it belongs to shows, unless it is so small that it cannot be told from the body, or so
 ## much bigger than the screen that a line through its points would be wrong.
 func _draw_ship_orbit(half_extent: float) -> void:
+	if GameState.landed_on != "":
+		return   # (0.5.6) a landed ship has no orbit ring
 	var leg: Dictionary = legs[_leg_index_at(time_jd)]
 	var parent_id := str(leg["parent"])
 	var segment: Dictionary = leg["segment"]

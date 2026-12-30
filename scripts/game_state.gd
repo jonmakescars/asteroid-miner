@@ -7,6 +7,7 @@ extends RefCounted
 const DATA_PATH := "res://data/bodies.json"
 const FACILITIES_PATH := "res://data/facilities.json"
 const SETTINGS_PATH := "res://data/settings.json"
+const RESOURCES_PATH := "res://data/resources.json"   # (0.5.1)
 const DEFAULT_DESIGN_PATH := "res://data/default_design.json"   # (0.4.36) the starting ship
 const DESIGN_PATH := "user://ship_design.json"  # written by the ship design screen
 const NEW_DESIGN_PATH := "user://new_ship_design.json"  # (0.4.29) the design of the new ship (the ship design screen in the mode Build New Ship)
@@ -73,6 +74,11 @@ static var ship_lost := false   # true once the ship has been lost: the screen d
 static var lost_event: Dictionary = {}   # {text, burn}: set when the ship is lost; the screen shows it and clears it
 static var ship_name := "Ship"
 static var cargo: Array = []   # facility type ids of the kits the ship carries
+static var cargo_stock: Dictionary = {}   # (0.5.1) resource id -> kg of the goods the ship carries
+static var resource_types: Dictionary = {}   # (0.5.1) data/resources.json: id -> {name, storage_class, density_kg_m3, price_eur_per_kg}
+static var resource_order: Array = []
+static var storage_class_names: Dictionary = {}
+static var hold_reference_density_kg_m3 := 500.0
 
 # The ship's tanks: a delta-v tank. The design gives a capacity in kg of propellant and in km/s; the
 # two are linked by the rocket equation for an equivalent single stage (effective exhaust velocity and
@@ -95,6 +101,7 @@ static var ship_burned := false                         # true once the ship has
 static var ship_dv_source := "default value; design a ship on the ship design screen"
 static var entered_index := -1                          # (0.4.14) the ship that is the working copy while another one is selected (_enter_ship), else -1
 static var firing_event := false                        # (0.4.14) true while _fire_event brings a ship up to date (it makes the dialog itself)
+static var landed_on := ""                              # (0.5.6, E6) the id of the body the ship stands on, "" = not landed (the orbit leg it left stays in the legs, not flown)
 static var docked_with := -1                            # (0.4.12) the index of the ship this one has docked with (set on the ship that arrived), -1 = not docked
 static var ship_context_id := ""                        # the body whose space the ship is in (see update_ship_context); "" = not worked out yet
 
@@ -135,6 +142,7 @@ static func load_data() -> bool:
 		if typeof(facility_data) == TYPE_DICTIONARY:
 			for type in facility_data["types"]:
 				facility_types[type["id"]] = type
+		_load_resources()
 		var settings: Variant = JSON.parse_string(FileAccess.get_file_as_string(SETTINGS_PATH))
 		if typeof(settings) == TYPE_DICTIONARY:
 			start_budget_eur = float(settings["start_budget_eur"])
@@ -168,9 +176,11 @@ static func reset_mission() -> void:
 	target_orbits = {}
 	message = ""
 	cargo = []
+	cargo_stock = {}
 	legs = [_start_leg(_start_body(1))]   # (0.4.5) the start body of ship 1 is a setting (Settings > Starting conditions)
 	ship_burned = false
 	docked_with = -1
+	landed_on = ""   # (0.5.9, B-109) a reset puts the first ship back in orbit, not on the ground
 	ship_fuel_kg = ship_fuel_capacity_kg
 	shield_used_mj_m2 = 0.0
 	ship_health = 1.0
@@ -183,7 +193,7 @@ static func reset_mission() -> void:
 	earn("start", UserSettings.number("start_budget_billion_eur") * 1.0e9, "Starting budget")   # (0.4.5) a setting; start_budget_eur of settings.json is not used any more; (0.4.26) the first entry of the ledger
 	facilities = {}
 	for entry in start_facilities:
-		create_facility(str(entry["type"]), str(entry["body"]))
+		create_facility(str(entry["type"]), str(entry["body"]), entry.get("goods", {}))   # (0.5.3) a depot can start with goods
 	# (0.4.5) The starting ships (number and place are settings): ship 1 as set up above, the others copies of its design in a circular orbit round their start body.
 	active_ship = 0
 	ship_design = {}
@@ -258,6 +268,9 @@ static func import_state(saved: Dictionary) -> bool:
 	var facility_value: Variant = saved.get("facilities", null)
 	if facility_value is Dictionary:
 		facilities = facility_value
+		for entry in start_facilities:   # (0.5.3) a game saved before the cargo depots gets them (a starting facility that is missing is created)
+			if not facilities.has("%s_%s" % [str(entry["type"]), str(entry["body"])]):
+				create_facility(str(entry["type"]), str(entry["body"]), entry.get("goods", {}))
 	ships = restored
 	active_ship = clampi(int(saved.get("active_ship", 0)), 0, ships.size() - 1)
 	var ship_body_value: Variant = saved.get("ship_bodies", null)
@@ -310,6 +323,7 @@ static func _start_ship_state(first: Dictionary, body_id: String, number: int) -
 	second["ship_lost"] = false
 	second["lost_event"] = {}
 	second["cargo"] = []
+	second["cargo_stock"] = {}
 	second["ship_name"] = "%s %d" % [str(first["ship_name"]), number]
 	second["ship_fuel_kg"] = float(first["ship_fuel_capacity_kg"])
 	second["ship_burned"] = false
@@ -317,6 +331,7 @@ static func _start_ship_state(first: Dictionary, body_id: String, number: int) -
 	second["ship_health"] = 1.0
 	second["ship_context_id"] = ""
 	second["docked_with"] = -1
+	second["landed_on"] = ""
 	second["design"] = (first.get("design", {}) as Dictionary).duplicate(true)
 	return second
 
@@ -326,11 +341,11 @@ static func _start_ship_state(first: Dictionary, body_id: String, number: int) -
 static func _capture_ship() -> Dictionary:
 	return {
 		"legs": legs, "plan": plan, "saved_plan": saved_plan, "route_draft": route_draft, "target_orbits": target_orbits, "message": message,
-		"abort_pending_t": abort_pending_t, "ship_lost": ship_lost, "lost_event": lost_event, "ship_name": ship_name, "cargo": cargo,
+		"abort_pending_t": abort_pending_t, "ship_lost": ship_lost, "lost_event": lost_event, "ship_name": ship_name, "cargo": cargo, "cargo_stock": cargo_stock,
 		"ship_dv_kms": ship_dv_kms, "ship_payload_kg": ship_payload_kg, "ship_fuel_capacity_kg": ship_fuel_capacity_kg, "ship_ve_ms": ship_ve_ms,
 		"ship_thrust_kn": ship_thrust_kn, "ship_dry_kg": ship_dry_kg, "ship_shield_cm": ship_shield_cm, "ship_shield_area_m2": ship_shield_area_m2,
 		"shield_used_mj_m2": shield_used_mj_m2, "ship_g_limit": ship_g_limit, "ship_health": ship_health, "ship_fuel_kg": ship_fuel_kg,
-		"ship_burned": ship_burned, "ship_dv_source": ship_dv_source, "ship_context_id": ship_context_id, "docked_with": docked_with, "design": ship_design,
+		"ship_burned": ship_burned, "ship_dv_source": ship_dv_source, "ship_context_id": ship_context_id, "docked_with": docked_with, "design": ship_design, "landed_on": landed_on,
 	}
 
 
@@ -346,6 +361,7 @@ static func _restore_ship(state: Dictionary) -> void:
 	lost_event = state["lost_event"]
 	ship_name = str(state["ship_name"])
 	cargo = state["cargo"]
+	cargo_stock = state.get("cargo_stock", {})   # (0.5.1) a game saved earlier has none
 	ship_dv_kms = float(state["ship_dv_kms"])
 	ship_payload_kg = float(state["ship_payload_kg"])
 	ship_fuel_capacity_kg = float(state["ship_fuel_capacity_kg"])
@@ -362,6 +378,7 @@ static func _restore_ship(state: Dictionary) -> void:
 	ship_dv_source = str(state["ship_dv_source"])
 	ship_context_id = str(state["ship_context_id"])
 	docked_with = int(state.get("docked_with", -1))
+	landed_on = str(state.get("landed_on", ""))   # (0.5.6) a game saved earlier has none
 	ship_design = state.get("design", {})
 
 
@@ -445,7 +462,7 @@ static func refresh_ship_targets() -> void:
 				elliptical_ok = float(segment["semi_major_axis_km"]) * (1.0 + float(segment["eccentricity"])) - SHIP_OFFSET_KM >= min_peri + 10.0
 		# (0.4.22) A ship that is docked with the selected ship (directly or through other ships) is no target any more.
 		var in_group := i != active_ship and docked_group(active_ship).has(i)
-		var eligible := i != active_ship and not in_group and not bool(state["ship_lost"]) and str(leg["kind"]) == "orbit" and is_last and finished \
+		var eligible := i != active_ship and not in_group and not bool(state["ship_lost"]) and str(state.get("landed_on", "")) == "" and str(leg["kind"]) == "orbit" and is_last and finished \
 				and bodies.has(str(leg["parent"])) and str(leg["parent"]) != "sun" and (gap_km < 2.0 * SHIP_OFFSET_KM or elliptical_ok)
 		if i != active_ship and not eligible:
 			TransferSolver._log("ship target %d (%s) not offered: lost %s, leg %s, last leg %s, plan finished %s, apsis gap %.3f km" % [
@@ -789,7 +806,11 @@ static func other_ship_markers(frame_id: String, jd: float) -> Array:
 			continue
 		var ship_legs: Array = state["legs"]
 		var leg: Dictionary = ship_legs[_leg_index_in(ship_legs, jd)]
-		out.append({"name": str(state["ship_name"]), "pos": leg_rel_with_offsets(leg, frame_id, jd), "index": i, "context": str(leg["parent"])})
+		var marker_pos := leg_rel_with_offsets(leg, frame_id, jd)
+		var landed := str(state.get("landed_on", ""))
+		if landed != "":
+			marker_pos = body_rel_to(frame_id, landed, jd)   # (0.5.6) a landed ship stands on its body
+		out.append({"name": str(state["ship_name"]), "pos": marker_pos, "index": i, "context": str(leg["parent"])})
 	return out
 
 
@@ -1047,6 +1068,23 @@ static func _after_design_change(keep_fuel: bool = false) -> void:
 	while not cargo.is_empty() and cargo_mass_kg() > ship_payload_kg:
 		var type_id: String = cargo.pop_back()
 		earn("kits", float(facility_types[type_id]["kit"]["cost_eur"]), "%s kit returned (the payload became smaller)" % str(facility_types[type_id]["name"]))
+	# (0.5.1) goods that no longer fit (the mass, or the volume of a smaller hold) are taken off and refunded at the Earth price, when they have one
+	for resource_id: String in resource_order:
+		var over_kg := maxf(cargo_mass_kg() - ship_payload_kg, 0.0)
+		if over_kg <= 0.0 and cargo_volume_m3() <= hold_volume_m3() + 1.0e-6:
+			break
+		var have := float(cargo_stock.get(resource_id, 0.0))
+		if have <= 0.0:
+			continue
+		var density := float(resource_types[resource_id]["density_kg_m3"])
+		var over_volume := maxf(cargo_volume_m3() - hold_volume_m3(), 0.0)
+		var take := minf(have, maxf(over_kg, over_volume * density))
+		cargo_stock[resource_id] = have - take
+		if float(cargo_stock[resource_id]) <= 0.0001:
+			cargo_stock.erase(resource_id)
+		var price: Variant = resource_types[resource_id].get("price_eur_per_kg")
+		if price != null:
+			earn("goods", take * float(price), "%s returned (the payload became smaller)" % str(resource_types[resource_id]["name"]))
 
 
 ## (0.4.30) Refit: the design the ship design screen shows (new_design) and the name become the design and the name of the selected ship. Where the design
@@ -1091,6 +1129,193 @@ static func _g_limit_of_stages(stages: Variant) -> float:
 ## True for a body with a surface to lift off from (everything but the Sun).
 static func has_hard_surface(body_id: String) -> bool:
 	return bodies.has(body_id) and str(bodies[body_id]["type"]) != "star"
+
+
+## (0.5.5, E6) The landing data of a body from bodies.json: {"atmosphere": "thick" | "thin" | "none", "wings": bool}.
+static func landing_data(body_id: String) -> Dictionary:
+	var data: Variant = bodies[body_id].get("landing", null)
+	return data if typeof(data) == TYPE_DICTIONARY else {"atmosphere": "none", "wings": false}
+
+
+## True when a facility stands on the ground of the body (not an orbital shipyard): a landing strip for winged ships.
+static func has_ground_facility(body_id: String) -> bool:
+	for facility in facilities_at(body_id):
+		if bool(facility.get("on_ground", str(facility["kind"]) != "shipyard")):
+			return true
+	return false
+
+
+## (0.5.5, E6) Whether a ship with the landing aids `aids`, a first stage thrust (kN) and a mass (kg) can land on a body, by the landing rules:
+## {"can", "free" (no fuel needed), "twr" (the ship's), "needed" (thrust-to-weight needed), "rule", "text"}.
+static func landing_check(body_id: String, aid_list: Array, thrust_kn: float, mass_kg: float, landing_mass_kg: float) -> Dictionary:
+	var data := landing_data(body_id)
+	var strip := has_ground_facility(body_id)
+	var best := ShipCalc.landing_requirement("none", str(data.get("atmosphere", "none")), bool(data.get("wings", false)), strip)
+	# (0.5.9) The parachutes on board add drag area even where they are not designed for this body or this mass: they slow the descent and so lower the delta-v of a propulsive landing.
+	var chute_area := 0.0
+	for chute: Dictionary in aid_list:
+		if str(chute.get("aid", "")) == "parachutes":
+			chute_area += float(chute.get("mass_kg", 0.0)) / ShipCalc.LANDING_CHUTE_KG_M2
+	var dv := landing_dv_kms(body_id, landing_mass_kg, chute_area)
+	best["dv_kms"] = dv
+	var unused := 0
+	# (0.5.8) Every landing aid of the stages counts only for the body it was designed for and up to the combined landing mass it was designed for; the best one counts.
+	for entry: Dictionary in aid_list:
+		var for_body := str(entry.get("body", ""))
+		var fits := (for_body == "" or for_body == body_id) and landing_mass_kg <= float(entry.get("max_kg", INF)) * 1.0001
+		if not fits:
+			unused += 1
+			continue
+		var candidate := ShipCalc.landing_requirement(str(entry["aid"]), str(data.get("atmosphere", "none")), bool(data.get("wings", false)), strip)
+		candidate["dv_kms"] = 0.0 if bool(candidate["free"]) else dv
+		var candidate_score := -1.0 if bool(candidate["free"]) else float(candidate["twr"])
+		var best_score := -1.0 if bool(best["free"]) else float(best["twr"])
+		if candidate_score < best_score:
+			best = candidate
+	if bool(best["free"]):
+		best["dv_kms"] = 0.0
+	if unused > 0 and not bool(best["free"]):
+		best["text"] = str(best["text"]) + "; a landing aid does not count here (designed for another body or a lighter landing mass)"
+	var twr := ShipCalc.liftoff_twr(thrust_kn, mass_kg, surface_gravity_ms2(body_id))
+	best["twr_ship"] = twr
+	best["can"] = bool(best["free"]) or twr >= float(best["twr"])
+	return best
+
+
+## (0.5.8) The landing aids of a list of stages (the stages of a design): [{aid, body, max_kg}] for every stage that has one.
+static func aids_of_stages(stages: Variant) -> Array:
+	var result: Array = []
+	if typeof(stages) != TYPE_ARRAY:
+		return result
+	for stage: Variant in stages:
+		if typeof(stage) == TYPE_DICTIONARY and str((stage as Dictionary).get("aid", "none")) not in ["none", ""]:
+			result.append({"aid": str(stage["aid"]), "body": str(stage.get("aid_body", "")), "max_kg": float(stage.get("aid_landing_kg", INF)), "mass_kg": float(stage.get("aid_mass_kg", 0.0))})
+	return result
+
+
+## (0.5.8) The landing aids of a ship design. A design saved before 0.5.8 has one ship-wide choice ("landing_aids"): it counts for every body and every mass.
+static func aids_of_design(design: Dictionary) -> Array:
+	var result := aids_of_stages(design.get("stages", []))
+	var legacy := str(design.get("landing_aids", "none"))
+	if result.is_empty() and legacy not in ["none", ""]:
+		result.append({"aid": legacy, "body": "", "max_kg": INF})
+	return result
+
+
+## (0.5.6, E6) The delta-v (km/s) of a lift-off: the circular orbital speed at the surface plus 10% for gravity losses (placeholder; the air is ignored).
+static func liftoff_dv_kms(body_id: String) -> float:
+	var radius := float(bodies[body_id]["radius_km"])
+	return 1.1 * sqrt(float(bodies[body_id]["gm_km3_s2"]) / radius)
+
+
+## (0.5.9) The delta-v (km/s) of a propulsive landing, for a ship of this mass (kg) with this much parachute area (m2). Without an atmosphere: the same as a lift-off.
+## With an atmosphere the air brakes the ship first, to its terminal speed v = sqrt(2 m g / (rho cd A)) with cd 1.5 and the frontal area A of the ship (a sphere of average
+## density, as for the heat shield) plus the parachutes; the landing then costs a deorbit burn of 0.1 km/s plus 1.1 times that speed. The heating of the entry is not counted yet.
+static func landing_dv_kms(body_id: String, mass_kg: float = 0.0, chute_area_m2: float = 0.0) -> float:
+	var atmosphere: Variant = bodies[body_id].get("atmosphere", null)
+	if typeof(atmosphere) != TYPE_DICTIONARY or mass_kg <= 0.0:
+		return liftoff_dv_kms(body_id)
+	var rho := float((atmosphere as Dictionary).get("surface_density_kg_m3", 0.0))
+	if rho <= 0.0:
+		return liftoff_dv_kms(body_id)
+	var area := AeroBraking.area_for_mass(mass_kg) + chute_area_m2
+	var terminal_ms := sqrt(2.0 * mass_kg * surface_gravity_ms2(body_id) / (rho * 1.5 * area))
+	return minf(0.1 + 1.1 * terminal_ms / 1000.0, liftoff_dv_kms(body_id))
+
+
+## The mass of the ship as it is (dry mass with cargo and the propellant in the tanks), kg.
+static func ship_total_mass_kg() -> float:
+	return dry_mass_kg() + ship_fuel_kg
+
+
+## (0.5.6) "" when the selected ship can land on the body it orbits, else the reason. Rules: a body with a surface, a ship alone in a near-circular orbit
+## round it without a running plan, and the landing rules of the ship design (landing aids, thrust-to-weight, delta-v for a propulsive landing).
+static func landing_problem() -> String:
+	if ship_lost:
+		return "The ship is lost."
+	if landed_on != "":
+		return "The ship has landed already."
+	var body_id := ship_body()
+	if body_id == "" or not has_hard_surface(body_id):
+		return "A ship can land only from an orbit round a body with a surface."
+	if not running_plan().is_empty():
+		return "Finish or abort the mission first."
+	if not docked_direct(_cur_index()).is_empty():
+		return "Undock first: a docked ship does not land."
+	var segment: Dictionary = (legs[leg_index_at(time_jd)])["segment"]
+	if Kepler.is_hyperbolic(segment) or float(segment["eccentricity"]) > 0.05:
+		return "Land from a near-circular orbit."
+	var check := landing_check(body_id, aids_of_design(ship_design), ship_thrust_kn, ship_total_mass_kg(), ship_total_mass_kg())
+	if bool(check["free"]):
+		return ""
+	if not bool(check["can"]):
+		return "Too little thrust to land on %s: thrust-to-weight %s, %s needed." % [str(bodies[body_id]["name"]), String.num(float(check["twr_ship"]), 2), String.num(float(check["twr"]), 2)]
+	if dv_left_kms() < float(check["dv_kms"]):
+		return "Not enough delta-v to land on %s: %s km/s needed, %s km/s left." % [str(bodies[body_id]["name"]), String.num(float(check["dv_kms"]), 2), String.num(dv_left_kms(), 2)]
+	return ""
+
+
+## Burns the propellant for a delta-v (km/s) from the tanks.
+static func _burn_dv_now(dv_kms: float) -> void:
+	var final_mass := ship_total_mass_kg() / exp(dv_kms * 1000.0 / ship_ve_ms)
+	ship_fuel_kg = maxf(final_mass - dry_mass_kg(), 0.0)
+	ship_burned = true
+
+
+## (0.5.6) Lands the selected ship. Parachutes (or wings on a strip) land it without propellant. Returns a message.
+static func land() -> String:
+	var problem := landing_problem()
+	if problem != "":
+		return problem
+	var body_id := ship_body()
+	var check := landing_check(body_id, aids_of_design(ship_design), ship_thrust_kn, ship_total_mass_kg(), ship_total_mass_kg())
+	var text := "%s landed on %s" % [ship_name, str(bodies[body_id]["name"])]
+	if bool(check["free"]):
+		text += " without propellant (%s)." % str(check["text"])
+	else:
+		var dv := float(check["dv_kms"])
+		_burn_dv_now(dv)
+		text += " with a propulsive landing: %s km/s of delta-v used." % String.num(dv, 2)
+	landed_on = body_id
+	warp_index = 0
+	return text
+
+
+## (0.5.6) "" when the landed ship can lift off, else the reason: thrust-to-weight of 1.5 and the delta-v of the lift-off.
+static func lift_off_problem() -> String:
+	if landed_on == "":
+		return "The ship has not landed."
+	if ship_lost:
+		return "The ship is lost."
+	var twr := ShipCalc.liftoff_twr(ship_thrust_kn, ship_total_mass_kg(), surface_gravity_ms2(landed_on))
+	if twr < ShipCalc.LIFTOFF_MIN_TWR:
+		return "Too little thrust to lift off from %s: thrust-to-weight %s, %s needed." % [str(bodies[landed_on]["name"]), String.num(twr, 2), String.num(ShipCalc.LIFTOFF_MIN_TWR, 2)]
+	if dv_left_kms() < liftoff_dv_kms(landed_on):
+		return "Not enough delta-v to lift off from %s: %s km/s needed, %s km/s left." % [str(bodies[landed_on]["name"]), String.num(liftoff_dv_kms(landed_on), 2), String.num(dv_left_kms(), 2)]
+	return ""
+
+
+## (0.5.6) Lifts the landed ship into the circular orbit at the default orbit altitude of the body (always a propulsive burn). Returns a message.
+static func lift_off() -> String:
+	var problem := lift_off_problem()
+	if problem != "":
+		return problem
+	var body_id := landed_on
+	var dv := liftoff_dv_kms(body_id)
+	_burn_dv_now(dv)
+	legs.append(_orbit_leg_now(body_id))
+	landed_on = ""
+	plan = {}
+	warp_index = 0
+	return "%s lifted off from %s into orbit: %s km/s of delta-v used." % [ship_name, str(bodies[body_id]["name"]), String.num(dv, 2)]
+
+
+## A circular orbit leg round a body at its default orbit altitude, starting now.
+static func _orbit_leg_now(body_id: String) -> Dictionary:
+	var body: Dictionary = bodies[body_id]
+	var radius := float(body["radius_km"]) + float(body["default_orbit_altitude_km"])
+	var segment := TransferPlanner.circular_segment(radius, float(body["gm_km3_s2"]), time_jd, 0.0)
+	return {"parent": body_id, "segment": segment, "t_start": time_jd, "label": "Orbit around %s" % str(body["name"]), "kind": "orbit"}
 
 
 ## Gravity at the surface of a body (m/s2).
@@ -1252,7 +1477,8 @@ static func _tick_ship() -> void:
 	if abort_pending_t > 0.0 and time_jd >= abort_pending_t:
 		_finish_abort()
 	update_ship_context(time_jd)
-	_decay_orbit()
+	if landed_on == "":
+		_decay_orbit()   # (0.5.6) a landed ship is not in the atmosphere or on its orbit
 	var running := running_plan()
 	if not running.is_empty() and running["committed"]:
 		_burn_fuel_gradually(running)
@@ -1345,6 +1571,8 @@ static func _launch_follow_up(a_plan: Dictionary, t_zero: float) -> void:
 static func orbit_status_text() -> String:
 	if ship_lost:
 		return "Ship lost."
+	if landed_on != "":
+		return "Landed on %s." % str(bodies[landed_on]["name"])
 	var leg: Dictionary = legs[leg_index_at(time_jd)]
 	if leg["kind"] == "transfer":
 		# On the way, but inside the local view of another body (leaving or approaching it): the altitude and the speed
@@ -2075,7 +2303,7 @@ static func date_text(jd: float) -> String:
 # Every movement of money is an entry of the ledger: {"t" (jd), "category", "amount" (EUR; + income, - spending), "text"}. The budget changes only through
 # spend() and earn(). The list keeps the last LEDGER_MAX entries; ledger_totals (category -> sum) counts all of them.
 const LEDGER_MAX := 400
-const LEDGER_CATEGORIES := {"start": "Starting budget", "propellant": "Propellant", "launches": "Launches", "ships": "Ships", "shields": "Heat shields", "kits": "Equipment kits"}
+const LEDGER_CATEGORIES := {"start": "Starting budget", "propellant": "Propellant", "launches": "Launches", "ships": "Ships", "goods": "Goods", "shields": "Heat shields", "kits": "Equipment kits"}
 static var ledger: Array = []
 static var ledger_totals: Dictionary = {}
 
@@ -2122,13 +2350,14 @@ static func thousands(value: float) -> String:
 # ---------------------------------------------------------------- facilities
 
 ## Creates a facility of a type at a body (at game start, or when a kit is deployed).
-static func create_facility(type_id: String, body_id: String) -> Dictionary:
+static func create_facility(type_id: String, body_id: String, start_goods: Dictionary = {}) -> Dictionary:
 	var state: Dictionary = (facility_types[type_id] as Dictionary).duplicate(true)
 	state["type"] = type_id
 	state["id"] = "%s_%s" % [type_id, body_id]
 	state["body"] = body_id
 	state["name"] = "%s on %s" % [state["name"], bodies[body_id]["name"]]
 	state["stock_kg"] = float(state.get("start_stock_kg", 0.0))
+	state["goods"] = start_goods.duplicate()   # (0.5.3) the goods stored at the facility {resource id: kg}
 	state["last_jd"] = time_jd
 	facilities[state["id"]] = state
 	return state
@@ -2165,12 +2394,297 @@ static func facilities_at(body_id: String) -> Array:
 	return result
 
 
+## (0.5.3, economy step E5) The facility that handles cargo (a shipyard or a cargo depot) where the selected ship is: the ship must be in orbit round the body.
+static func cargo_facility() -> Dictionary:
+	var body_id := ship_body()
+	if body_id == "":
+		return {}
+	for facility in facilities_at(body_id):
+		if (str(facility["kind"]) == "shipyard" or str(facility["kind"]) == "depot") and is_ground_facility(facility) == on_ground_now():
+			return facility   # (0.5.7) the strict split between the ground and the orbit
+	return {}
+
+
+## The goods stored at a facility {resource id: kg} (a facility of an older save has none yet).
+static func facility_goods(facility: Dictionary) -> Dictionary:
+	if not facility.has("goods"):
+		facility["goods"] = {}
+	return facility["goods"]
+
+
+## Facilities that the player built or that are the player's own: no price for the goods and no refund when goods are put into them.
+static func is_player_built(facility: Dictionary) -> bool:
+	return bool(facility.get("player_built", false))
+
+
+## Why goods cannot be loaded from the depot at the ship's place now ("" if they can): a depot of the player, goods in stock, room for them on the ship.
+static func depot_load_problem(resource_id: String, kg: float) -> String:
+	if not resource_types.has(resource_id) or kg <= 0.0:
+		return "Nothing to load."
+	var facility := cargo_facility()
+	if facility.is_empty() or not is_player_built(facility):
+		return "Goods are loaded from a cargo depot (a shipyard sells them)."
+	var available := float(facility_goods(facility).get(resource_id, 0.0))
+	if available <= 0.0:
+		return "The depot has no %s." % str(resource_types[resource_id]["name"]).to_lower()
+	if kg > available + 1.0e-6:
+		return "The depot has only %s kg." % thousands(available)
+	if kg > ship_payload_kg - cargo_mass_kg() + 1.0e-6:
+		return "Not enough payload capacity (%s kg free)." % thousands(maxf(ship_payload_kg - cargo_mass_kg(), 0.0))
+	var density := float(resource_types[resource_id]["density_kg_m3"])
+	if cargo_volume_m3() + kg / density > hold_volume_m3() + 1.0e-6:
+		return "Not enough room in the hold (%s m3 free)." % String.num(maxf(hold_volume_m3() - cargo_volume_m3(), 0.0), 1)
+	return ""
+
+
+## Loads kg of a resource from the depot at the ship's place onto the ship (no price). Returns a message.
+static func load_from_depot(resource_id: String, kg: float) -> String:
+	var problem := depot_load_problem(resource_id, kg)
+	if problem != "":
+		return problem
+	var facility := cargo_facility()
+	var goods := facility_goods(facility)
+	var left := float(goods[resource_id]) - kg
+	if left <= 0.0001:
+		goods.erase(resource_id)
+	else:
+		goods[resource_id] = left
+	cargo_stock[resource_id] = stock_of(resource_id) + kg
+	GameSave.save()
+	return "Loaded %s kg %s from %s." % [thousands(kg), str(resource_types[resource_id]["name"]).to_lower(), str(facility["name"])]
+
+
+## Unloads kg of a resource from the ship at the ship's shipyard or cargo depot. A depot of the player stores it (no money); a shipyard that the player did not
+## build takes it back at its price (nothing for goods that have no price yet). Returns a message.
+static func unload_resource(resource_id: String, kg: float) -> String:
+	var facility := cargo_facility()
+	if facility.is_empty():
+		return "Goods are unloaded at a shipyard or a cargo depot."
+	var have := stock_of(resource_id)
+	if not resource_types.has(resource_id) or have <= 0.0 or kg <= 0.0:
+		return "Nothing to unload."
+	var taken := minf(kg, have)
+	if have - taken <= 0.0001:
+		cargo_stock.erase(resource_id)
+	else:
+		cargo_stock[resource_id] = have - taken
+	var type: Dictionary = resource_types[resource_id]
+	var text := "%s kg %s" % [thousands(taken), str(type["name"]).to_lower()]
+	if is_player_built(facility):
+		var goods := facility_goods(facility)
+		goods[resource_id] = float(goods.get(resource_id, 0.0)) + taken
+		text = "Unloaded %s into %s." % [text, str(facility["name"])]
+	else:
+		var price: Variant = goods_price_here(resource_id)
+		var value := taken * float(price) if price != null else 0.0
+		if value > 0.0:
+			earn("goods", value, "%s unloaded at %s" % [text, str(facility["name"])])
+			text = "Unloaded %s at %s: refund %s EUR." % [text, str(facility["name"]), thousands(value)]
+		else:
+			text = "Unloaded %s at %s: refund 0 EUR (the price is 0 EUR/kg: it has no value here yet)." % [text, str(facility["name"])]
+	GameSave.save()
+	return text
+
+
+## (0.5.4, E5) The propellant plant at the ship's place (an empty dictionary if there is none) and the propellant in the tank (a tank that is not set counts as full).
+static func plant_here() -> Dictionary:
+	var body_id := ship_body()
+	return facility_here("propellant_plant") if body_id != "" else {}
+
+
+static func _tank_level() -> float:
+	return ship_fuel_capacity_kg if ship_fuel_kg < 0.0 else ship_fuel_kg
+
+
+## Moves up to kg of propellant from the stock of the plant at the ship's place into the tank. Returns the propellant moved (kg).
+static func _plant_to_tank(kg: float) -> float:
+	var plant := plant_here()
+	if plant.is_empty():
+		return 0.0
+	var amount := minf(kg, minf(float(plant["stock_kg"]), ship_fuel_capacity_kg - _tank_level()))
+	if amount <= 0.0:
+		return 0.0
+	plant["stock_kg"] = float(plant["stock_kg"]) - amount
+	ship_fuel_kg = _tank_level() + amount
+	return amount
+
+
+## Cargo screen: propellant from the plant stock into the tank. Returns a message.
+static func load_propellant(kg: float) -> String:
+	var plant := plant_here()
+	if plant.is_empty():
+		return "There is no propellant plant here."
+	if kg <= 0.0:
+		return "Nothing to load."
+	var moved := _plant_to_tank(kg)
+	if moved <= 0.0:
+		return "Nothing was loaded: the plant has no propellant or the tank is full."
+	GameSave.save()
+	return "Loaded %s kg propellant from %s." % [thousands(moved), str(plant["name"])]
+
+
+## Cargo screen: propellant from the tank into the stock of the plant (up to its storage capacity). Returns a message.
+static func unload_propellant(kg: float) -> String:
+	var plant := plant_here()
+	if plant.is_empty():
+		return "There is no propellant plant here."
+	var amount := minf(kg, minf(_tank_level(), float(plant["storage_capacity_kg"]) - float(plant["stock_kg"])))
+	if amount <= 0.0:
+		return "Nothing was unloaded: the tank is empty or the plant stock is full."
+	ship_fuel_kg = _tank_level() - amount
+	ship_burned = true   # (the tanks are not filled up again when a design is changed)
+	plant["stock_kg"] = float(plant["stock_kg"]) + amount
+	GameSave.save()
+	return "Unloaded %s kg propellant into %s." % [thousands(amount), str(plant["name"])]
+
+
+## (0.5.4, E5) Goods of any ship (the working copy for the ship that is selected, the stored state for the others), and what its hold allows.
+static func goods_of(index: int) -> Dictionary:
+	if index == _cur_index():
+		return cargo_stock
+	var state := (ships[index] as Dictionary)["state"] as Dictionary
+	if not state.has("cargo_stock"):
+		state["cargo_stock"] = {}
+	return state["cargo_stock"]
+
+
+static func payload_of(index: int) -> float:
+	if index == _cur_index():
+		return ship_payload_kg
+	return float((((ships[index] as Dictionary)["state"]) as Dictionary).get("ship_payload_kg", 0.0))
+
+
+static func design_of(index: int) -> Dictionary:
+	if index == _cur_index():
+		return ship_design
+	return (((ships[index] as Dictionary)["state"]) as Dictionary).get("design", {})
+
+
+static func cargo_mass_of(index: int) -> float:
+	if index == _cur_index():
+		return cargo_mass_kg()
+	var total := 0.0
+	var kits: Array = (((ships[index] as Dictionary)["state"]) as Dictionary).get("cargo", [])
+	for type_id in kits:
+		total += float(facility_types[type_id]["kit"]["mass_kg"])
+	var goods := goods_of(index)
+	for resource_id: String in goods:
+		total += float(goods[resource_id])
+	return total
+
+
+static func goods_volume_of(index: int) -> float:
+	var total := 0.0
+	var goods := goods_of(index)
+	for resource_id: String in goods:
+		if resource_types.has(resource_id):
+			total += float(goods[resource_id]) / float(resource_types[resource_id]["density_kg_m3"])
+	return total
+
+
+static func hold_volume_of(index: int) -> float:
+	return payload_of(index) / hold_density_of(design_of(index))
+
+
+## Why goods cannot move from ship from_i to ship to_i now ("" if they can): the ships are docked directly, the goods are there, and there is room (payload mass and hold volume).
+static func ship_transfer_problem(from_i: int, to_i: int, resource_id: String, kg: float) -> String:
+	if not resource_types.has(resource_id) or kg <= 0.0:
+		return "Nothing to move."
+	if not docked_direct(from_i).has(to_i):
+		return "The ships are not docked with each other."
+	var have := float(goods_of(from_i).get(resource_id, 0.0))
+	var resource_name := str(resource_types[resource_id]["name"]).to_lower()
+	if have <= 0.0:
+		return "%s has no %s." % [ship_name_at(from_i), resource_name]
+	if kg > have + 1.0e-6:
+		return "%s has only %s kg %s." % [ship_name_at(from_i), thousands(have), resource_name]
+	var free_kg := payload_of(to_i) - cargo_mass_of(to_i)
+	if kg > free_kg + 1.0e-6:
+		return "%s has not enough payload capacity (%s kg free)." % [ship_name_at(to_i), thousands(maxf(free_kg, 0.0))]
+	var density := float(resource_types[resource_id]["density_kg_m3"])
+	if goods_volume_of(to_i) + kg / density > hold_volume_of(to_i) + 1.0e-6:
+		return "%s has not enough room in the hold (%s m3 free)." % [ship_name_at(to_i), String.num(maxf(hold_volume_of(to_i) - goods_volume_of(to_i), 0.0), 1)]
+	return ""
+
+
+## Moves kg of a resource from ship from_i to the ship to_i that is docked with it (free, at once). Returns a message.
+static func move_goods(from_i: int, to_i: int, resource_id: String, kg: float) -> String:
+	var problem := ship_transfer_problem(from_i, to_i, resource_id, kg)
+	if problem != "":
+		return problem
+	var source := goods_of(from_i)
+	var left := float(source[resource_id]) - kg
+	if left <= 0.0001:
+		source.erase(resource_id)
+	else:
+		source[resource_id] = left
+	var target := goods_of(to_i)
+	target[resource_id] = float(target.get(resource_id, 0.0)) + kg
+	GameSave.save()
+	return "Moved %s kg %s from %s to %s." % [thousands(kg), str(resource_types[resource_id]["name"]).to_lower(), ship_name_at(from_i), ship_name_at(to_i)]
+
+
 ## The facility of a kind (for example "shipyard") at a body, or an empty dictionary.
 static func facility_of_kind(body_id: String, kind: String) -> Dictionary:
 	for facility in facilities_at(body_id):
 		if facility["kind"] == kind:
 			return facility
 	return {}
+
+
+## (0.5.7) A facility on the ground (a depot, a plant, a ground shipyard) or in orbit (an orbital shipyard). Older saved facilities without the field: only a shipyard is orbital.
+static func is_ground_facility(facility: Dictionary) -> bool:
+	return bool(facility.get("on_ground", str(facility["kind"]) != "shipyard"))
+
+
+## (0.5.7) True while the selected ship stands on the ground of the body it is at (it has landed).
+static func on_ground_now() -> bool:
+	return landed_on != "" and landed_on == ship_body()
+
+
+## (0.5.7) The strict split: the facility of a kind where the ship is now. A landed ship only sees facilities on the ground, a ship in orbit only orbital ones.
+static func facility_here(kind: String) -> Dictionary:
+	var body_id := ship_body()
+	if body_id == "":
+		return {}
+	for facility in facilities_at(body_id):
+		if str(facility["kind"]) == kind and is_ground_facility(facility) == on_ground_now():
+			return facility
+	return {}
+
+
+## (0.5.7) The launch to low Earth orbit per kg (prices.json): what a shipyard on the ground does not charge.
+static func launch_eur_per_kg() -> float:
+	return float(ShipCalc.load_prices()["launch_eur_per_kg"])
+
+
+## (0.5.7) The price of a good at the shipyard where the ship is: the Earth price at an orbital shipyard, less the launch at a ground shipyard (null: not for sale).
+static func goods_price_here(resource_id: String) -> Variant:
+	var price: Variant = resource_types[resource_id].get("price_eur_per_kg")
+	if price == null:
+		return null
+	var yard := facility_here("shipyard")
+	if not yard.is_empty() and is_ground_facility(yard):
+		return maxf(float(price) - launch_eur_per_kg(), 0.0)
+	return price
+
+
+## (0.5.7) The price of the propellant at the shipyard where the ship is (a shipyard can have its own price, else the one of settings.json).
+static func propellant_price_here() -> float:
+	var yard := facility_here("shipyard")
+	if not yard.is_empty() and yard.has("propellant_price_eur_per_kg"):
+		return float(yard["propellant_price_eur_per_kg"])
+	return propellant_price_eur_per_kg
+
+
+## (0.5.7) The price of a facility kit where the ship is: less the launch of its mass at a ground shipyard.
+static func kit_cost_here(type_id: String) -> float:
+	var kit: Dictionary = facility_types[type_id]["kit"]
+	var cost := float(kit["cost_eur"])
+	var yard := facility_here("shipyard")
+	if not yard.is_empty() and is_ground_facility(yard):
+		cost -= float(kit["mass_kg"]) * launch_eur_per_kg()
+	return maxf(cost, 0.0)
 
 
 # ---------------------------------------------------------------- the ship's place
@@ -2194,7 +2708,7 @@ static func ship_in_transit() -> bool:
 
 ## The mission planner is always offered (0.3.36): parked at any body, whatever the map is looking at, and in flight on every kind of leg.
 static func planner_available(_focus_id: String) -> bool:
-	return true
+	return landed_on == ""   # (0.5.6) a landed ship has to lift off first
 
 
 ## Whether the Ship design item in the menu bar can be used: always (B-052, 0.2.20), the designer can be opened at any time. Whether the
@@ -2213,8 +2727,8 @@ static func design_lock_reason() -> String:
 	var body := ship_body()
 	if body == "":
 		return "The ship is on its way between bodies. Its design can only be changed in orbit at a shipyard."
-	if facility_of_kind(body, "shipyard").is_empty():
-		return "There is no shipyard at %s. The design can only be changed in orbit at a shipyard (or by a ship that carries what it needs to rebuild itself, which does not exist yet)." % str(bodies[body]["name"])
+	if facility_here("shipyard").is_empty():
+		return "There is no shipyard %s at %s. The design can only be changed at a shipyard where the ship is, in orbit or on the ground (or by a ship that carries what it needs to rebuild itself, which does not exist yet)." % ["on the ground" if on_ground_now() else "in orbit", str(bodies[body]["name"])]
 	for window: Dictionary in manoeuvre_windows():
 		if time_jd >= float(window["t0"]) - float(window["lead"]) and time_jd <= float(window["t1"]):
 			return "The ship is under thrust or aerobraking now. The design cannot be changed during a burn."
@@ -2243,7 +2757,7 @@ static func ship_mass_after_departure(dv_departure_kms: float) -> float:
 static func shield_replace_problem() -> String:
 	if shield_used_mj_m2 <= 0.0:
 		return "The shield is unused."
-	if facility_of_kind(ship_body(), "shipyard").is_empty():
+	if facility_here("shipyard").is_empty():
 		return "Shields are replaced at a shipyard."
 	if shield_mass_kg() * shield_cost_eur_per_kg > budget_eur:
 		return "Not enough budget for a new shield."
@@ -2265,25 +2779,18 @@ static func replace_shield() -> String:
 
 ## Fills the ship's tanks from the propellant plant at the ship's location. Returns the propellant taken (kg).
 static func refuel() -> float:
-	var facility := facility_of_kind(ship_body(), "propellant_plant")
-	if facility.is_empty():
-		return 0.0
-	var amount := minf(float(facility["stock_kg"]), ship_fuel_capacity_kg - ship_fuel_kg)
-	if amount <= 0.0:
-		return 0.0
-	facility["stock_kg"] = float(facility["stock_kg"]) - amount
-	ship_fuel_kg += amount
-	return amount
+	return _plant_to_tank(INF)   # (0.5.4) the same rule as Load propellant on the Cargo screen
 
 
 ## Buys propellant at a shipyard until the tanks are full or the budget runs out. Returns the kg bought.
 static func buy_propellant() -> float:
-	if facility_of_kind(ship_body(), "shipyard").is_empty() or propellant_price_eur_per_kg <= 0.0:
+	var price := propellant_price_here()
+	if facility_here("shipyard").is_empty() or price <= 0.0:
 		return 0.0
-	var amount := minf(ship_fuel_capacity_kg - ship_fuel_kg, budget_eur / propellant_price_eur_per_kg)
+	var amount := minf(ship_fuel_capacity_kg - ship_fuel_kg, budget_eur / price)
 	if amount <= 0.0:
 		return 0.0
-	spend("propellant", amount * propellant_price_eur_per_kg, "%s kg of propellant at %s" % [thousands(amount), str(bodies[ship_body()]["name"])])
+	spend("propellant", amount * price, "%s kg of propellant at %s" % [thousands(amount), str(bodies[ship_body()]["name"])])
 	ship_fuel_kg += amount
 	return amount
 
@@ -2296,6 +2803,28 @@ static func shipyard_bodies() -> Array:
 		if str(facility["kind"]) == "shipyard" and not result.has(str(facility["body"])):
 			result.append(str(facility["body"]))
 	return result
+
+
+## (0.5.7) The shipyards, as facility ids in the order of the facilities: the places where a new ship can be built (Earth (Surface), Earth (Orbit) ...).
+static func shipyard_ids() -> Array:
+	var result: Array = []
+	for id: String in facilities:
+		if str((facilities[id] as Dictionary)["kind"]) == "shipyard":
+			result.append(id)
+	return result
+
+
+## (0.5.7) The name of a shipyard for the lists: the body and where the yard is, "Earth (Surface)" or "Earth (Orbit)".
+static func yard_label(yard_id: String) -> String:
+	var facility: Dictionary = facilities[yard_id]
+	return "%s (%s)" % [str(bodies[str(facility["body"])]["name"]), "Surface" if is_ground_facility(facility) else "Orbit"]
+
+
+## (0.5.7) The price of a new ship at a shipyard: the design price, without the launch to orbit at a shipyard on the ground.
+static func ship_price_at_yard(yard_id: String, total_eur: float, launch_eur: float) -> float:
+	if facilities.has(yard_id) and is_ground_facility(facilities[yard_id]):
+		return maxf(total_eur - launch_eur, 0.0)
+	return total_eur
 
 
 ## (0.4.29) The design of the screen "Build New Ship" (user://new_ship_design.json, saved by the ship design screen in that mode), or an empty dictionary
@@ -2314,13 +2843,13 @@ static func new_ship_design() -> Dictionary:
 
 ## (0.4.29) Why a ship cannot be built at a body now, or "" when it can: the body has to have a shipyard, the design of the new ship has to be saved
 ## (the ship design screen in the mode Build New Ship does that) and the budget has to cover its price.
-static func buy_ship_problem(body_id: String) -> String:
-	if body_id == "" or facility_of_kind(body_id, "shipyard").is_empty():
+static func buy_ship_problem(yard_id: String) -> String:
+	if yard_id == "" or not facilities.has(yard_id) or str((facilities[yard_id] as Dictionary)["kind"]) != "shipyard":
 		return "Ships are built at a shipyard. Choose a place that has one."
 	var design := new_ship_design()
 	if design.is_empty() or float(design["price_eur"]) <= 0.0:
 		return "The price of the design is not known yet. Change a value of the design once."
-	var price := float(design["price_eur"])
+	var price := ship_price_at_yard(yard_id, float(design["price_eur"]), float(design.get("launch_eur", 0.0)))
 	if budget_eur < price:
 		return "Not enough budget: a new ship costs %s EUR." % thousands(price)
 	return ""
@@ -2336,15 +2865,18 @@ static func _design_dry_kg(design: Dictionary) -> float:
 ## built at once, in a circular orbit round the body (at a different place on the orbit than the starting ships, which are at 0), with its own design (the
 ## saved design of the other ships does not change it) and EMPTY tanks: the propellant is bought separately at the shipyard. The price of the
 ## design is paid into the ledger (category "ships"). The selected ship stays selected. Returns a message.
-static func buy_ship(body_id: String) -> String:
-	var problem := buy_ship_problem(body_id)
+static func buy_ship(yard_id: String) -> String:
+	var problem := buy_ship_problem(yard_id)
 	if problem != "":
 		return problem
 	var design := new_ship_design()
 	var values := _design_values(design)
 	if values.is_empty():
 		return "The design of the new ship is not complete."
-	var price := float(design["price_eur"])
+	var yard: Dictionary = facilities[yard_id]
+	var body_id := str(yard["body"])
+	var on_ground := is_ground_facility(yard)
+	var price := ship_price_at_yard(yard_id, float(design["price_eur"]), float(design.get("launch_eur", 0.0)))
 	var base := _capture_ship()
 	var design_name := str(design.get("name", "Ship")).strip_edges()
 	base["ship_name"] = _free_ship_name(design_name if design_name != "" else "Ship")
@@ -2360,12 +2892,14 @@ static func buy_ship(body_id: String) -> String:
 	state["design"] = design.duplicate(true)
 	state["ship_fuel_kg"] = 0.0
 	state["ship_burned"] = true   # (ship_burned false means "tanks full": they are not refilled for nothing when a design is changed)
+	if on_ground:
+		state["landed_on"] = body_id   # (0.5.7) a ship built at a shipyard on the ground stands on it
 	ships.append({"state": state})
-	spend("ships", price, "New ship %s at %s" % [str(state["ship_name"]), str(body_data["name"])])
+	spend("ships", price, "New ship %s at %s" % [str(state["ship_name"]), yard_label(yard_id)])
 	switch_ship(ships.size() - 1)   # (0.4.30, Jon) the new ship is selected
 	GameSave.save()
-	return "Built a new ship, %s, at %s for %s EUR and selected it. It is in orbit with empty tanks: buy propellant for it." % [
-			ship_name, str(body_data["name"]), thousands(price)]
+	return "Built a new ship, %s, at %s for %s EUR and selected it. It %s with empty tanks: buy propellant for it." % [
+			ship_name, yard_label(yard_id), thousands(price), "stands on the ground" if on_ground else "is in orbit"]
 
 
 ## (0.4.30) The name with a number added only when a ship of that name exists ("Name", then "Name 2", "Name 3" ...).
@@ -2385,7 +2919,108 @@ static func cargo_mass_kg() -> float:
 	var total := 0.0
 	for type_id in cargo:
 		total += float(facility_types[type_id]["kit"]["mass_kg"])
+	for resource_id: String in cargo_stock:
+		total += float(cargo_stock[resource_id])   # (0.5.1) the goods count in every mass calculation (delta-v, burn time, turning)
 	return total
+
+
+## (0.5.1) The goods the ship carries: the mass of one resource and the volume of all of them (their density turns mass into volume).
+static func stock_of(resource_id: String) -> float:
+	return float(cargo_stock.get(resource_id, 0.0))
+
+
+static func cargo_volume_m3() -> float:
+	var total := 0.0
+	for resource_id: String in cargo_stock:
+		if resource_types.has(resource_id):
+			total += float(cargo_stock[resource_id]) / float(resource_types[resource_id]["density_kg_m3"])
+	return total
+
+
+## (0.5.2, Jon) The density (kg/m3) that sets the cargo bay volume of a design: that of its "expected cargo" (a resource chosen on the ship design screen, only an
+## example), or the reference density for a design without one (older ships).
+static func hold_density_of(design: Dictionary) -> float:
+	var id := str(design.get("expected_cargo", ""))
+	if resource_types.has(id):
+		return float(resource_types[id]["density_kg_m3"])
+	return hold_reference_density_kg_m3
+
+
+## The volume of the cargo hold of the selected ship: the payload over the density of the expected cargo of its design.
+static func hold_volume_m3() -> float:
+	return ship_payload_kg / hold_density_of(ship_design)
+
+
+## The mass of the goods on board in each storage class: {class id: kg}.
+static func stock_by_class() -> Dictionary:
+	var result: Dictionary = {}
+	for resource_id: String in cargo_stock:
+		if resource_types.has(resource_id):
+			var storage_class := str(resource_types[resource_id]["storage_class"])
+			result[storage_class] = float(result.get(storage_class, 0.0)) + float(cargo_stock[resource_id])
+	return result
+
+
+static func _load_resources() -> void:
+	resource_types = {}
+	resource_order = []
+	storage_class_names = {}
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(RESOURCES_PATH)) if FileAccess.file_exists(RESOURCES_PATH) else null
+	if typeof(parsed) != TYPE_DICTIONARY:
+		push_error("Cannot read %s (on Android, add *.json to the export filter)." % RESOURCES_PATH)
+		return
+	hold_reference_density_kg_m3 = maxf(float((parsed as Dictionary).get("hold_reference_density_kg_m3", 500.0)), 1.0)
+	for entry: Dictionary in (parsed as Dictionary)["resources"]:
+		resource_types[str(entry["id"])] = entry
+		resource_order.append(str(entry["id"]))
+	for entry: Dictionary in (parsed as Dictionary).get("storage_classes", []):
+		storage_class_names[str(entry["id"])] = str(entry["name"])
+
+
+## Why goods cannot be bought now ("" if they can): at a shipyard, for sale, room in the hold (mass and volume) and the budget.
+static func stock_buy_problem(resource_id: String, kg: float) -> String:
+	if not resource_types.has(resource_id) or kg <= 0.0:
+		return "Nothing to buy."
+	if facility_here("shipyard").is_empty():
+		return "Goods are loaded at a shipyard where the ship is (on the ground or in orbit)."
+	var price: Variant = goods_price_here(resource_id)
+	if price == null:
+		return "%s is not sold at the shipyard: it comes from mines and factories." % str(resource_types[resource_id]["name"])
+	if kg > ship_payload_kg - cargo_mass_kg() + 1.0e-6:
+		return "Not enough payload capacity (%s kg free)." % thousands(maxf(ship_payload_kg - cargo_mass_kg(), 0.0))
+	var density := float(resource_types[resource_id]["density_kg_m3"])
+	if cargo_volume_m3() + kg / density > hold_volume_m3() + 1.0e-6:
+		return "Not enough room in the hold (%s m3 free)." % String.num(maxf(hold_volume_m3() - cargo_volume_m3(), 0.0), 1)
+	if kg * float(price) > budget_eur:
+		return "Not enough budget."
+	return ""
+
+
+## Buys kg of a resource at the shipyard and loads it. Returns a message.
+static func buy_resource(resource_id: String, kg: float) -> String:
+	var problem := stock_buy_problem(resource_id, kg)
+	if problem != "":
+		return problem
+	var type: Dictionary = resource_types[resource_id]
+	var unit_price := float(goods_price_here(resource_id))
+	spend("goods", kg * unit_price, "%s kg %s" % [thousands(kg), str(type["name"]).to_lower()])
+	cargo_stock[resource_id] = stock_of(resource_id) + kg
+	GameSave.save()
+	return "Loaded %s kg %s for %s EUR." % [thousands(kg), str(type["name"]).to_lower(), thousands(kg * unit_price)]
+
+
+## Throws kg of a resource off the ship (no money back: selling and unloading at a place come with the inventories of the next steps). Returns a message.
+static func jettison_resource(resource_id: String, kg: float) -> String:
+	var have := stock_of(resource_id)
+	if not resource_types.has(resource_id) or have <= 0.0 or kg <= 0.0:
+		return "Nothing to remove."
+	var taken := minf(kg, have)
+	if have - taken <= 0.0001:
+		cargo_stock.erase(resource_id)
+	else:
+		cargo_stock[resource_id] = have - taken
+	GameSave.save()
+	return "Removed %s kg %s (no refund)." % [thousands(taken), str(resource_types[resource_id]["name"]).to_lower()]
 
 
 ## Facility types that have a kit, in file order.
@@ -2400,11 +3035,11 @@ static func kit_type_ids() -> Array:
 ## Why a kit cannot be loaded now ("" if it can).
 static func kit_load_problem(type_id: String) -> String:
 	var kit: Dictionary = facility_types[type_id]["kit"]
-	if facility_of_kind(ship_body(), "shipyard").is_empty():
-		return "Kits are loaded at a shipyard."
+	if facility_here("shipyard").is_empty():
+		return "Kits are loaded at a shipyard where the ship is (on the ground or in orbit)."
 	if float(kit["mass_kg"]) > ship_payload_kg - cargo_mass_kg():
 		return "Not enough payload capacity for the kit."
-	if float(kit["cost_eur"]) > budget_eur:
+	if kit_cost_here(type_id) > budget_eur:
 		return "Not enough budget for the kit."
 	return ""
 
@@ -2414,7 +3049,7 @@ static func load_kit(type_id: String) -> String:
 	var problem := kit_load_problem(type_id)
 	if problem != "":
 		return problem
-	spend("kits", float(facility_types[type_id]["kit"]["cost_eur"]), "%s kit" % str(facility_types[type_id]["name"]))
+	spend("kits", kit_cost_here(type_id), "%s kit" % str(facility_types[type_id]["name"]))
 	cargo.append(type_id)
 	return "Loaded: %s kit." % facility_types[type_id]["name"]
 
@@ -2423,8 +3058,8 @@ static func load_kit(type_id: String) -> String:
 ## resource it works on must be available there, and the body must not have that facility yet.
 static func deployable_type() -> String:
 	var body_id := ship_body()
-	if body_id == "":
-		return ""
+	if body_id == "" or not on_ground_now():
+		return ""   # (0.5.7) a kit is deployed only after a landing
 	for type_id in cargo:
 		var type: Dictionary = facility_types[type_id]
 		if facilities.has("%s_%s" % [type_id, body_id]):

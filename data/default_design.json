@@ -1,6 +1,8 @@
 {
 	"name": "Ship",
 	"payload_kg": 3000.0,
+	"expected_cargo": "electronics",
+	"landing_aids": "none",
 	"thrust_kn": 1000.0,
 	"g_limit": 10.0,
 	"shield_cm": 15.0,

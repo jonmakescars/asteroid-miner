@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "notes": "The eight resources and products of version 0.5 (design document, Prototype 5). storage_class: open_hold, liquid_tank, gas_tank or climate_hold (water ice is stored in an open hold in 0.5). density_kg_m3: bulk density as it is stored (a hold is limited by volume, so rock and ore take much more room per kg than electronics). price_eur_per_kg: the price at an Earth shipyard of a good that is imported from Earth, delivered to orbit (null = not for sale at a shipyard: it comes from mines and factories). All numbers are placeholders for balancing. hold_reference_density_kg_m3: the volume of a ship's cargo hold is its payload divided by this (placeholder until the ship design has storage elements).",
+  "hold_reference_density_kg_m3": 500.0,
+  "resources": [
+    { "id": "water", "name": "Water ice", "storage_class": "open_hold", "density_kg_m3": 900.0, "price_eur_per_kg": null },
+    { "id": "rock", "name": "Rock", "storage_class": "open_hold", "density_kg_m3": 1500.0, "price_eur_per_kg": null },
+    { "id": "metal_ore", "name": "Metal ore", "storage_class": "open_hold", "density_kg_m3": 2000.0, "price_eur_per_kg": null },
+    { "id": "base_metals", "name": "Base metals", "storage_class": "open_hold", "density_kg_m3": 4000.0, "price_eur_per_kg": null },
+    { "id": "carbon", "name": "Carbon", "storage_class": "open_hold", "density_kg_m3": 1000.0, "price_eur_per_kg": null },
+    { "id": "volatiles", "name": "Volatiles", "storage_class": "gas_tank", "density_kg_m3": 200.0, "price_eur_per_kg": null },
+    { "id": "structural_parts", "name": "Structural parts", "storage_class": "open_hold", "density_kg_m3": 800.0, "price_eur_per_kg": 6000.0 },
+    { "id": "electronics", "name": "Electronics", "storage_class": "climate_hold", "density_kg_m3": 400.0, "price_eur_per_kg": 20000.0 }
+  ],
+  "storage_classes": [
+    { "id": "open_hold", "name": "Open hold" },
+    { "id": "liquid_tank", "name": "Liquid tank" },
+    { "id": "gas_tank", "name": "Gas tank" },
+    { "id": "climate_hold", "name": "Climate-controlled hold" }
+  ]
+}

@@ -32,12 +32,12 @@ func _ready() -> void:
 	title.add_theme_font_size_override("font_size", UserSettings.text_px(28))
 	column.add_child(title)
 	var place := GameState.ship_body()
-	_add_note(column, "Selected ship: %s, %s." % [GameState.ship_name, ("in orbit round %s" % str(GameState.bodies[place]["name"])) if place != "" else "between bodies"])
+	_add_note(column, "Selected ship: %s, %s." % [GameState.ship_name, (("landed on %s" if GameState.on_ground_now() else "in orbit round %s") % str(GameState.bodies[place]["name"])) if place != "" else "between bodies"])
 
-	var yards: Array = GameState.shipyard_bodies()
+	var yards: Array = GameState.shipyard_ids()
 	var yard_names: PackedStringArray = []
-	for body_id: String in yards:
-		yard_names.append(str(GameState.bodies[body_id]["name"]))
+	for yard_id: String in yards:
+		yard_names.append(GameState.yard_label(yard_id))
 	var new_button := _add_button(column, "Build New Ship", func() -> void: _open_design("new"))
 	new_button.disabled = yards.is_empty()
 	_add_note(column, ("Shipyards: %s. Design a new ship, choose where it is built and buy it." % ", ".join(yard_names)) if not yards.is_empty() else "There is no shipyard, so no ship can be built.")

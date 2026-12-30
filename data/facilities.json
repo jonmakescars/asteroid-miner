@@ -1,11 +1,12 @@
 {
   "format_version": 1,
-  "notes": "Facility types. Placeholder values for balancing. A propellant plant turns the named resource into propellant: output per day = peak_output_kg_per_day x availability of the resource on the body (see bodies.json) x conversion. A type with a 'kit' can be loaded onto a ship at a shipyard (costs cost_eur, takes mass_kg of the ship's payload) and deployed at a body from orbit.",
+  "notes": "Facility types (0.5.3: a depot is a facility of the player that stores goods; a shipyard is not the player's: it sells goods at the Earth price and takes them back at that price. Only a shipyard builds ships). Placeholder values for balancing. A propellant plant turns the named resource into propellant: output per day = peak_output_kg_per_day x availability of the resource on the body (see bodies.json) x conversion. A type with a 'kit' can be loaded onto a ship at a shipyard (costs cost_eur, takes mass_kg of the ship's payload) and deployed at a body from orbit.",
   "types": [
     {
       "id": "propellant_plant",
       "name": "Propellant plant",
       "kind": "propellant_plant",
+      "on_ground": true,
       "resource": "water",
       "conversion": 1.0,
       "peak_output_kg_per_day": 1000.0,
@@ -16,7 +17,24 @@
     {
       "id": "shipyard",
       "name": "Orbital shipyard",
-      "kind": "shipyard"
+      "kind": "shipyard",
+      "player_built": false,
+      "on_ground": false
+    },
+	{
+	"id": "ground_shipyard",
+	"name": "Ground shipyard",
+	"kind": "shipyard",
+	"player_built": false,
+	"on_ground": true,
+	"propellant_price_eur_per_kg": 200.0
+	},
+	{
+	"id": "depot",
+      "name": "Cargo depot",
+      "kind": "depot",
+      "player_built": true,
+      "on_ground": true
     }
   ]
 }

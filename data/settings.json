@@ -6,6 +6,20 @@
     {
       "type": "shipyard",
       "body": "earth"
+    },
+    {
+      "type": "ground_shipyard",
+      "body": "earth"
+    },
+    {
+      "type": "depot",
+      "body": "moon",
+      "goods": { "base_metals": 2000.0 }
+    },
+    {
+      "type": "depot",
+      "body": "mars",
+      "goods": { "structural_parts": 2000.0 }
     }
   ],
   "propellant_price_eur_per_kg": 2000.0,

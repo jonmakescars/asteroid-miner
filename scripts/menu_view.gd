@@ -2,7 +2,7 @@ extends Control
 ## Start menu: opens the prototype screens.
 
 const MOBILE_UI_SCALE := 2.0
-const BUILD_LABEL := "Alpha v0.4.36 Stable"   # shown in the menu; update it with every new build
+const BUILD_LABEL := "Alpha v0.5.9 Testing"   # shown in the menu; update it with every new build
 const MENU_SCENE_PATH := "res://menu.tscn"
 const ENTRIES := [
 	["Orbit map", "res://main.tscn"],

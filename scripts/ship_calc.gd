@@ -27,7 +27,27 @@ static func stage_dry_mass_kg(stage: Dictionary, engine: Dictionary, rules: Dict
 	var structure_fraction := float(rules["tank_structure_fraction_base"]) \
 			+ float(rules["tank_structure_fraction_per_durability"]) * float(stage["durability"])
 	var engine_mass := float(stage["thrust_kn"]) * 1000.0 / (float(engine["thrust_to_weight"]) * G0)
-	return propellant * structure_fraction + engine_mass
+	return propellant * structure_fraction + engine_mass + float(stage.get("aid_mass_kg", 0.0))   # (0.5.8) the landing aid of the stage is part of its dry mass
+
+
+## (0.5.8) Mass of a landing aid, designed for a body (placeholder formulas, Jon's plan of 29 December). Parachutes: the area that gives a sink speed of
+## LANDING_SINK_SPEED_MS with a drag coefficient of 1.5 in the air of the body (area = 2 m g / (rho cd v^2)), at LANDING_CHUTE_KG_M2 per m2. Wings: a share of the
+## landing mass at Earth (LANDING_WING_FRACTION), growing with the square root of the ratio of the Earth air density to the density of the body.
+const LANDING_SINK_SPEED_MS := 8.0
+const LANDING_CHUTE_KG_M2 := 0.5
+const LANDING_WING_FRACTION := 0.12
+const EARTH_AIR_DENSITY_KG_M3 := 1.217
+
+
+static func landing_aid_mass_kg(aid: String, landing_mass_kg: float, gravity_ms2: float, air_density_kg_m3: float) -> float:
+	if air_density_kg_m3 <= 0.0 or landing_mass_kg <= 0.0:
+		return 0.0
+	if aid == "parachutes":
+		var area := 2.0 * landing_mass_kg * gravity_ms2 / (air_density_kg_m3 * 1.5 * LANDING_SINK_SPEED_MS * LANDING_SINK_SPEED_MS)
+		return area * LANDING_CHUTE_KG_M2
+	if aid == "wings":
+		return LANDING_WING_FRACTION * landing_mass_kg * sqrt(EARTH_AIR_DENSITY_KG_M3 / air_density_kg_m3)
+	return 0.0
 
 
 ## (0.4.27) Prices of what is bought on Earth (data/prices.json); a missing file or value gives the default.
@@ -50,8 +70,10 @@ static func load_prices() -> Dictionary:
 static func price_of_ship(stages: Array, engines: Dictionary, rules: Dictionary, shield_mass_kg: float, shield_eur_per_kg: float, prices: Dictionary) -> Dictionary:
 	var engine_kg := 0.0
 	var tank_kg := 0.0
+	var aid_kg := 0.0
 	for stage: Variant in stages:
 		var stage_data: Dictionary = stage
+		aid_kg += float(stage_data.get("aid_mass_kg", 0.0))   # (0.5.8) landing aids are priced like the tank structure
 		var engine: Dictionary = engines[stage_data["engine_id"]]
 		var fraction := float(rules["tank_structure_fraction_base"]) + float(rules["tank_structure_fraction_per_durability"]) * float(stage_data["durability"])
 		tank_kg += float(stage_data["propellant_kg"]) * fraction
@@ -59,8 +81,9 @@ static func price_of_ship(stages: Array, engines: Dictionary, rules: Dictionary,
 	var engines_eur := engine_kg * float(prices["engine_eur_per_kg"])
 	var tanks_eur := tank_kg * float(prices["tank_eur_per_kg"])
 	var shield_eur := shield_mass_kg * shield_eur_per_kg
-	var launch_eur := (engine_kg + tank_kg + shield_mass_kg) * float(prices["launch_eur_per_kg"])
-	return {"engines": engines_eur, "tanks": tanks_eur, "shield": shield_eur, "launch": launch_eur, "total": engines_eur + tanks_eur + shield_eur + launch_eur}
+	var aids_eur := aid_kg * float(prices["tank_eur_per_kg"])
+	var launch_eur := (engine_kg + tank_kg + aid_kg + shield_mass_kg) * float(prices["launch_eur_per_kg"])
+	return {"engines": engines_eur, "tanks": tanks_eur, "aids": aids_eur, "shield": shield_eur, "launch": launch_eur, "total": engines_eur + tanks_eur + aids_eur + shield_eur + launch_eur}
 
 
 ## Full analysis of a ship. engines is a Dictionary id -> engine Dictionary.
@@ -99,6 +122,32 @@ static func analyse(stages: Array, engines: Dictionary, rules: Dictionary, paylo
 ## of it, so a ship needs a thrust-to-weight ratio of at least 1.5 at lift-off (0.5 g is 4.9 m/s2 on Earth). The atmosphere
 ## is ignored and lifting bodies or wings get no bonus.
 const LIFTOFF_MIN_TWR := 1.5
+
+
+## (0.5.5, E6) Landing rules of the design document. Thrust-to-weight ratio a ship needs to land without help from the air or parachutes (the same as for lift-off),
+## and with parachutes in a thin atmosphere (Mars).
+const LANDING_TWR := 1.5
+const LANDING_TWR_PARACHUTE_THIN := 1.25
+
+
+## What a ship with the landing aids `aids` ("none", "parachutes" or "wings") needs to land on a body with this atmosphere ("thick": parachutes work, "thin": enough air
+## for aerobraking only, "none") where `wings_work` says whether the air is thick enough for wings, and `has_strip` whether a facility stands on the ground (a landing strip).
+## Returns {"rule" (1 to 6 of the design document), "free" (true: no fuel and no thrust needed), "twr" (thrust-to-weight needed when not free), "text"}.
+static func landing_requirement(aids: String, atmosphere: String, wings_work: bool, has_strip: bool) -> Dictionary:
+	if aids == "parachutes":
+		if atmosphere == "thick":
+			return {"rule": 1, "free": true, "twr": 0.0, "text": "parachutes, no fuel needed (rule 1)"}
+		if atmosphere == "thin":
+			return {"rule": 5, "free": false, "twr": LANDING_TWR_PARACHUTE_THIN, "text": "parachutes in the thin air lower the thrust-to-weight needed (rule 5)"}
+	elif aids == "wings":
+		if wings_work and has_strip:
+			return {"rule": 2, "free": true, "twr": 0.0, "text": "wings on the landing strip, no fuel needed (rule 2)"}
+		if wings_work:
+			return {"rule": 2, "free": false, "twr": LANDING_TWR, "text": "wings need a facility on the ground as a landing strip (rule 2)"}
+		return {"rule": 3, "free": false, "twr": LANDING_TWR, "text": "the air is too thin for wings (rule 3)"}
+	if atmosphere == "none":
+		return {"rule": 6, "free": false, "twr": LANDING_TWR, "text": "vacuum (rule 6)"}
+	return {"rule": 4, "free": false, "twr": LANDING_TWR, "text": "no landing aid that helps (rule 4)"}
 
 
 ## Gravity at the surface of a body in m/s2 from its GM (km3/s2) and radius (km).
