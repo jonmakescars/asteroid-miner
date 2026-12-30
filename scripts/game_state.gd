@@ -1184,6 +1184,19 @@ static func landing_check(body_id: String, aid_list: Array, thrust_kn: float, ma
 			best = candidate
 	if bool(best["free"]):
 		best["dv_kms"] = 0.0
+	elif cda_matters(body_id):
+		# (0.5.13, Jon) A landing that is not free: every chute on board helps, also one designed for another body or too small. The thrust-to-weight needed falls from 1.5 (no help)
+		# to 1.25 (a descent at the drogue chute speed of 80 m/s) on a logarithmic scale of the speed the chutes leave (terminal speed of the ship, with the chutes on board).
+		var bare := landing_terminal_ms(body_id, landing_mass_kg, 0.0)
+		var slowed := landing_terminal_ms(body_id, landing_mass_kg, chute_cda)
+		var share := 0.0
+		if chute_cda > 0.0 and bare > ShipCalc.DROGUE_SPEED_MS:
+			share = clampf(log(bare / slowed) / log(bare / ShipCalc.DROGUE_SPEED_MS), 0.0, 1.0)
+		var scaled := ShipCalc.LANDING_TWR - (ShipCalc.LANDING_TWR - ShipCalc.LANDING_TWR_PARACHUTE_THIN) * share
+		if scaled < float(best["twr"]):
+			best["twr"] = scaled
+			best["rule"] = 5
+			best["text"] = "descent speed %s m/s with the chutes on board (%s m/s without): thrust-to-weight needed %s (rule 5)" % [String.num(slowed, 0), String.num(bare, 0), String.num(scaled, 2)]
 	if unused > 0 and not bool(best["free"]):
 		best["text"] = str(best["text"]) + "; a landing aid does not count here (designed for another body or a lighter landing mass)"
 	var twr := ShipCalc.liftoff_twr(thrust_kn, mass_kg, surface_gravity_ms2(body_id))
@@ -1222,15 +1235,23 @@ static func liftoff_dv_kms(body_id: String) -> float:
 ## With an atmosphere the air brakes the ship first, to its terminal speed v = sqrt(2 m g / (rho cd A)) with cd 1.5 and the frontal area A of the ship (a sphere of average
 ## density, as for the heat shield) plus the parachutes; the landing then costs a deorbit burn of 0.1 km/s plus 1.1 times that speed. The heating of the entry is not counted yet.
 static func landing_dv_kms(body_id: String, mass_kg: float = 0.0, chute_cda_m2: float = 0.0) -> float:
-	var atmosphere: Variant = bodies[body_id].get("atmosphere", null)
-	if typeof(atmosphere) != TYPE_DICTIONARY or mass_kg <= 0.0:
+	if not cda_matters(body_id) or mass_kg <= 0.0:
 		return liftoff_dv_kms(body_id)
-	var rho := float((atmosphere as Dictionary).get("surface_density_kg_m3", 0.0))
-	if rho <= 0.0:
-		return liftoff_dv_kms(body_id)
-	var drag_area := 1.5 * AeroBraking.area_for_mass(mass_kg) + chute_cda_m2   # (0.5.12) Cd x A of the ship plus the chutes
-	var terminal_ms := sqrt(2.0 * mass_kg * surface_gravity_ms2(body_id) / (rho * drag_area))
+	var terminal_ms := landing_terminal_ms(body_id, mass_kg, chute_cda_m2)
 	return minf(0.1 + 1.1 * terminal_ms / 1000.0, liftoff_dv_kms(body_id))
+
+
+## (0.5.13) True for a body with an air density above zero (where a descent is slowed by drag).
+static func cda_matters(body_id: String) -> bool:
+	var atmosphere: Variant = bodies[body_id].get("atmosphere", null)
+	return typeof(atmosphere) == TYPE_DICTIONARY and float((atmosphere as Dictionary).get("surface_density_kg_m3", 0.0)) > 0.0
+
+
+## (0.5.13) The terminal speed (m/s) of a ship of this mass at the surface of a body with an atmosphere, with the ship (Cd 1.5, a sphere of average density) and these chutes (Cd x A, m2).
+static func landing_terminal_ms(body_id: String, mass_kg: float, chute_cda_m2: float) -> float:
+	var rho := float((bodies[body_id]["atmosphere"] as Dictionary).get("surface_density_kg_m3", 0.0))
+	var drag_area := 1.5 * AeroBraking.area_for_mass(mass_kg) + chute_cda_m2   # (0.5.12) Cd x A of the ship plus the chutes
+	return sqrt(2.0 * mass_kg * surface_gravity_ms2(body_id) / (rho * drag_area))
 
 
 ## The mass of the ship as it is (dry mass with cargo and the propellant in the tanks), kg.

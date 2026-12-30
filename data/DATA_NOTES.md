@@ -1824,3 +1824,11 @@ Install 0.5.11 first: this build changes only the files below.
 - Not tested in Godot or on the phone.
 - Changed files: scripts/ship_calc.gd, scripts/game_state.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/bodies.json, data/DATA_NOTES.md
 - Build label: Alpha v0.5.12 Testing
+
+## 0.5.13 - Version 0.5, economy step E6 (follow-up): every chute helps, landing calculated with 50% propellant
+Install 0.5.12 first: this build changes only the files below.
+- **Aids that are not meant for the body also help (Jon, 0.5.12 test 4):** the delta-v of a propulsive landing already counted the drag area of every parachute and drogue chute on board (also those designed for another body or a lighter landing mass, also undersized ones). Now the thrust-to-weight needed does too: for a landing that is not free it falls from 1.5 (no help) to 1.25 (a descent at the drogue speed of 80 m/s) on a logarithmic scale of the terminal speed that the chutes on board leave (`GameState.landing_terminal_ms`; the text of the Landing list gives the speeds with and without the chutes). Free landings are unchanged (parachutes at the body and mass they are designed for on a thick atmosphere; wings on a strip). An 8 t ship at Mars with Earth parachutes designed for 8 t: terminal speed about 40 m/s, thrust-to-weight needed 1.25, delta-v about 0.15 km/s.
+- **Landing calculated with half the propellant (Jon, 0.5.12 test 4):** the Landing list on the design screens now uses the mass with 50% of the propellant left and the full payload (before: empty tanks) for the aids' landing mass, the thrust-to-weight and the delta-v, and says so in its first line. The Land button in the game still uses the real mass of the ship.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.13 Testing

@@ -567,14 +567,14 @@ func _refresh() -> void:
 				"can lift off" if twr >= ShipCalc.LIFTOFF_MIN_TWR else "too little thrust",
 				_num(UnitFormat.to_display("kN", ShipCalc.liftoff_min_thrust_kn(liftoff_mass, gravity))), UnitFormat.display_unit("kN")])
 	lines.append("")
-	lines.append("Landing (thrust-to-weight of the first stage with full tanks; the landing aids of the stages count for the body and the landing mass they are designed for; the rules of the design document):")
+	lines.append("Landing (calculated with 50% of the propellant left and the full payload; thrust-to-weight of the first stage; the landing aids of the stages count free for the body and the landing mass they are designed for, and every chute on board helps a propulsive landing; the rules of the design document):")
 	var landing_mass := liftoff_mass
 	for stage_item: Dictionary in stages:
-		landing_mass -= float(stage_item["propellant_kg"])   # (the aids are checked with the tanks empty)
+		landing_mass -= 0.5 * float(stage_item["propellant_kg"])   # (0.5.13, Jon) half of the propellant is left at the landing
 	for body_id in GameState.bodies:
 		if str(GameState.bodies[body_id].get("type", "")) == "ship" or not GameState.has_hard_surface(body_id):
 			continue
-		var landing := GameState.landing_check(body_id, GameState.aids_of_stages(stages), liftoff_thrust, liftoff_mass, landing_mass)
+		var landing := GameState.landing_check(body_id, GameState.aids_of_stages(stages), liftoff_thrust, landing_mass, landing_mass)
 		var verdict := "can land" if bool(landing["can"]) else "too little thrust"
 		if bool(landing["free"]):
 			lines.append("   %s: %s, %s" % [GameState.bodies[body_id]["name"], verdict, str(landing["text"])])
