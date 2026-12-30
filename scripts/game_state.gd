@@ -1198,7 +1198,11 @@ static func landing_check(body_id: String, aid_list: Array, thrust_kn: float, ma
 			best["rule"] = 5
 			best["text"] = "descent speed %s m/s with the chutes on board (%s m/s without): thrust-to-weight needed %s (rule 5)" % [String.num(slowed, 0), String.num(bare, 0), String.num(scaled, 2)]
 	if unused > 0 and not bool(best["free"]):
-		best["text"] = str(best["text"]) + "; a landing aid does not count here (designed for another body or a lighter landing mass)"
+		# (0.5.14, B-110) an aid for another body or a lighter landing mass gives no free landing, but a chute still helps through its drag
+		if chute_cda > 0.0 and cda_matters(body_id):
+			best["text"] = str(best["text"]) + "; a landing aid does not give a free landing here (designed for another body or a lighter landing mass), but its drag still helps"
+		else:
+			best["text"] = str(best["text"]) + "; a landing aid does not count here (designed for another body or a lighter landing mass)"
 	var twr := ShipCalc.liftoff_twr(thrust_kn, mass_kg, surface_gravity_ms2(body_id))
 	best["twr_ship"] = twr
 	best["can"] = bool(best["free"]) or twr >= float(best["twr"])
@@ -2390,6 +2394,9 @@ static func create_facility(type_id: String, body_id: String, start_goods: Dicti
 	state["stock_kg"] = float(state.get("start_stock_kg", 0.0))
 	state["goods"] = start_goods.duplicate()   # (0.5.3) the goods stored at the facility {resource id: kg}
 	state["last_jd"] = time_jd
+	if str(state.get("kind", "")) == "mine":   # (0.5.14) a mine starts on the first of its resources that the body has
+		var available := mine_resources_at(state)
+		state["mine_resource"] = str(available[0]) if not available.is_empty() else str((state["mine_resources"] as Array)[0])
 	facilities[state["id"]] = state
 	return state
 
@@ -2406,11 +2413,20 @@ static func _update_facilities() -> void:
 		if facility["kind"] == "propellant_plant":
 			facility["stock_kg"] = minf(float(facility["stock_kg"]) + facility_output_per_day(facility) * days,
 					float(facility["storage_capacity_kg"]))
+		elif facility["kind"] == "mine":   # (0.5.14) the goods of the selected resource go into the stock of the mine, up to its capacity
+			var goods := facility_goods(facility)
+			var room := float(facility["storage_capacity_kg"]) - goods_total_kg(facility)
+			var made := minf(facility_output_per_day(facility) * days, maxf(room, 0.0))
+			if made > 0.0:
+				var resource_id := str(facility.get("mine_resource", ""))
+				goods[resource_id] = float(goods.get(resource_id, 0.0)) + made
 
 
 ## (0.5.10) The recipe of a facility (an empty dictionary if it makes nothing). Facilities saved before 0.5.10 have no recipe field: a propellant plant makes propellant from water.
 static func recipe_of(facility: Dictionary) -> Dictionary:
 	var recipe_id := str(facility.get("recipe", "propellant_from_water" if facility["kind"] == "propellant_plant" else ""))
+	if str(facility["kind"]) == "mine":
+		recipe_id = "mine_%s" % str(facility.get("mine_resource", ""))   # (0.5.14) the recipe follows the resource that the player selected
 	return (recipes[recipe_id] as Dictionary) if recipes.has(recipe_id) else {}
 
 
@@ -2437,7 +2453,7 @@ static func power_share(facility: Dictionary) -> float:
 ## Production per day (kg) of a facility right now (zero for facilities that do not produce): the peak output of the recipe times the availability of the input on the body times the power share.
 static func facility_output_per_day(facility: Dictionary) -> float:
 	var recipe := recipe_of(facility)
-	if recipe.is_empty() or str(recipe.get("output", "")) != "propellant":
+	if recipe.is_empty() or str(recipe.get("output", "")) not in ["propellant", "goods"]:
 		return 0.0
 	var resource: Dictionary = bodies[facility["body"]]["resources"].get(str(recipe["input"]), {})
 	return float(recipe["peak_output_kg_per_day"]) * float(resource.get("availability", 0.0)) * float(recipe["conversion"]) * power_share(facility)
@@ -2475,18 +2491,72 @@ static func is_player_built(facility: Dictionary) -> bool:
 	return bool(facility.get("player_built", false))
 
 
+## (0.5.14) The mine at the ship's place (an empty dictionary if there is none; only a landed ship uses a mine).
+static func mine_here() -> Dictionary:
+	return facility_here("mine") if ship_body() != "" else {}
+
+
+## (0.5.14) The resources a mine can work on at its body (those with an availability above zero), in the order of the type.
+static func mine_resources_at(facility: Dictionary) -> Array:
+	var result: Array = []
+	for resource_id: Variant in facility.get("mine_resources", []):
+		var resource: Dictionary = bodies[facility["body"]]["resources"].get(str(resource_id), {})
+		if float(resource.get("availability", 0.0)) > 0.0:
+			result.append(str(resource_id))
+	return result
+
+
+## (0.5.14) The player selects the resource that a mine works on (it keeps the goods already in its stock). Returns a message.
+static func set_mine_resource(resource_id: String) -> String:
+	var mine := mine_here()
+	if mine.is_empty():
+		return "There is no mine here."
+	if not mine_resources_at(mine).has(resource_id):
+		return "This body has no %s to mine." % str(resource_types[resource_id]["name"]).to_lower()
+	mine["mine_resource"] = resource_id
+	GameSave.save()
+	return "%s now mines %s." % [str(mine["name"]), str(resource_types[resource_id]["name"]).to_lower()]
+
+
+## (0.5.14) The total mass (kg) of the goods stored in a facility.
+static func goods_total_kg(facility: Dictionary) -> float:
+	var total := 0.0
+	for resource_id: Variant in facility_goods(facility):
+		total += float(facility_goods(facility)[resource_id])
+	return total
+
+
+## (0.5.14) The facilities that a landed ship can load goods from, free of charge: the mine first, then the cargo depot of the player.
+static func load_sources() -> Array:
+	var result: Array = []
+	var mine := mine_here()
+	if not mine.is_empty():
+		result.append(mine)
+	var depot := cargo_facility()
+	if not depot.is_empty() and is_player_built(depot):
+		result.append(depot)
+	return result
+
+
+## (0.5.14) The kg of a resource that can be loaded from the mine and the depot at the ship's place.
+static func loadable_kg(resource_id: String) -> float:
+	var total := 0.0
+	for source: Dictionary in load_sources():
+		total += float(facility_goods(source).get(resource_id, 0.0))
+	return total
+
+
 ## Why goods cannot be loaded from the depot at the ship's place now ("" if they can): a depot of the player, goods in stock, room for them on the ship.
 static func depot_load_problem(resource_id: String, kg: float) -> String:
 	if not resource_types.has(resource_id) or kg <= 0.0:
 		return "Nothing to load."
-	var facility := cargo_facility()
-	if facility.is_empty() or not is_player_built(facility):
-		return "Goods are loaded from a cargo depot (a shipyard sells them)."
-	var available := float(facility_goods(facility).get(resource_id, 0.0))
+	if load_sources().is_empty():
+		return "Goods are loaded from a cargo depot or a mine (a shipyard sells them)."
+	var available := loadable_kg(resource_id)
 	if available <= 0.0:
-		return "The depot has no %s." % str(resource_types[resource_id]["name"]).to_lower()
+		return "There is no %s to load here." % str(resource_types[resource_id]["name"]).to_lower()
 	if kg > available + 1.0e-6:
-		return "The depot has only %s kg." % thousands(available)
+		return "There is only %s kg here." % thousands(available)
 	if kg > ship_payload_kg - cargo_mass_kg() + 1.0e-6:
 		return "Not enough payload capacity (%s kg free)." % thousands(maxf(ship_payload_kg - cargo_mass_kg(), 0.0))
 	var density := float(resource_types[resource_id]["density_kg_m3"])
@@ -2500,16 +2570,25 @@ static func load_from_depot(resource_id: String, kg: float) -> String:
 	var problem := depot_load_problem(resource_id, kg)
 	if problem != "":
 		return problem
-	var facility := cargo_facility()
-	var goods := facility_goods(facility)
-	var left := float(goods[resource_id]) - kg
-	if left <= 0.0001:
-		goods.erase(resource_id)
-	else:
-		goods[resource_id] = left
-	cargo_stock[resource_id] = stock_of(resource_id) + kg
+	var names: PackedStringArray = []
+	var still := kg
+	for source: Dictionary in load_sources():   # (0.5.14) the mine first, then the depot
+		if still <= 0.0:
+			break
+		var goods := facility_goods(source)
+		var taken := minf(still, float(goods.get(resource_id, 0.0)))
+		if taken <= 0.0:
+			continue
+		var left := float(goods[resource_id]) - taken
+		if left <= 0.0001:
+			goods.erase(resource_id)
+		else:
+			goods[resource_id] = left
+		still -= taken
+		names.append(str(source["name"]))
+	cargo_stock[resource_id] = stock_of(resource_id) + (kg - still)
 	GameSave.save()
-	return "Loaded %s kg %s from %s." % [thousands(kg), str(resource_types[resource_id]["name"]).to_lower(), str(facility["name"])]
+	return "Loaded %s kg %s from %s." % [thousands(kg - still), str(resource_types[resource_id]["name"]).to_lower(), " and ".join(names)]
 
 
 ## Unloads kg of a resource from the ship at the ship's shipyard or cargo depot. A depot of the player stores it (no money); a shipyard that the player did not
@@ -3125,6 +3204,13 @@ static func deployable_type() -> String:
 		if type.has("resource"):
 			var resource: Dictionary = bodies[body_id]["resources"].get(type["resource"], {})
 			if float(resource.get("availability", 0.0)) <= 0.0:
+				continue
+		if type.has("mine_resources"):   # (0.5.14) a mine needs at least one of its resources on the body
+			var any_here := false
+			for resource_id: Variant in type["mine_resources"]:
+				if float((bodies[body_id]["resources"].get(str(resource_id), {}) as Dictionary).get("availability", 0.0)) > 0.0:
+					any_here = true
+			if not any_here:
 				continue
 		return type_id
 	return ""

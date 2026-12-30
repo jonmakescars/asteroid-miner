@@ -1832,3 +1832,13 @@ Install 0.5.12 first: this build changes only the files below.
 - Not tested in Godot or on the phone.
 - Changed files: scripts/game_state.gd, scripts/ship_design_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
 - Build label: Alpha v0.5.13 Testing
+
+## 0.5.14 - Version 0.5, economy step E7 (part 2): the mine; B-110
+Install 0.5.13 first: this build changes only the files below.
+- **B-110 (Jon, 0.5.13 tests 2 to 4):** the Landing list said "a landing aid does not count here" even when that aid's drag still helped the propulsive landing. When chutes are on board and the body has an atmosphere it now says "does not give a free landing here (designed for another body or a lighter landing mass), but its drag still helps"; the old text stays for an aid that gives no help (for example wings at Mars).
+- **The mine (E7 part 2, Jon: one mine type with a resource the player selects):** a facility type `mine` (kind mine, on the ground, the player's own) with a kit of 4000 kg at 300 million EUR (placeholder; it appears as a "Load mine kit" button at a shipyard and is deployed after landing like the plant kit), a solar array of 8 MW at 1 AU and a stock of at most 200000 kg. One mine per body. The player selects its resource (water ice, rock, metal ore, carbon or volatiles, those that the body has) in a list at the top of the Cargo screen of a landed ship; the first available one is selected at deployment; the goods already in the stock stay when the selection changes. Output per day = 2000 kg (recipes `mine_<resource>` in data/recipes.json, power 8 MW) x the availability of the resource on the body x the power share (same solar rule as the plant); the goods go into the stock of the mine up to its capacity. The quantity of the resource on the body stays infinite (using it up is a future item). A landed ship loads goods from the mine's stock and from the depot on the same body, free (the mine first), through the Load button of the Cargo screen ("Available here (mine and depot)"); goods cannot be unloaded into a mine (without a depot the Unload button reads Jettison). The orbit map line shows the resource, stock, output per day and power percentage.
+- `tools/balance.py` has a table for the mine (EUR/kg that pays the kit back in 365 days).
+- Future items (Jon, 30 December): the mine uses up the body's resource; the fuel kit becomes refining only and needs mined ice as feed-stock; all kits move into the cargo screen with loading and offloading.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/facilities.json, data/recipes.json, data/DATA_NOTES.md, tools/balance.py (not a game file)
+- Build label: Alpha v0.5.14 Testing

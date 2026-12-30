@@ -121,8 +121,37 @@ func _build() -> void:
 	message_label.add_theme_color_override("font_color", UserSettings.colour("warning"))
 	header.add_child(message_label)
 	_add_propellant()
+	_add_mine()
 	for resource_id: String in GameState.resource_order:
 		_add_resource(resource_id, at_yard, depot)
+
+
+## (0.5.14) At a mine: the resource it works on (selected by the player), its output and its stock. Goods are loaded from the stock below, like from a depot.
+func _add_mine() -> void:
+	var mine := GameState.mine_here()
+	if mine.is_empty():
+		return
+	var unit := UnitFormat.mass_kg_unit()
+	var head := Label.new()
+	head.text = "%s" % str(mine["name"])
+	head.add_theme_font_size_override("font_size", UserSettings.text_px(20))
+	column.add_child(head)
+	var available: Array = GameState.mine_resources_at(mine)
+	var selected := str(mine.get("mine_resource", ""))
+	var picker := OptionButton.new()
+	picker.custom_minimum_size = Vector2(0, 40)
+	for resource_id: Variant in available:
+		picker.add_item(str(GameState.resource_types[str(resource_id)]["name"]))
+	picker.selected = maxi(available.find(selected), 0)
+	picker.item_selected.connect(func(chosen: int) -> void:
+		var text := GameState.set_mine_resource(str(available[chosen]))
+		_build()
+		message_label.text = text)
+	column.add_child(picker)
+	_add_note(column, "Mining %s: +%s %s/day at %d%% power; stock %s of %s %s (the goods are loaded below, free of charge)." % [str(GameState.resource_types[selected]["name"]).to_lower() if GameState.resource_types.has(selected) else "nothing",
+			GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(mine))), unit, roundi(100.0 * GameState.power_share(mine)),
+			GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(mine))), GameState.thousands(UnitFormat.mass_kg(float(mine["storage_capacity_kg"]))), unit])
+	column.add_child(HSeparator.new())
 
 
 ## (0.5.4) At a propellant plant: the stock of the plant and the tank, with Load (plant to tank) and Unload (tank to plant).
@@ -170,11 +199,9 @@ func _add_resource(resource_id: String, at_yard: bool, depot: Dictionary) -> voi
 	column.add_child(head)
 	_add_note(column, "%s, density %s kg/m3, %s." % [str(GameState.storage_class_names.get(str(type["storage_class"]), str(type["storage_class"]))),
 			GameState.thousands(float(type["density_kg_m3"])), ("price %s EUR/kg at the shipyard" % GameState.thousands(float(price))) if price != null else "price 0 EUR/kg (it has no value yet and is not for sale: mines and factories make it)"])
-	var in_depot := 0.0
-	if not depot.is_empty() and GameState.is_player_built(depot):
-		in_depot = float(GameState.facility_goods(depot).get(resource_id, 0.0))
-		if in_depot > 0.0:
-			_add_note(column, "In the depot: %s %s." % [GameState.thousands(UnitFormat.mass_kg(in_depot)), UnitFormat.mass_kg_unit()])
+	var in_depot := GameState.loadable_kg(resource_id)   # (0.5.14) in the mine and the depot at this place
+	if in_depot > 0.0:
+		_add_note(column, "Available here (mine and depot): %s %s." % [GameState.thousands(UnitFormat.mass_kg(in_depot)), UnitFormat.mass_kg_unit()])
 	var on_partner := 0.0
 	if partner_index >= 0:
 		on_partner = float(GameState.goods_of(partner_index).get(resource_id, 0.0))

@@ -2656,6 +2656,13 @@ func _info_text() -> String:
 					stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(depot_goods[resource_id]))), UnitFormat.mass_kg_unit()])
 			lines.append("%s: %s" % [str(facility["name"]), ", ".join(stored) if not stored.is_empty() else "empty"])
 			continue
+		if facility["kind"] == "mine":   # (0.5.14) the resource, the stock and the output of a mine
+			var mine_unit := UnitFormat.mass_kg_unit()
+			var mined := str(facility.get("mine_resource", ""))
+			lines.append("%s (%s): %s %s of %s %s (+%s %s/day, power %d%%)" % [facility["name"], str(GameState.resource_types[mined]["name"]).to_lower() if GameState.resource_types.has(mined) else "nothing",
+					GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))), mine_unit, GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), mine_unit,
+					GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), mine_unit, roundi(100.0 * GameState.power_share(facility))])
+			continue
 		if facility["kind"] != "propellant_plant":
 			lines.append(str(facility["name"]))
 			continue

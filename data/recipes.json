@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "notes": "(0.5.10, E7) Recipes: what a facility makes. input: the resource used (its availability on the body scales the output, as before); output: what comes out (only 'propellant' for now: it goes into the stock of the facility); conversion: kg of output per kg of input; peak_output_kg_per_day: the output at full power on a body where the input has availability 1.0; power_mw: the electric power needed for the full output. Placeholder values. The power share of a facility = power supplied / power_mw, at most 1; the supply is the facility's solar array: power_supply_mw_at_1au / (distance from the Sun in AU)^2.",
+  "notes": "(0.5.10, E7) Recipes: what a facility makes. input: the resource used (its availability on the body scales the output, as before); output: what comes out (only 'propellant' for now: it goes into the stock of the facility); conversion: kg of output per kg of input; peak_output_kg_per_day: the output at full power on a body where the input has availability 1.0; power_mw: the electric power needed for the full output. Placeholder values. The power share of a facility = power supplied / power_mw, at most 1; the supply is the facility's solar array: power_supply_mw_at_1au / (distance from the Sun in AU)^2. (0.5.14) The mine has one recipe per resource (mine_<resource>): input and output are the same resource, output 'goods' goes into the stock of the mine; the player selects the resource.",
   "recipes": [
     {
       "id": "propellant_from_water",
@@ -10,6 +10,51 @@
       "conversion": 1.0,
       "peak_output_kg_per_day": 1000.0,
       "power_mw": 5.0
+    },
+    {
+      "id": "mine_water",
+      "name": "Mine: water",
+      "input": "water",
+      "output": "goods",
+      "conversion": 1.0,
+      "peak_output_kg_per_day": 2000.0,
+      "power_mw": 8.0
+    },
+    {
+      "id": "mine_rock",
+      "name": "Mine: rock",
+      "input": "rock",
+      "output": "goods",
+      "conversion": 1.0,
+      "peak_output_kg_per_day": 2000.0,
+      "power_mw": 8.0
+    },
+    {
+      "id": "mine_metal_ore",
+      "name": "Mine: metal ore",
+      "input": "metal_ore",
+      "output": "goods",
+      "conversion": 1.0,
+      "peak_output_kg_per_day": 2000.0,
+      "power_mw": 8.0
+    },
+    {
+      "id": "mine_carbon",
+      "name": "Mine: carbon",
+      "input": "carbon",
+      "output": "goods",
+      "conversion": 1.0,
+      "peak_output_kg_per_day": 2000.0,
+      "power_mw": 8.0
+    },
+    {
+      "id": "mine_volatiles",
+      "name": "Mine: volatiles",
+      "input": "volatiles",
+      "output": "goods",
+      "conversion": 1.0,
+      "peak_output_kg_per_day": 2000.0,
+      "power_mw": 8.0
     }
   ]
 }

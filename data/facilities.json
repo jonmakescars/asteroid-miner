@@ -15,6 +15,17 @@
       "kit": { "mass_kg": 3000.0, "cost_eur": 200000000.0 }
     },
     {
+      "id": "mine",
+      "name": "Mine",
+      "kind": "mine",
+      "player_built": true,
+      "on_ground": true,
+      "mine_resources": ["water", "rock", "metal_ore", "carbon", "volatiles"],
+      "power_supply_mw_at_1au": 8.0,
+      "storage_capacity_kg": 200000.0,
+      "kit": { "mass_kg": 4000.0, "cost_eur": 300000000.0 }
+    },
+    {
       "id": "shipyard",
       "name": "Orbital shipyard",
       "kind": "shipyard",
