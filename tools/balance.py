@@ -68,9 +68,10 @@ for bid in ("earth", "moon", "mars", "phobos", "deimos", "ceres"):
     b = bodies[bid]
     water = b["resources"].get("water", {}).get("availability", 0.0)
     share = power_share(plant, recipe, bid)
-    out = recipe["peak_output_kg_per_day"] * water * recipe["conversion"] * share
+    out = recipe["peak_output_kg_per_day"] * recipe["conversion"] * share   # (0.5.21) a refinery: the water comes from a mine, the body's own water does not scale the output
     days = kit_eur / (out * PROPELLANT_ORBIT) if out > 0 else float("inf")
     print("%-8s %6.2f %7.0f%% %9.2f %11.1f %14s" % (bid, sun_distance_au(bid), 100 * share, water, out, "%.0f" % days if out > 0 else "never"))
+print("(0.5.21: the plant only refines; the table assumes its feed stock is never empty. The water must be mined (see 1b: a mine makes %.0f kg/day at full power, a plant uses at most %.0f kg/day) and delivered by a ship, so the real pay-back is longer by the mine kit and the hauling.)" % (recipes["mine_water"]["peak_output_kg_per_day"], recipe["peak_output_kg_per_day"]))
 print("(A value of a few hundred days means a plant is a good first investment; years means the kit or the output needs a look.)")
 
 print()
@@ -88,6 +89,22 @@ for bid in ("moon", "mars", "phobos", "ceres"):
         share = power_share(mine, r, bid)
         out = r["peak_output_kg_per_day"] * a * r["conversion"] * share
         print("%-8s %-12s %6.0f%% %11.1f %20.0f" % (bid, res, 100 * share, out, mine_kit_eur / (365 * out)))
+print()
+print("=== 1c. Smelter and factory (0.5.22): output per day and the chain from mined ore ===")
+for tid in ("smelter", "factory"):
+    t = facilities[tid]
+    r = recipes[t["recipe"]]
+    kit = t["kit"]["cost_eur"] + t["kit"]["mass_kg"] * LAUNCH
+    print("%s: kit %s, %.0f kg/day of %s at full power, uses %.0f kg/day of %s (%.2f kg out per kg in), array %.0f MW at 1 AU." % (t["name"], money(kit), r["peak_output_kg_per_day"], r["output"],
+          r["peak_output_kg_per_day"] / r["conversion"], r["input"], r["conversion"], t["supply"] if "supply" in t else t["power_supply_mw_at_1au"]))
+sm, fa = recipes["smelt_metal_ore"], recipes["make_structural_parts"]
+need_ore = fa["peak_output_kg_per_day"] / fa["conversion"] / sm["conversion"]
+print("A factory at full power (%.0f kg/day of structural parts) needs %.0f kg/day of base metals, which a smelter makes from %.0f kg/day of ore; one mine (%.0f kg/day at full power on ore) feeds %.1f of such chains." % (
+    fa["peak_output_kg_per_day"], fa["peak_output_kg_per_day"] / fa["conversion"], need_ore, recipes["mine_metal_ore"]["peak_output_kg_per_day"], recipes["mine_metal_ore"]["peak_output_kg_per_day"] / need_ore))
+sp = resources["structural_parts"]["price_eur_per_kg"]
+chain_kits = facilities["mine"]["kit"]["cost_eur"] + facilities["smelter"]["kit"]["cost_eur"] + facilities["factory"]["kit"]["cost_eur"] + (facilities["mine"]["kit"]["mass_kg"] + facilities["smelter"]["kit"]["mass_kg"] + facilities["factory"]["kit"]["mass_kg"]) * LAUNCH
+print("Structural parts are worth %.0f EUR/kg at an orbital yard (the yard buys them back at that price); the chain of mine, smelter and factory costs %s in kits and makes %.0f kg/day = %s/day at Earth-like power: pay-back %.0f days before hauling." % (
+    sp, money(chain_kits), fa["peak_output_kg_per_day"], money(fa["peak_output_kg_per_day"] * sp), chain_kits / (fa["peak_output_kg_per_day"] * sp)))
 print()
 print("=== 2. Default ship: price and pay-back by cargo ===")
 price, dry_kg = ship_price(design)

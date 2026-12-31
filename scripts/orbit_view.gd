@@ -222,7 +222,6 @@ var orbit_title: Label
 var planner_row: HFlowContainer
 var ops_row: HFlowContainer
 var syncing_aero := false
-var kit_buttons: Dictionary = {}   # facility type id -> button
 
 
 func _ready() -> void:
@@ -526,11 +525,6 @@ func _build_ui() -> void:
 	ops_row = bar.add_row()
 	refuel_button = _add_button(ops_row, "Refuel", _on_refuel)
 	buy_button = _add_button(ops_row, "Buy propellant", _on_buy)
-	for type_id in GameState.kit_type_ids():
-		var id: String = type_id
-		var kit_button := _add_button(ops_row, "Load %s kit" % str(GameState.facility_types[id]["name"]).to_lower(),
-				func() -> void: GameState.message = GameState.load_kit(id))
-		kit_buttons[id] = kit_button
 	shield_button = _add_button(ops_row, "Replace heat shield", func() -> void: GameState.message = GameState.replace_shield())
 	deploy_button = _add_button(ops_row, "Deploy", _on_deploy)
 	land_button = _add_button(ops_row, "Land", func() -> void: GameState.message = GameState.land())
@@ -1043,7 +1037,13 @@ func _on_target_changed() -> void:
 func _present_orbit_segment(target_id: String) -> Dictionary:
 	var parked := GameState.parked_leg()
 	if not parked.is_empty():
-		return parked["segment"] if str(parked["parent"]) == target_id else {}
+		if str(parked["parent"]) != target_id:
+			return {}
+		# (0.5.20, Jon) the orbit the ship is on is the draft only when the ship is in the target's own sphere of view; a ship in an orbit round Mars that matches
+		# Phobos (context Phobos) gets the default orbit of Mars when Mars is the destination
+		if GameState.ship_context_id != "" and GameState.ship_context_id != target_id:
+			return {}
+		return parked["segment"]
 	var state := Trajectory.ship_state(GameState.plan_base_jd(time_jd))   # (0.3.109) during an aerobraking pass: the orbit after the pass
 	if str(state["frame"]) != target_id:
 		return {}
@@ -2328,9 +2328,6 @@ func _update_ui() -> void:
 	var at_yard := ship_body != "" and not GameState.facility_here("shipyard").is_empty()
 	buy_button.visible = at_yard
 	buy_button.disabled = GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001 or GameState.budget_eur <= 0.0
-	for type_id in kit_buttons:
-		kit_buttons[type_id].visible = at_yard
-		kit_buttons[type_id].disabled = GameState.kit_load_problem(type_id) != ""
 	deploy_button.visible = GameState.deployable_type() != ""
 	var landing_text := GameState.landing_problem()
 	land_button.visible = GameState.landed_on == "" and ship_body != "" and GameState.has_hard_surface(ship_body) and not GameState.ship_lost
@@ -2664,13 +2661,24 @@ func _info_text() -> String:
 					GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))), mine_unit, GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), mine_unit,
 					GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), mine_unit, roundi(100.0 * GameState.power_share(facility))])
 			continue
+		if facility["kind"] == "processor":   # (0.5.22) smelter and factory: the output stock, the output per day and the input available
+			var proc_unit := UnitFormat.mass_kg_unit()
+			var proc_recipe := GameState.recipe_of(facility)
+			var feed_id := GameState.feed_resource(facility)
+			lines.append("%s (%s): %s %s of %s %s (up to %s %s/day, power %d%%; %s available at the body: %s %s)" % [facility["name"], str(proc_recipe.get("name", "")).to_lower(),
+					GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))), proc_unit, GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), proc_unit,
+					GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), proc_unit, roundi(100.0 * GameState.power_share(facility)),
+					str(GameState.resource_types[feed_id]["name"]).to_lower() if GameState.resource_types.has(feed_id) else "nothing",
+					GameState.thousands(UnitFormat.mass_kg(GameState.feed_available_kg(facility) + GameState.feed_kg(facility))), proc_unit])
+			continue
 		if facility["kind"] != "propellant_plant":
 			lines.append(str(facility["name"]))
 			continue
 		var plant_unit := UnitFormat.mass_kg_unit()
-		lines.append("%s: %s %s of %s %s (+%s %s/day, power %d%%)" % [facility["name"], GameState.thousands(UnitFormat.mass_kg(float(facility["stock_kg"]))), plant_unit,
+		lines.append("%s: %s %s of %s %s (up to %s %s/day, power %d%%; water available at the body: %s %s)" % [facility["name"], GameState.thousands(UnitFormat.mass_kg(float(facility["stock_kg"]))), plant_unit,
 				GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), plant_unit,
-				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), plant_unit, roundi(100.0 * GameState.power_share(facility))])
+				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), plant_unit, roundi(100.0 * GameState.power_share(facility)),
+				GameState.thousands(UnitFormat.mass_kg(GameState.feed_available_kg(facility) + GameState.feed_kg(facility))), plant_unit])
 	if plan.is_empty():
 		if not route_draft.is_empty():
 			lines.append("Plan: %s %s (route not calculated yet)" % ["new orbit around" if str(route_draft["target_id"]) == str(GameState.ship_body()) else "to", bodies[str(route_draft["target_id"])]["name"]])

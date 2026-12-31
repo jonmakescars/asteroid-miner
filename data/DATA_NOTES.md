@@ -1885,3 +1885,38 @@ Install 0.5.18 first: this build changes only the files below.
 - Not tested in Godot or on the phone.
 - Changed files: scripts/game_state.gd, scripts/menu_view.gd, data/DATA_NOTES.md
 - Build label: Alpha v0.5.19 Testing
+
+## 0.5.20 - Landing limit 1005 km, default orbit in the planner when the ship is in another sphere of view (Jon, 0.5.19 tests 4 and 6)
+Install 0.5.19 first: this build changes only the files below.
+- **Landing limit:** `GameState.LANDING_MAX_ALTITUDE_KM` 1000 -> 1005 km (a circular orbit of 1000 km had its apoapsis a little above 1000 km, so it could not land).
+- **Planner default orbit:** the target orbit offered for a destination is the orbit the ship is on now only when the ship is in the sphere of view of that destination (`GameState.ship_context_id == target`), not just when the ship's orbit is round it. A ship that has lifted off from Phobos or Deimos is in a Mars orbit that matches the moon, in the view of the moon, so a course to Mars now offers the default Mars orbit (the destination's own default or the orbit chosen before), not the moon-matching orbit (`OrbitView._present_orbit_segment`).
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.20 Testing
+
+## 0.5.21 - Kits in the Cargo screen, the propellant plant as a refinery (decisions 21 and 22); includes everything of 0.5.20
+Install 0.5.19 first (0.5.20 was not installed: its changes are in this build): this build changes only the files below.
+- **Included from 0.5.20:** the landing limit is 1005 km; the planner offers the default orbit of a destination when the ship is in another sphere of view than the destination (`OrbitView._present_orbit_segment`, after a lift-off from Phobos or Deimos).
+- **Kits in the Cargo screen (decision 22):** a new section "Equipment kits" (`CargoView._add_kits`): per kit type the mass, the number on board, the price at a shipyard, a Load button (a kit is bought at a shipyard, or loaded free of charge from a cargo depot that holds one) and an Offload button (at a shipyard the kit is refunded at the price a kit costs there; at a cargo depot it is stored in the depot, `facility["kits"]`). The "Load ... kit" buttons are gone from the orbit map (Deploy stays there). New functions `kit_offload_problem`, `offload_kit`, `kits_in_depot_here`; `load_kit` and `kit_load_problem` take the depot into account.
+- **Refinery (decision 21):** the propellant plant no longer depends on the water of its body: it refines the water in its own feed stock (`facility["goods"]["water"]`) into propellant, at most the peak output of its recipe x conversion x power share per day, and uses up 1 kg of water per kg of propellant (`_update_facilities`, `facility_output_per_day`). The type has no `resource` any more, so the kit can be deployed on any body with a ground. Water gets into the feed stock from the Cargo screen: load water from a mine or a depot, then the button "Put the water on board into the plant" (`GameState.feed_plant`, limit: the storage capacity). The orbit map line of the plant shows the feed stock. Plants of older saves keep their propellant stock but make nothing until they get water.
+- `tools/balance.py`: the plant table no longer scales with the water of the body, and says that the water must be mined and hauled.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/facilities.json, data/recipes.json, data/DATA_NOTES.md, tools/balance.py
+- Build label: Alpha v0.5.21 Testing
+
+## 0.5.22 - Automatic feed of refineries, smelter and factory (E7 part 4)
+Install 0.5.21 first: this build changes only the files below.
+- **Automatic feed (Jon, 0.5.21 test 8):** a refinery takes the input it needs by itself: first from its own feed stock (filled by the Cargo screen button), then from the mine, the cargo depot and the processors at its own body (`GameState._draw_feed`, `feed_sources`). The propellant plant therefore works at once next to a mine that mines water. Hauling by ship is only needed between bodies. The plant's Cargo screen note and its orbit map line show the feed stock and what the body offers.
+- **Smelter and factory:** two new facility types of kind `processor` (kits: smelter 3500 kg / 250 million EUR, factory 5000 kg / 400 million EUR; placeholders). Recipes: `smelt_metal_ore` (metal ore -> base metals, 0.6 kg out per kg in, 1000 kg/day peak, 8 MW) and `make_structural_parts` (base metals -> structural parts, 0.9, 500 kg/day peak, 6 MW). Output per day = peak x power share, using output / conversion of the input; the output goes into the goods of the facility (capacity 200000 kg), where a landed ship loads it free of charge (`load_sources` now includes the processors at the ship's place); the factory takes base metals from the smelter at the same body by itself. The Cargo screen has a section per processor (product stock, feed stock, a button "Put the ... on board into the ...") and the orbit map shows a line per processor. The kits are deployed like the other kits (landed, one of each type per body, no resource needed).
+- Generic helpers: `is_refinery`, `feed_dict`, `feed_resource`, `feed_kg`, `feed_available_kg`, `feed_problem`, `feed_facility` (replace `plant_feed_kg`, `plant_feed_problem`, `feed_plant`), `processors_here`.
+- `tools/balance.py`: new section 1c (smelter and factory, the chain mine - smelter - factory). Note: a shipyard still takes goods back at their price, so structural parts made by a factory can be sold to an orbital yard at 6000 EUR/kg (E8 will replace this with a real market).
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/facilities.json, data/recipes.json, data/DATA_NOTES.md, tools/balance.py
+- Build label: Alpha v0.5.22 Testing
+
+## 0.5.23 - No manual feeding (Jon, 0.5.22 test 3)
+Install 0.5.22 first.
+- The "Put the ... on board into the ..." button and `GameState.feed_problem` / `feed_facility` are removed. Refineries (plant, smelter, factory) take their input only from the mine, the depot and the other processors at their body; goods a ship hauls in are unloaded into the depot (or the shipyard warehouse), where the refineries find them. Water left in the feed stock of a plant from an older save is still used first.
+- The Cargo screen notes and the orbit map lines now show the input available at the body (mine, depot, processors, plus any old feed stock).
+- Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.23 Testing

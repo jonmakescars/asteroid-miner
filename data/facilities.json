@@ -1,13 +1,12 @@
 {
   "format_version": 1,
-  "notes": "Facility types (0.5.3: a depot is a facility of the player that stores goods; a shipyard is not the player's: it sells goods at the Earth price and takes them back at that price. Only a shipyard builds ships). Placeholder values for balancing. A propellant plant turns the named resource into propellant: output per day = peak_output_kg_per_day x availability of the resource on the body (see bodies.json) x conversion. A type with a 'kit' can be loaded onto a ship at a shipyard (costs cost_eur, takes mass_kg of the ship's payload) and deployed at a body from orbit.",
+  "notes": "Facility types (0.5.3: a depot is a facility of the player that stores goods; a shipyard is not the player's: it sells goods at the Earth price and takes them back at that price. Only a shipyard builds ships). Placeholder values for balancing. (0.5.22: a smelter and a factory are 'processor' facilities: recipe input from their feed stock, the mine, the depot or another processor; output into their own goods.) (0.5.21) A propellant plant is a refinery: it turns the water in its own feed stock (put there from a mine or a depot) into propellant, up to the peak output of its recipe x conversion x power share per day; it does not depend on the water of the body. A type with a 'kit' can be loaded onto a ship at a shipyard (costs cost_eur, takes mass_kg of the ship's payload) and deployed at a body from orbit.",
   "types": [
     {
       "id": "propellant_plant",
       "name": "Propellant plant",
       "kind": "propellant_plant",
       "on_ground": true,
-      "resource": "water",
       "recipe": "propellant_from_water",
       "power_supply_mw_at_1au": 5.0,
       "storage_capacity_kg": 500000.0,
@@ -24,6 +23,28 @@
       "power_supply_mw_at_1au": 8.0,
       "storage_capacity_kg": 200000.0,
       "kit": { "mass_kg": 4000.0, "cost_eur": 300000000.0 }
+    },
+    {
+      "id": "smelter",
+      "name": "Smelter",
+      "kind": "processor",
+      "player_built": true,
+      "on_ground": true,
+      "recipe": "smelt_metal_ore",
+      "power_supply_mw_at_1au": 8.0,
+      "storage_capacity_kg": 200000.0,
+      "kit": { "mass_kg": 3500.0, "cost_eur": 250000000.0 }
+    },
+    {
+      "id": "factory",
+      "name": "Factory",
+      "kind": "processor",
+      "player_built": true,
+      "on_ground": true,
+      "recipe": "make_structural_parts",
+      "power_supply_mw_at_1au": 6.0,
+      "storage_capacity_kg": 200000.0,
+      "kit": { "mass_kg": 5000.0, "cost_eur": 400000000.0 }
     },
     {
       "id": "shipyard",

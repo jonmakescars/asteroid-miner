@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "notes": "(0.5.10, E7) Recipes: what a facility makes. input: the resource used (its availability on the body scales the output, as before); output: what comes out (only 'propellant' for now: it goes into the stock of the facility); conversion: kg of output per kg of input; peak_output_kg_per_day: the output at full power on a body where the input has availability 1.0; power_mw: the electric power needed for the full output. Placeholder values. The power share of a facility = power supplied / power_mw, at most 1; the supply is the facility's solar array: power_supply_mw_at_1au / (distance from the Sun in AU)^2. (0.5.14) The mine has one recipe per resource (mine_<resource>): input and output are the same resource, output 'goods' goes into the stock of the mine; the player selects the resource.",
+  "notes": "(0.5.10, E7) Recipes: what a facility makes. input: the resource used (its availability on the body scales the output, as before); output: what comes out (only 'propellant' for now: it goes into the stock of the facility); conversion: kg of output per kg of input; peak_output_kg_per_day: the output at full power on a body where the input has availability 1.0; power_mw: the electric power needed for the full output. Placeholder values. The power share of a facility = power supplied / power_mw, at most 1; the supply is the facility's solar array: power_supply_mw_at_1au / (distance from the Sun in AU)^2. (0.5.22) Processors (smelter, factory): output = peak_output_kg_per_day x power share per day, of the resource 'output', using output / conversion of the input; the input is taken from the facility's own feed stock, then from the mine, the depot and the other processors at the body. Placeholder values. (0.5.21) The propellant plant is a refinery: its recipe input (water) comes from the plant's feed stock, not from the body, so the availability of the body does not scale its output. (0.5.14) The mine has one recipe per resource (mine_<resource>): input and output are the same resource, output 'goods' goes into the stock of the mine; the player selects the resource.",
   "recipes": [
     {
       "id": "propellant_from_water",
@@ -10,6 +10,24 @@
       "conversion": 1.0,
       "peak_output_kg_per_day": 1000.0,
       "power_mw": 5.0
+    },
+    {
+      "id": "smelt_metal_ore",
+      "name": "Metal ore to base metals",
+      "input": "metal_ore",
+      "output": "base_metals",
+      "conversion": 0.6,
+      "peak_output_kg_per_day": 1000.0,
+      "power_mw": 8.0
+    },
+    {
+      "id": "make_structural_parts",
+      "name": "Base metals to structural parts",
+      "input": "base_metals",
+      "output": "structural_parts",
+      "conversion": 0.9,
+      "peak_output_kg_per_day": 500.0,
+      "power_mw": 6.0
     },
     {
       "id": "mine_water",

@@ -79,7 +79,7 @@ func _build() -> void:
 			if float(source_goods.get(resource_id, 0.0)) > 0.0:
 				stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(source_goods[resource_id]))), UnitFormat.mass_kg_unit()])
 		var kind := str(source["kind"])
-		_add_note(header, "%s: %s." % ["In the mine" if kind == "mine" else ("In the shipyard warehouse" if kind == "shipyard" else "In the depot"), ", ".join(stored) if not stored.is_empty() else "nothing"])
+		_add_note(header, "%s: %s." % ["In the mine" if kind == "mine" else ("In the shipyard warehouse" if kind == "shipyard" else ("In the %s" % str(source["name"]).get_slice(" on ", 0).to_lower() if kind == "processor" else "In the depot")), ", ".join(stored) if not stored.is_empty() else "nothing"])
 	var partners: Array = GameState.docked_direct(GameState.active_ship)
 	if partners.is_empty():
 		partner_index = -1
@@ -123,6 +123,8 @@ func _build() -> void:
 	header.add_child(message_label)
 	_add_propellant()
 	_add_mine()
+	_add_processors()
+	_add_kits()
 	for resource_id: String in GameState.resource_order:
 		_add_resource(resource_id, at_yard, depot)
 
@@ -155,6 +157,82 @@ func _add_mine() -> void:
 	column.add_child(HSeparator.new())
 
 
+## (0.5.21, Jon) Equipment kits: bought and loaded at a shipyard (or loaded free of charge from a cargo depot that holds one), offloaded at a shipyard (refund at the price) or into a cargo depot.
+func _add_kits() -> void:
+	var yard := not GameState.facility_here("shipyard").is_empty()
+	var stored: Array = GameState.kits_in_depot_here()
+	if not yard and stored.is_empty() and GameState.cargo.is_empty() and GameState.cargo_facility().is_empty():
+		return
+	var unit := UnitFormat.mass_kg_unit()
+	var head := Label.new()
+	head.text = "Equipment kits"
+	head.add_theme_font_size_override("font_size", UserSettings.text_px(20))
+	column.add_child(head)
+	if not stored.is_empty():
+		var in_depot: PackedStringArray = []
+		for type_id: String in GameState.kit_type_ids():
+			var count := stored.count(type_id)
+			if count > 0:
+				in_depot.append("%d x %s kit" % [count, str(GameState.facility_types[type_id]["name"]).to_lower()])
+		_add_note(column, "In the depot: %s." % ", ".join(in_depot))
+	for type_id: String in GameState.kit_type_ids():
+		var name_text := str(GameState.facility_types[type_id]["name"]).to_lower()
+		var on_board := GameState.cargo.count(type_id)
+		var in_store := stored.count(type_id)
+		if not yard and on_board == 0 and in_store == 0:
+			continue
+		var kit: Dictionary = GameState.facility_types[type_id]["kit"]
+		_add_note(column, "%s kit: %s %s, %s on board%s." % [name_text.capitalize(), GameState.thousands(UnitFormat.mass_kg(float(kit["mass_kg"]))), unit, on_board,
+				(", price %s EUR here" % GameState.thousands(GameState.kit_cost_here(type_id))) if yard else ""])
+		var row := HFlowContainer.new()
+		row.add_theme_constant_override("h_separation", 8)
+		column.add_child(row)
+		var load_button := Button.new()
+		load_button.text = "Load %s kit" % name_text
+		load_button.custom_minimum_size = Vector2(0, 44)
+		load_button.disabled = GameState.kit_load_problem(type_id) != ""
+		load_button.pressed.connect(func() -> void:
+			var text := GameState.load_kit(type_id)
+			_build()
+			message_label.text = text)
+		row.add_child(load_button)
+		if on_board > 0:
+			var offload_button := Button.new()
+			offload_button.text = "Offload %s kit" % name_text
+			offload_button.custom_minimum_size = Vector2(0, 44)
+			offload_button.disabled = GameState.kit_offload_problem(type_id) != ""
+			offload_button.pressed.connect(func() -> void:
+				var text := GameState.offload_kit(type_id)
+				_build()
+				message_label.text = text)
+			row.add_child(offload_button)
+	column.add_child(HSeparator.new())
+
+
+## (0.5.23) The input of a refinery (plant, smelter, factory): what the body offers by itself. No manual feeding any more (Jon): hauled goods are unloaded into the depot.
+func _add_feed(facility: Dictionary) -> void:
+	var unit := UnitFormat.mass_kg_unit()
+	var input_id := GameState.feed_resource(facility)
+	var input_name := str(GameState.resource_types[input_id]["name"]).to_lower() if GameState.resource_types.has(input_id) else "nothing"
+	_add_note(column, "Input (%s): taken by itself from the mine, the depot and the processors at this body (%s %s there now; goods you haul here are unloaded into the depot); it makes up to %s %s/day at %d%% power." % [input_name,
+			GameState.thousands(UnitFormat.mass_kg(GameState.feed_available_kg(facility) + GameState.feed_kg(facility))), unit,
+			GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), unit, roundi(100.0 * GameState.power_share(facility))])
+
+
+## (0.5.22) At a smelter or a factory: the product in its stock (loaded below, free of charge) and its input.
+func _add_processors() -> void:
+	for facility: Dictionary in GameState.processors_here():
+		var head := Label.new()
+		head.text = str(facility["name"])
+		head.add_theme_font_size_override("font_size", UserSettings.text_px(20))
+		column.add_child(head)
+		var recipe := GameState.recipe_of(facility)
+		_add_note(column, "%s: stock %s of %s %s (the product is loaded below, free of charge)." % [str(recipe.get("name", "")), GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))),
+				GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), UnitFormat.mass_kg_unit()])
+		_add_feed(facility)
+		column.add_child(HSeparator.new())
+
+
 ## (0.5.4) At a propellant plant: the stock of the plant and the tank, with Load (plant to tank) and Unload (tank to plant).
 func _add_propellant() -> void:
 	var plant := GameState.plant_here()
@@ -168,6 +246,8 @@ func _add_propellant() -> void:
 	column.add_child(head)
 	_add_note(column, "%s: %s of %s %s in stock." % [str(plant["name"]), GameState.thousands(UnitFormat.mass_kg(float(plant["stock_kg"]))),
 			GameState.thousands(UnitFormat.mass_kg(float(plant["storage_capacity_kg"]))), unit])
+	# (0.5.21, Jon) the plant only refines: it needs water in its feed stock; (0.5.22) it takes it by itself from the mine and the depot at its body
+	_add_feed(plant)
 	var row := HFlowContainer.new()
 	row.add_theme_constant_override("h_separation", 8)
 	column.add_child(row)

@@ -1257,7 +1257,7 @@ static func ship_total_mass_kg() -> float:
 
 ## (0.5.6) "" when the selected ship can land on the body it orbits, else the reason. Rules: a body with a surface, a ship alone in a near-circular orbit
 ## round it without a running plan, and the landing rules of the ship design (landing aids, thrust-to-weight, delta-v for a propulsive landing).
-const LANDING_MAX_ALTITUDE_KM := 1000.0   # (0.5.19, Jon) a ship lands only from an orbit whose apoapsis (and so periapsis) is lower than this
+const LANDING_MAX_ALTITUDE_KM := 1005.0   # (0.5.19, Jon; 0.5.20: 1005, a circular 1000 km orbit has its apoapsis a little above 1000 km) a ship lands only from an orbit whose apoapsis (and so periapsis) is lower than this
 static func landing_problem() -> String:
 	if ship_lost:
 		return "The ship is lost."
@@ -2425,8 +2425,24 @@ static func _update_facilities() -> void:
 			continue
 		facility["last_jd"] = time_jd
 		if facility["kind"] == "propellant_plant":
-			facility["stock_kg"] = minf(float(facility["stock_kg"]) + facility_output_per_day(facility) * days,
-					float(facility["storage_capacity_kg"]))
+			# (0.5.21, Jon) the plant is a refinery: it turns water into propellant; (0.5.22) the water comes from its own feed stock, then by itself from the mine and the depot at its body
+			var plant_recipe := recipe_of(facility)
+			var plant_conversion := maxf(float(plant_recipe.get("conversion", 1.0)), 0.0001)
+			var plant_room := maxf(float(facility["storage_capacity_kg"]) - float(facility["stock_kg"]), 0.0)
+			var wanted := minf(facility_output_per_day(facility) * days, plant_room)
+			var plant_made := _draw_feed(facility, wanted / plant_conversion) * plant_conversion
+			if plant_made > 0.0:
+				facility["stock_kg"] = float(facility["stock_kg"]) + plant_made
+		elif facility["kind"] == "processor":   # (0.5.22) smelter and factory: the input comes from the feed stock, the mine, the depot or another processor; the output goes into the goods of the facility
+			var recipe := recipe_of(facility)
+			var conversion := maxf(float(recipe.get("conversion", 1.0)), 0.0001)
+			var out_goods := facility_goods(facility)
+			var out_room := maxf(float(facility["storage_capacity_kg"]) - goods_total_kg(facility), 0.0)
+			var out_wanted := minf(facility_output_per_day(facility) * days, out_room)
+			var out_made := _draw_feed(facility, out_wanted / conversion) * conversion
+			if out_made > 0.0:
+				var out_id := str(recipe["output"])
+				out_goods[out_id] = float(out_goods.get(out_id, 0.0)) + out_made
 		elif facility["kind"] == "mine":   # (0.5.14) the goods of the selected resource go into the stock of the mine, up to its capacity
 			var goods := facility_goods(facility)
 			var room := float(facility["storage_capacity_kg"]) - goods_total_kg(facility)
@@ -2467,10 +2483,91 @@ static func power_share(facility: Dictionary) -> float:
 ## Production per day (kg) of a facility right now (zero for facilities that do not produce): the peak output of the recipe times the availability of the input on the body times the power share.
 static func facility_output_per_day(facility: Dictionary) -> float:
 	var recipe := recipe_of(facility)
+	if str(facility["kind"]) == "processor":   # (0.5.22) the peak output is the output at full power (the input used is output / conversion)
+		return 0.0 if recipe.is_empty() else float(recipe["peak_output_kg_per_day"]) * power_share(facility)
 	if recipe.is_empty() or str(recipe.get("output", "")) not in ["propellant", "goods"]:
 		return 0.0
+	if str(facility["kind"]) == "propellant_plant":   # (0.5.21) the refinery does not mine: no availability of the body, only power (the feed stock limits it in _update_facilities)
+		return float(recipe["peak_output_kg_per_day"]) * float(recipe["conversion"]) * power_share(facility)
 	var resource: Dictionary = bodies[facility["body"]]["resources"].get(str(recipe["input"]), {})
 	return float(recipe["peak_output_kg_per_day"]) * float(resource.get("availability", 0.0)) * float(recipe["conversion"]) * power_share(facility)
+
+
+## (0.5.22) Facilities that take in a resource and make another: the propellant plant (water) and the processors (smelter, factory).
+static func is_refinery(facility: Dictionary) -> bool:
+	return str(facility["kind"]) == "propellant_plant" or str(facility["kind"]) == "processor"
+
+
+## (0.5.22) The dictionary that holds the feed stock of a refinery {resource id: kg}: the plant keeps its water in its goods, a processor has a feed stock of its own.
+static func feed_dict(facility: Dictionary) -> Dictionary:
+	if str(facility["kind"]) == "propellant_plant":
+		return facility_goods(facility)
+	if not facility.has("feed"):
+		facility["feed"] = {}
+	return facility["feed"]
+
+
+## (0.5.22) The resource that a refinery takes in (the input of its recipe).
+static func feed_resource(facility: Dictionary) -> String:
+	return str(recipe_of(facility).get("input", ""))
+
+
+## (0.5.22) The feed stock of a refinery (kg of its input resource).
+static func feed_kg(facility: Dictionary) -> float:
+	return float(feed_dict(facility).get(feed_resource(facility), 0.0))
+
+
+## (0.5.22, Jon) Where a refinery gets its input from by itself, besides its own feed stock: the mine, the cargo depot and the processors at its body (the smelter feeds the factory).
+static func feed_sources(facility: Dictionary) -> Array:
+	var result: Array = []
+	for other in facilities_at(str(facility["body"])):
+		var kind := str(other["kind"])
+		if str(other["id"]) == str(facility["id"]):
+			continue
+		if kind == "mine" or kind == "depot" or kind == "processor":
+			result.append(other)
+	return result
+
+
+## (0.5.22) The input available to a refinery from the mine, depot and processors at its body (kg).
+static func feed_available_kg(facility: Dictionary) -> float:
+	var total := 0.0
+	var resource_id := feed_resource(facility)
+	for source: Dictionary in feed_sources(facility):
+		total += float(facility_goods(source).get(resource_id, 0.0))
+	return total
+
+
+## (0.5.22) Takes up to kg of the input of a refinery: first from its own feed stock, then from the mine, the depot and the processors at its body. Returns the kg taken.
+static func _draw_feed(facility: Dictionary, kg: float) -> float:
+	var resource_id := feed_resource(facility)
+	var still := kg
+	var own := feed_dict(facility)
+	var from_own := minf(still, float(own.get(resource_id, 0.0)))
+	if from_own > 0.0:
+		own[resource_id] = float(own[resource_id]) - from_own
+		still -= from_own
+	for source: Dictionary in feed_sources(facility):
+		if still <= 0.0:
+			break
+		var goods := facility_goods(source)
+		var taken := minf(still, float(goods.get(resource_id, 0.0)))
+		if taken > 0.0:
+			goods[resource_id] = float(goods[resource_id]) - taken
+			still -= taken
+	return kg - still
+
+
+## (0.5.22) The processors (smelter, factory) at the ship's place; only a landed ship uses them.
+static func processors_here() -> Array:
+	var result: Array = []
+	var body_id := ship_place()
+	if body_id == "" or not on_ground_now():
+		return result
+	for facility in facilities_at(body_id):
+		if str(facility["kind"]) == "processor":
+			result.append(facility)
+	return result
 
 
 ## The facilities at a body.
@@ -2546,6 +2643,7 @@ static func load_sources() -> Array:
 	var mine := mine_here()
 	if not mine.is_empty():
 		result.append(mine)
+	result.append_array(processors_here())   # (0.5.22) a landed ship loads the output of a smelter or a factory
 	var depot := cargo_facility()
 	if not depot.is_empty() and (is_player_built(depot) or not facility_goods(depot).is_empty()):   # (0.5.15) also the warehouse of a shipyard that holds goods
 		result.append(depot)
@@ -3226,23 +3324,68 @@ static func kit_type_ids() -> Array:
 ## Why a kit cannot be loaded now ("" if it can).
 static func kit_load_problem(type_id: String) -> String:
 	var kit: Dictionary = facility_types[type_id]["kit"]
-	if facility_here("shipyard").is_empty():
-		return "Kits are loaded at a shipyard where the ship is (on the ground or in orbit)."
+	var from_depot := kits_in_depot_here().has(type_id)   # (0.5.21) a kit stored in the player's depot is loaded free of charge
+	if facility_here("shipyard").is_empty() and not from_depot:
+		return "Kits are bought at a shipyard where the ship is, or loaded from a cargo depot that holds one."
 	if float(kit["mass_kg"]) > ship_payload_kg - cargo_mass_kg():
 		return "Not enough payload capacity for the kit."
-	if kit_cost_here(type_id) > budget_eur:
+	if not from_depot and kit_cost_here(type_id) > budget_eur:
 		return "Not enough budget for the kit."
 	return ""
 
 
-## Buys a kit at the shipyard and loads it. Returns a message.
+## (0.5.21) The kits stored in the cargo depot at the ship's place (type ids; a facility of an older save has none).
+static func kits_in_depot_here() -> Array:
+	var depot := cargo_facility()
+	if depot.is_empty() or not is_player_built(depot):
+		return []
+	return (depot.get("kits", []) as Array)
+
+
+## Loads a kit: bought at a shipyard, or taken free of charge from the cargo depot. Returns a message.
 static func load_kit(type_id: String) -> String:
 	var problem := kit_load_problem(type_id)
 	if problem != "":
 		return problem
-	spend("kits", kit_cost_here(type_id), "%s kit" % str(facility_types[type_id]["name"]))
+	var name_text := str(facility_types[type_id]["name"])
+	var stored := kits_in_depot_here()
+	if stored.has(type_id):
+		stored.erase(type_id)
+		cargo.append(type_id)
+		GameSave.save()
+		return "Loaded: %s kit from %s." % [name_text, str(cargo_facility()["name"])]
+	spend("kits", kit_cost_here(type_id), "%s kit" % name_text)
 	cargo.append(type_id)
-	return "Loaded: %s kit." % facility_types[type_id]["name"]
+	return "Loaded: %s kit." % name_text
+
+
+## (0.5.21) Why a kit on board cannot be offloaded here ("" if it can).
+static func kit_offload_problem(type_id: String) -> String:
+	if not cargo.has(type_id):
+		return "That kit is not on board."
+	if cargo_facility().is_empty():
+		return "Kits are offloaded at a shipyard or a cargo depot."
+	return ""
+
+
+## (0.5.21) Offloads a kit: at a shipyard it is refunded at the price a kit costs there, at a cargo depot it is stored (and can be loaded again free of charge). Returns a message.
+static func offload_kit(type_id: String) -> String:
+	var problem := kit_offload_problem(type_id)
+	if problem != "":
+		return problem
+	var facility := cargo_facility()
+	var name_text := str(facility_types[type_id]["name"])
+	cargo.erase(type_id)
+	if is_player_built(facility):
+		if not facility.has("kits"):
+			facility["kits"] = []
+		(facility["kits"] as Array).append(type_id)
+		GameSave.save()
+		return "Offloaded: %s kit into %s." % [name_text, str(facility["name"])]
+	var refund := kit_cost_here(type_id)
+	earn("kits", refund, "%s kit offloaded at %s" % [name_text, str(facility["name"])])
+	GameSave.save()
+	return "Offloaded: %s kit at %s, refund %s EUR." % [name_text, str(facility["name"]), thousands(refund)]
 
 
 ## The type of the first kit on board that can be deployed at the ship's body now ("" if none): the
