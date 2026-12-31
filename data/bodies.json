@@ -206,6 +206,7 @@
       "radius_km": 11.08,
       "default_orbit_altitude_km": 20.0,
       "landing": { "atmosphere": "none", "wings": false },
+      "rendezvous_landing": true,
       "atmosphere": null,
       "resources": {
         "rock": {
@@ -258,6 +259,7 @@
       "radius_km": 6.2,
       "default_orbit_altitude_km": 20.0,
       "landing": { "atmosphere": "none", "wings": false },
+      "rendezvous_landing": true,
       "atmosphere": null,
       "resources": {
         "rock": {

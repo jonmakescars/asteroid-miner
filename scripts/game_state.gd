@@ -1168,13 +1168,11 @@ static func landing_check(body_id: String, aid_list: Array, thrust_kn: float, ma
 			chute_cda += ShipCalc.DROGUE_CD * float(chute.get("mass_kg", 0.0)) / ShipCalc.DROGUE_KG_M2
 	var dv := landing_dv_kms(body_id, landing_mass_kg, chute_cda)
 	best["dv_kms"] = dv
-	var unused := 0
 	# (0.5.8) Every landing aid of the stages counts only for the body it was designed for and up to the combined landing mass it was designed for; the best one counts.
 	for entry: Dictionary in aid_list:
 		var for_body := str(entry.get("body", ""))
 		var fits := (for_body == "" or for_body == body_id) and landing_mass_kg <= float(entry.get("max_kg", INF)) * 1.0001
 		if not fits:
-			unused += 1
 			continue
 		var candidate := ShipCalc.landing_requirement(str(entry["aid"]), str(data.get("atmosphere", "none")), bool(data.get("wings", false)), strip)
 		candidate["dv_kms"] = 0.0 if bool(candidate["free"]) else dv
@@ -1197,12 +1195,6 @@ static func landing_check(body_id: String, aid_list: Array, thrust_kn: float, ma
 			best["twr"] = scaled
 			best["rule"] = 5
 			best["text"] = "descent speed %s m/s with the chutes on board (%s m/s without): thrust-to-weight needed %s (rule 5)" % [String.num(slowed, 0), String.num(bare, 0), String.num(scaled, 2)]
-	if unused > 0 and not bool(best["free"]):
-		# (0.5.14, B-110) an aid for another body or a lighter landing mass gives no free landing, but a chute still helps through its drag
-		if chute_cda > 0.0 and cda_matters(body_id):
-			best["text"] = str(best["text"]) + "; a landing aid does not give a free landing here (designed for another body or a lighter landing mass), but its drag still helps"
-		else:
-			best["text"] = str(best["text"]) + "; a landing aid does not count here (designed for another body or a lighter landing mass)"
 	var twr := ShipCalc.liftoff_twr(thrust_kn, mass_kg, surface_gravity_ms2(body_id))
 	best["twr_ship"] = twr
 	best["can"] = bool(best["free"]) or twr >= float(best["twr"])
@@ -1265,28 +1257,37 @@ static func ship_total_mass_kg() -> float:
 
 ## (0.5.6) "" when the selected ship can land on the body it orbits, else the reason. Rules: a body with a surface, a ship alone in a near-circular orbit
 ## round it without a running plan, and the landing rules of the ship design (landing aids, thrust-to-weight, delta-v for a propulsive landing).
+const LANDING_MAX_ALTITUDE_KM := 1000.0   # (0.5.19, Jon) a ship lands only from an orbit whose apoapsis (and so periapsis) is lower than this
 static func landing_problem() -> String:
 	if ship_lost:
 		return "The ship is lost."
 	if landed_on != "":
 		return "The ship has landed already."
-	var body_id := ship_body()
-	if body_id == "" or not has_hard_surface(body_id):
+	var orbit_body := ship_body()
+	if orbit_body == "" or not has_hard_surface(orbit_body):
 		return "A ship can land only from an orbit round a body with a surface."
+	var body_id := landing_target()   # (0.5.15) a small moon at its orbit radius, else the body of the orbit
 	if not running_plan().is_empty():
 		return "Finish or abort the mission first."
 	if not docked_direct(_cur_index()).is_empty():
 		return "Undock first: a docked ship does not land."
 	var segment: Dictionary = (legs[leg_index_at(time_jd)])["segment"]
-	if Kepler.is_hyperbolic(segment) or float(segment["eccentricity"]) > 0.05:
-		return "Land from a near-circular orbit."
+	if body_id == orbit_body:   # (0.5.16) a landing on a small moon works from any orbit inside its viewing sphere
+		if Kepler.is_hyperbolic(segment):
+			return "Land from a closed orbit."
+		# (0.5.19, Jon) any eccentricity, as long as both apsides are less than LANDING_MAX_ALTITUDE_KM above the surface
+		var surface_km := float(bodies[body_id]["radius_km"])
+		var apoapsis_alt := float(segment["semi_major_axis_km"]) * (1.0 + float(segment["eccentricity"])) - surface_km
+		if apoapsis_alt >= LANDING_MAX_ALTITUDE_KM:
+			return "Land from an orbit with both apsides less than %s km above the surface (apoapsis %s km)." % [String.num(LANDING_MAX_ALTITUDE_KM, 0), String.num(apoapsis_alt, 0)]
 	var check := landing_check(body_id, aids_of_design(ship_design), ship_thrust_kn, ship_total_mass_kg(), ship_total_mass_kg())
 	if bool(check["free"]):
 		return ""
 	if not bool(check["can"]):
 		return "Too little thrust to land on %s: thrust-to-weight %s, %s needed." % [str(bodies[body_id]["name"]), String.num(float(check["twr_ship"]), 2), String.num(float(check["twr"]), 2)]
-	if dv_left_kms() < float(check["dv_kms"]):
-		return "Not enough delta-v to land on %s: %s km/s needed, %s km/s left." % [str(bodies[body_id]["name"]), String.num(float(check["dv_kms"]), 2), String.num(dv_left_kms(), 2)]
+	var needed := float(check["dv_kms"]) + (moon_relative_speed_kms(body_id) if body_id != orbit_body else 0.0)
+	if dv_left_kms() < needed:
+		return "Not enough delta-v to land on %s: %s km/s needed, %s km/s left." % [str(bodies[body_id]["name"]), String.num(needed, 2), String.num(dv_left_kms(), 2)]
 	return ""
 
 
@@ -1302,15 +1303,15 @@ static func land() -> String:
 	var problem := landing_problem()
 	if problem != "":
 		return problem
-	var body_id := ship_body()
+	var body_id := landing_target()
 	var check := landing_check(body_id, aids_of_design(ship_design), ship_thrust_kn, ship_total_mass_kg(), ship_total_mass_kg())
 	var text := "%s landed on %s" % [ship_name, str(bodies[body_id]["name"])]
 	if bool(check["free"]):
 		text += " without propellant (%s)." % str(check["text"])
 	else:
-		var dv := float(check["dv_kms"])
+		var dv := float(check["dv_kms"]) + (moon_relative_speed_kms(body_id) if body_id != ship_body() else 0.0)   # (0.5.16) a rendezvous landing on a small moon kills the relative speed too
 		_burn_dv_now(dv)
-		text += " with a propulsive landing: %s km/s of delta-v used." % String.num(dv, 2)
+		text += " with a %s: %s km/s of delta-v used." % ["rendezvous landing" if body_id != ship_body() else "propulsive landing", String.num(dv, 2)]
 	landed_on = body_id
 	warp_index = 0
 	return text
@@ -1325,8 +1326,9 @@ static func lift_off_problem() -> String:
 	var twr := ShipCalc.liftoff_twr(ship_thrust_kn, ship_total_mass_kg(), surface_gravity_ms2(landed_on))
 	if twr < ShipCalc.LIFTOFF_MIN_TWR:
 		return "Too little thrust to lift off from %s: thrust-to-weight %s, %s needed." % [str(bodies[landed_on]["name"]), String.num(twr, 2), String.num(ShipCalc.LIFTOFF_MIN_TWR, 2)]
-	if dv_left_kms() < liftoff_dv_kms(landed_on):
-		return "Not enough delta-v to lift off from %s: %s km/s needed, %s km/s left." % [str(bodies[landed_on]["name"]), String.num(liftoff_dv_kms(landed_on), 2), String.num(dv_left_kms(), 2)]
+	var needed := liftoff_dv_kms(landed_on)
+	if dv_left_kms() < needed:
+		return "Not enough delta-v to lift off from %s: %s km/s needed, %s km/s left." % [str(bodies[landed_on]["name"]), String.num(needed, 2), String.num(dv_left_kms(), 2)]
 	return ""
 
 
@@ -1336,9 +1338,21 @@ static func lift_off() -> String:
 	if problem != "":
 		return problem
 	var body_id := landed_on
+	var small_moon := body_id != ship_body()   # (0.5.15) from a small moon the ship goes back to a circular orbit of the planet at the moon's orbit radius
 	var dv := liftoff_dv_kms(body_id)
 	_burn_dv_now(dv)
-	legs.append(_orbit_leg_now(body_id))
+	if small_moon:
+		var parent_id := ship_body()
+		# (0.5.18, B-114) the ship leaves with the moon's velocity from the moon's place: it takes over the orbit of the moon round the planet (the same elements), so it stays
+		# beside the moon. (0.5.16 used a circle at the moon's distance now: against the slightly elliptical orbit of Phobos it drifted away along a long S-shaped curve.)
+		var moon_segment: Dictionary = Kepler.segment_at(bodies[body_id]["orbit_segments"], time_jd)
+		var segment := {}
+		for key: String in ["epoch_jd", "semi_major_axis_km", "eccentricity", "longitude_of_ascending_node_deg", "argument_of_periapsis_deg", "mean_anomaly_deg", "mean_motion_deg_per_day"]:
+			segment[key] = moon_segment[key]
+		legs.append({"parent": parent_id, "segment": segment, "t_start": time_jd,
+				"label": "Orbit around %s" % str(bodies[parent_id]["name"]), "kind": "orbit"})
+	else:
+		legs.append(_orbit_leg_now(body_id))
 	landed_on = ""
 	plan = {}
 	warp_index = 0
@@ -2470,7 +2484,7 @@ static func facilities_at(body_id: String) -> Array:
 
 ## (0.5.3, economy step E5) The facility that handles cargo (a shipyard or a cargo depot) where the selected ship is: the ship must be in orbit round the body.
 static func cargo_facility() -> Dictionary:
-	var body_id := ship_body()
+	var body_id := ship_place()
 	if body_id == "":
 		return {}
 	for facility in facilities_at(body_id):
@@ -2493,7 +2507,7 @@ static func is_player_built(facility: Dictionary) -> bool:
 
 ## (0.5.14) The mine at the ship's place (an empty dictionary if there is none; only a landed ship uses a mine).
 static func mine_here() -> Dictionary:
-	return facility_here("mine") if ship_body() != "" else {}
+	return facility_here("mine") if ship_place() != "" else {}
 
 
 ## (0.5.14) The resources a mine can work on at its body (those with an availability above zero), in the order of the type.
@@ -2533,7 +2547,7 @@ static func load_sources() -> Array:
 	if not mine.is_empty():
 		result.append(mine)
 	var depot := cargo_facility()
-	if not depot.is_empty() and is_player_built(depot):
+	if not depot.is_empty() and (is_player_built(depot) or not facility_goods(depot).is_empty()):   # (0.5.15) also the warehouse of a shipyard that holds goods
 		result.append(depot)
 	return result
 
@@ -2607,25 +2621,27 @@ static func unload_resource(resource_id: String, kg: float) -> String:
 		cargo_stock[resource_id] = have - taken
 	var type: Dictionary = resource_types[resource_id]
 	var text := "%s kg %s" % [thousands(taken), str(type["name"]).to_lower()]
+	var price: Variant = goods_price_here(resource_id)
+	var value := taken * float(price) if price != null else 0.0
 	if is_player_built(facility):
 		var goods := facility_goods(facility)
 		goods[resource_id] = float(goods.get(resource_id, 0.0)) + taken
 		text = "Unloaded %s into %s." % [text, str(facility["name"])]
+	elif value > 0.0:
+		earn("goods", value, "%s unloaded at %s" % [text, str(facility["name"])])
+		text = "Unloaded %s at %s: refund %s EUR." % [text, str(facility["name"]), thousands(value)]
 	else:
-		var price: Variant = goods_price_here(resource_id)
-		var value := taken * float(price) if price != null else 0.0
-		if value > 0.0:
-			earn("goods", value, "%s unloaded at %s" % [text, str(facility["name"])])
-			text = "Unloaded %s at %s: refund %s EUR." % [text, str(facility["name"]), thousands(value)]
-		else:
-			text = "Unloaded %s at %s: refund 0 EUR (the price is 0 EUR/kg: it has no value here yet)." % [text, str(facility["name"])]
+		# (0.5.15, Jon) a shipyard keeps goods that have no price in a warehouse for the player (free to load again) until they can be sold (E8)
+		var warehouse := facility_goods(facility)
+		warehouse[resource_id] = float(warehouse.get(resource_id, 0.0)) + taken
+		text = "Unloaded %s into the warehouse of %s (no price yet: it stays yours and can be loaded again)." % [text, str(facility["name"])]
 	GameSave.save()
 	return text
 
 
 ## (0.5.4, E5) The propellant plant at the ship's place (an empty dictionary if there is none) and the propellant in the tank (a tank that is not set counts as full).
 static func plant_here() -> Dictionary:
-	var body_id := ship_body()
+	var body_id := ship_place()
 	return facility_here("propellant_plant") if body_id != "" else {}
 
 
@@ -2776,12 +2792,12 @@ static func is_ground_facility(facility: Dictionary) -> bool:
 
 ## (0.5.7) True while the selected ship stands on the ground of the body it is at (it has landed).
 static func on_ground_now() -> bool:
-	return landed_on != "" and landed_on == ship_body()
+	return landed_on != ""
 
 
 ## (0.5.7) The strict split: the facility of a kind where the ship is now. A landed ship only sees facilities on the ground, a ship in orbit only orbital ones.
 static func facility_here(kind: String) -> Dictionary:
-	var body_id := ship_body()
+	var body_id := ship_place()
 	if body_id == "":
 		return {}
 	for facility in facilities_at(body_id):
@@ -2836,6 +2852,44 @@ static func parked_leg() -> Dictionary:
 static func ship_body() -> String:
 	var leg := parked_leg()
 	return "" if leg.is_empty() else str(leg["parent"])
+
+
+## (0.5.15) The place of the ship for facilities, goods and resources: the body it stands on when it has landed (also a small moon that it cannot orbit), else the body it orbits.
+static func ship_place() -> String:
+	return landed_on if landed_on != "" else ship_body()
+
+
+## (0.5.15) Small moons such as Phobos and Deimos have no orbit of their own to enter (the sphere of influence is smaller than the moon): a ship lands on one by a rendezvous
+## when the ship is inside the viewing sphere of the moon (0.5.16, Jon): the distance up to which the moon is the ship's context (context_radius_km, the radius of the moon's view).
+## The ship need not be in a circular orbit (it can pass in a fly-by): the delta-v of the landing includes the speed relative to the moon (moon_relative_speed_kms).
+## Returns the moon's id, or "" when the ship is not inside such a sphere.
+static func rendezvous_moon() -> String:
+	var leg := parked_leg()
+	if leg.is_empty() or landed_on != "" or Kepler.is_hyperbolic(leg["segment"]):
+		return ""
+	for kid: Variant in children.get(str(leg["parent"]), []):
+		var moon: Dictionary = bodies[str(kid)]
+		if not bool(moon.get("rendezvous_landing", false)) or (moon["orbit_segments"] as Array).is_empty():
+			continue
+		if ship_rel(str(kid), time_jd).length() <= context_radius_km(str(kid)):
+			return str(kid)
+	return ""
+
+
+## (0.5.16) The speed of the ship relative to a moon of the body it orbits now (km/s): the delta-v that kills the relative velocity before the landing.
+static func moon_relative_speed_kms(moon_id: String) -> float:
+	var leg := parked_leg()
+	if leg.is_empty():
+		return 0.0
+	var ship_v: Array = _segment_velocity(leg["segment"], time_jd, 0.001)
+	var moon_v: Array = _segment_velocity(Kepler.segment_at(bodies[moon_id]["orbit_segments"], time_jd), time_jd, 0.001)
+	return sqrt(pow(float(ship_v[0]) - float(moon_v[0]), 2.0) + pow(float(ship_v[1]) - float(moon_v[1]), 2.0))
+
+
+## (0.5.15) The body a Land would land on: a small moon when the ship is inside its viewing sphere (0.5.16), else the body the ship orbits.
+static func landing_target() -> String:
+	var moon := rendezvous_moon()
+	return moon if moon != "" else ship_body()
 
 
 ## True while the ship is on a transfer orbit between bodies.
@@ -3194,7 +3248,7 @@ static func load_kit(type_id: String) -> String:
 ## The type of the first kit on board that can be deployed at the ship's body now ("" if none): the
 ## resource it works on must be available there, and the body must not have that facility yet.
 static func deployable_type() -> String:
-	var body_id := ship_body()
+	var body_id := ship_place()
 	if body_id == "" or not on_ground_now():
 		return ""   # (0.5.7) a kit is deployed only after a landing
 	for type_id in cargo:
@@ -3222,7 +3276,7 @@ static func deploy_kit() -> String:
 	if type_id == "":
 		return "Nothing to deploy here."
 	cargo.erase(type_id)
-	var facility := create_facility(type_id, ship_body())
+	var facility := create_facility(type_id, ship_place())
 	return "Built: %s." % facility["name"]
 
 
@@ -3841,6 +3895,9 @@ static func morph_at(jd: float) -> Dictionary:
 static func view_extent_km(frame_id: String, jd: float) -> float:
 	var kid_ids: Array = children[frame_id]
 	var extent := float(bodies[frame_id]["radius_km"]) * 4.0
+	var tiny := tiny_moon_sphere_km(frame_id)   # (0.5.17) a small moon that ships rendezvous with and land on has a viewing sphere that reaches its neighbourhood in the orbit of the planet
+	if tiny > 0.0:
+		extent = maxf(extent, tiny * VIEW_FILL)
 	var leg: Dictionary = legs[leg_index_at(jd)]
 	if kid_ids.is_empty() and leg["parent"] == frame_id:
 		extent = maxf(extent, float(leg["segment"]["semi_major_axis_km"]) * 1.5)
@@ -3865,6 +3922,19 @@ static func view_extent_km(frame_id: String, jd: float) -> float:
 	return extent
 
 
+## (0.5.17, Jon) The viewing sphere of a small moon with a rendezvous landing (Phobos, Deimos): TINY_MOON_SPHERE_SHARE of the radius of its orbit round the planet
+## (about 470 km at Phobos, 1,170 km at Deimos). It is the radius up to which the moon is the ship's context (the view switches to the moon) and the range
+## inside which Land lands on the moon. 0.0 for any other body.
+const TINY_MOON_SPHERE_SHARE := 0.05
+static func tiny_moon_sphere_km(id: String) -> float:
+	if not bodies.has(id) or not bool(bodies[id].get("rendezvous_landing", false)):
+		return 0.0
+	var segments: Array = bodies[id]["orbit_segments"]
+	if segments.is_empty():
+		return 0.0
+	return TINY_MOON_SPHERE_SHARE * float((segments[0] as Dictionary)["semi_major_axis_km"])
+
+
 ## The largest distance from the centre of a body that an orbit around it can reach: the edge of its sphere of
 ## influence; for tiny bodies without one, 100 body radii above the surface.
 static func max_orbit_radius_km(id: String) -> float:
@@ -3873,7 +3943,7 @@ static func max_orbit_radius_km(id: String) -> float:
 	if is_inf(soi):
 		return INF
 	if soi < radius * TINY_SOI_RADII:
-		return radius * 101.0
+		return maxf(radius * 101.0, tiny_moon_sphere_km(id))   # (0.5.17)
 	return maxf(soi, radius * 2.0)
 
 

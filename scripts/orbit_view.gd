@@ -2335,6 +2335,7 @@ func _update_ui() -> void:
 	var landing_text := GameState.landing_problem()
 	land_button.visible = GameState.landed_on == "" and ship_body != "" and GameState.has_hard_surface(ship_body) and not GameState.ship_lost
 	land_button.disabled = landing_text != ""
+	land_button.text = "Land" if ship_body == "" or GameState.landing_target() == ship_body else "Land on %s" % str(bodies[GameState.landing_target()]["name"])   # (0.5.15) a small moon at its orbit radius
 	land_button.tooltip_text = landing_text
 	var lift_text := GameState.lift_off_problem()
 	lift_button.visible = GameState.landed_on != ""

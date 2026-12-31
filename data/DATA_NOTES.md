@@ -1842,3 +1842,46 @@ Install 0.5.13 first: this build changes only the files below.
 - Not tested in Godot or on the phone.
 - Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/facilities.json, data/recipes.json, data/DATA_NOTES.md, tools/balance.py (not a game file)
 - Build label: Alpha v0.5.14 Testing
+
+## 0.5.15 - Version 0.5, economy step E7 (follow-up): rendezvous landings on small moons, shipyard warehouse, mine stock shown
+Install 0.5.14 first: this build changes only the files below.
+- **Landing list notes (Jon, 0.5.14 test 2):** the notes "does not give a free landing" and "does not count here" are gone from the Landing list on the design screens (the rule text and the numbers stay).
+- **Mine stock (Jon, 0.5.14 test 6):** the Cargo screen lists the stock of the mine per resource as "In the mine", apart from "In the depot" (before, only the depot was listed).
+- **Shipyard warehouse (Jon, 0.5.14 test 9):** goods that have no price (water, rock, ore, carbon, volatiles, base metals) unloaded at a shipyard, in orbit or on the ground, are no longer lost: the shipyard keeps them for the player in a warehouse ("In the shipyard warehouse" on the Cargo screen) and the Load button takes them back free of charge. Goods with a price (structural parts, electronics) are still refunded at the price. Goods lost in 0.5.14 stay lost.
+- **Rendezvous landing on small moons (Jon, 30 December):** Phobos and Deimos have no orbit to enter (their sphere of influence is smaller than the moon: about 7 km against a radius of 11 km for Phobos). Data: `"rendezvous_landing": true` on the body. From a near-circular orbit of Mars within 5% of the moon's orbit radius (Phobos 9,375 km, Deimos 23,457 km) the Land button reads "Land on Phobos" (or Deimos) and lands the ship on the moon (`GameState.rendezvous_moon`, `landing_target`); the cost is the landing delta-v of the moon (1.1 x its circular speed at the surface, about 0.01 km/s) plus 0.05 km/s for the rendezvous (placeholder `SMALL_MOON_RENDEZVOUS_DV_KMS`); at other orbit radii Land still lands on Mars. A ship landed on the moon is at the moon for facilities, goods, resources, Cargo and Deploy (`GameState.ship_place`; `on_ground_now` is true whenever the ship is landed); it is drawn on the moon. Lift off returns it to a circular Mars orbit at the moon's orbit radius for the same cost.
+- Future items (Jon, 30 December): several mines per body, each adding mining capacity, and a mining menu with the percentage split of the mining capacity per resource and the availability of each resource at the body.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/orbit_view.gd, scripts/construction_view.gd, scripts/menu_view.gd, data/bodies.json, data/DATA_NOTES.md
+- Build label: Alpha v0.5.15 Testing
+
+## 0.5.16 - Version 0.5, economy step E7 (follow-up): landing on small moons by distance, lift-off position (B-111)
+Install 0.5.15 first: this build changes only the files below.
+- **B-111 (Jon, 0.5.15 test 9):** after a lift-off from Phobos or Deimos the ship appeared at 0 degrees of the Mars orbit. The new circular orbit now starts at the angle of the moon round Mars (`GameState.lift_off`), so the ship is beside the moon; it leaves with the moon's velocity.
+- **B-112 (Jon, 0.5.15 test 7):** the 5% orbit-radius band for a landing on a small moon is gone. The Land button works when the ship is inside the viewing sphere of the moon: `GameState.rendezvous_moon` uses `context_radius_km`, the same function that gives the distance up to which the moon is the ship's context. The ship need not be in a circular orbit.
+- **Landing cost:** the landing delta-v of the moon plus the speed of the ship relative to the moon (`GameState.moon_relative_speed_kms`, from the orbit of the ship and the orbit of the moon now), so a fly-by pays for killing its relative velocity. The 0.05 km/s placeholder is removed (also from the lift-off). The tooltip of the Land button shows the cost (`landing_cost_text`).
+- **Docking threshold (Jon):** `FlightPlanner.DOCK_NOW_KM` 2 -> 10 km (ships and stations within 10 km and 50 m/s relative dock at once). Landing no longer uses a docking threshold. The rendezvous end distance `SHIP_OFFSET_KM` (1 km) is unchanged.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/flight_planner.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.16 Testing
+
+## 0.5.17 - Bug fix build: the viewing sphere of Phobos and Deimos (B-113)
+Install 0.5.16 first: this build changes only the files below.
+- **B-113 (Jon, 0.5.16 tests 2 and 4):** the map never switched to the view of Phobos or Deimos and Land landed on Mars. The viewing sphere of a tiny moon was only four of its radii (about 49 km round Phobos, 28 km round Deimos), smaller than the distance at which a ship co-orbits with it, so the 0.5.16 landing range was never reached. `GameState.tiny_moon_sphere_km` (new, only bodies with `rendezvous_landing`): 5% of the moon's orbit radius (`TINY_MOON_SPHERE_SHARE`), about 470 km at Phobos and 1,170 km at Deimos. It sets the view extent (`view_extent_km`) and the highest orbit (`max_orbit_radius_km`), so `context_radius_km` (the switch of the map to the moon's view) and the landing range (`rendezvous_moon`) are one and the same radius. Other bodies are unchanged.
+- **Tooltip (Jon, 0.5.16 test 3):** the cost tooltip on the Land button is removed (`landing_cost_text` deleted); the tooltip is the reason text it had before 0.5.16.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.17 Testing
+
+## 0.5.18 - Bug fix build: lift-off from a small moon (B-114)
+Install 0.5.17 first: this build changes only the files below.
+- **B-114 (Jon, screenshot after a lift-off from Phobos):** a long S-shaped course leaving Phobos, the same for two ships and for different positions of Phobos. Cause: since 0.5.16 the ship took a circular Mars orbit at the moon's distance now; Phobos's orbit is slightly elliptical (e = 0.015, a swing of about 140 km), so in the moon's frame the circle drifted away along that curve. Now the ship takes over the moon's own orbit round Mars (the same seven elements as the moon at that time), so it leaves with the moon's velocity from the moon's place and stays beside it (`GameState.lift_off`). The cost is still the lift-off delta-v only. Deimos (e = 0) was not affected visibly.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.18 Testing
+
+## 0.5.19 - Landing from any orbit below 1000 km (Jon, 0.5.17 test 6)
+Install 0.5.18 first: this build changes only the files below.
+- The check "Land from a near-circular orbit" (eccentricity at most 0.05) is replaced by: a ship lands from any closed orbit whose apoapsis is less than `GameState.LANDING_MAX_ALTITUDE_KM` (1000 km) above the surface (so the periapsis is too). Eccentricity does not matter. The message names the apoapsis when it is too high. A hyperbolic orbit still cannot land. The landing cost is unchanged (the rules and delta-v of 0.5.13; the circular-orbit speed at the surface, no cost for the shape of the orbit: Jon decided that is enough). A landing on a small moon still needs only the viewing sphere (0.5.17).
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.19 Testing

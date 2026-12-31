@@ -61,7 +61,7 @@ func _build() -> void:
 	title.text = "Cargo"
 	title.add_theme_font_size_override("font_size", UserSettings.text_px(28))
 	header.add_child(title)
-	var place := GameState.ship_body()
+	var place := GameState.ship_place()   # (0.5.15) a ship landed on a small moon is at the moon
 	var at_yard := place != "" and not GameState.facility_here("shipyard").is_empty()
 	var depot := GameState.cargo_facility()   # (0.5.3) the shipyard or cargo depot where the ship is
 	var player_depot := not depot.is_empty() and GameState.is_player_built(depot)
@@ -72,13 +72,14 @@ func _build() -> void:
 		place_note = " (%s: goods are loaded and unloaded free of charge)" % str(depot["name"]).to_lower()
 	var where := "landed on %s%s" if GameState.on_ground_now() else "in orbit round %s%s"   # (0.5.7) the ground and the orbit are different places
 	_add_note(header, "Ship: %s, %s." % [GameState.ship_name, (where % [str(GameState.bodies[place]["name"]), place_note]) if place != "" else "between bodies"])
-	if player_depot:
+	for source: Dictionary in GameState.load_sources():   # (0.5.15) the mine, the depot and the warehouse of a shipyard are listed apart
 		var stored: PackedStringArray = []
-		var depot_goods := GameState.facility_goods(depot)
+		var source_goods := GameState.facility_goods(source)
 		for resource_id: String in GameState.resource_order:
-			if float(depot_goods.get(resource_id, 0.0)) > 0.0:
-				stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(depot_goods[resource_id]))), UnitFormat.mass_kg_unit()])
-		_add_note(header, "In the depot: %s." % (", ".join(stored) if not stored.is_empty() else "nothing"))
+			if float(source_goods.get(resource_id, 0.0)) > 0.0:
+				stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(source_goods[resource_id]))), UnitFormat.mass_kg_unit()])
+		var kind := str(source["kind"])
+		_add_note(header, "%s: %s." % ["In the mine" if kind == "mine" else ("In the shipyard warehouse" if kind == "shipyard" else "In the depot"), ", ".join(stored) if not stored.is_empty() else "nothing"])
 	var partners: Array = GameState.docked_direct(GameState.active_ship)
 	if partners.is_empty():
 		partner_index = -1
@@ -201,7 +202,7 @@ func _add_resource(resource_id: String, at_yard: bool, depot: Dictionary) -> voi
 			GameState.thousands(float(type["density_kg_m3"])), ("price %s EUR/kg at the shipyard" % GameState.thousands(float(price))) if price != null else "price 0 EUR/kg (it has no value yet and is not for sale: mines and factories make it)"])
 	var in_depot := GameState.loadable_kg(resource_id)   # (0.5.14) in the mine and the depot at this place
 	if in_depot > 0.0:
-		_add_note(column, "Available here (mine and depot): %s %s." % [GameState.thousands(UnitFormat.mass_kg(in_depot)), UnitFormat.mass_kg_unit()])
+		_add_note(column, "Available to load here: %s %s." % [GameState.thousands(UnitFormat.mass_kg(in_depot)), UnitFormat.mass_kg_unit()])
 	var on_partner := 0.0
 	if partner_index >= 0:
 		on_partner = float(GameState.goods_of(partner_index).get(resource_id, 0.0))

@@ -31,7 +31,7 @@ func _ready() -> void:
 	title.text = "Construction"
 	title.add_theme_font_size_override("font_size", UserSettings.text_px(28))
 	column.add_child(title)
-	var place := GameState.ship_body()
+	var place := GameState.ship_place()
 	_add_note(column, "Selected ship: %s, %s." % [GameState.ship_name, (("landed on %s" if GameState.on_ground_now() else "in orbit round %s") % str(GameState.bodies[place]["name"])) if place != "" else "between bodies"])
 
 	var yards: Array = GameState.shipyard_ids()
