@@ -37,6 +37,7 @@ func _ready() -> void:
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	column.add_child(scroll)
 	TouchScroll.attach(scroll)   # (0.3.103)
+	KeyboardAvoid.attach(self, margin, scroll)   # (0.5.25, B-115) the keyboard of a phone must not cover the text box
 	var rows := VBoxContainer.new()
 	rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	rows.add_theme_constant_override("separation", 14)

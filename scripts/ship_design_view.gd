@@ -156,6 +156,7 @@ func _build_ui() -> void:
 	for side in ["left", "top", "right", "bottom"]:
 		margin.add_theme_constant_override("margin_" + side, 16)
 	scroll.add_child(margin)
+	KeyboardAvoid.attach(self, margin, scroll)   # (0.5.25, B-115) the keyboard of a phone must not cover the text box (the earlier code of B-012 did not work on every phone)
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 6)
 	margin.add_child(box)
@@ -593,30 +594,6 @@ func _refresh() -> void:
 func _update_label(control: Dictionary) -> void:
 	var shown := UnitFormat.to_display(str(control["unit"]), _value_of(control))
 	(control["edit"] as LineEdit).text = String.num(float(roundi(shown)), 0) if bool(control.get("whole", false)) else String.num(shown, 1)
-
-
-## The on-screen keyboard (phones) covers the lower part of the screen: the bottom margin grows by its height so the
-## scrolled screen can move the edited text box above it, and the box in focus is scrolled into view (B-012).
-func _process(_delta: float) -> void:
-	if scroll_box == null:
-		return
-	var keyboard := int(ceil(float(DisplayServer.virtual_keyboard_get_height()) / maxf(get_window().content_scale_factor, 0.1)))
-	var focused := get_viewport().gui_get_focus_owner()
-	var edit_focus: Control = focused if focused is LineEdit else null
-	if keyboard != keyboard_pad:
-		keyboard_pad = keyboard
-		margin_box.add_theme_constant_override("margin_bottom", 16 + keyboard)
-		last_focus = null   # scroll to the box again with the new margin
-	if edit_focus != last_focus:
-		last_focus = edit_focus
-		if edit_focus != null:
-			_show_focused.call_deferred(edit_focus)
-
-
-func _show_focused(control: Control) -> void:
-	await get_tree().process_frame   # the new margin has to be laid out first
-	if is_instance_valid(control) and control.is_inside_tree():
-		scroll_box.ensure_control_visible(control)
 
 
 ## A click outside the focused text box ends the editing, which applies the typed value.

@@ -1563,6 +1563,8 @@ func _finish_cancelled_calculation() -> void:
 
 
 func _exit_tree() -> void:
+	# (0.5.25, Jon) the Operations screen opens on the body the map is focused on (the ship's place when the map follows a ship)
+	GameState.map_focus_body = cam_body if (GameState.bodies.has(cam_body) and not GameState.is_ship_target(cam_body)) else GameState.ship_place()
 	if _plan_thread != null:   # a thread must be finished before it is freed
 		_plan_thread.wait_to_finish()
 		_plan_thread = null
@@ -2323,7 +2325,7 @@ func _update_ui() -> void:
 	var ship_body := GameState.ship_body()
 	var plant: Dictionary = GameState.plant_here() if ship_body != "" else {}
 	refuel_button.visible = not plant.is_empty()
-	refuel_button.disabled = float(plant.get("stock_kg", 0.0)) <= 0.0 \
+	refuel_button.disabled = GameState.plants_stock_here() <= 0.0 \
 			or GameState.ship_fuel_kg >= GameState.ship_fuel_capacity_kg - 0.001
 	var at_yard := ship_body != "" and not GameState.facility_here("shipyard").is_empty()
 	buy_button.visible = at_yard
@@ -2604,15 +2606,59 @@ func _aero_lines() -> PackedStringArray:
 
 
 const WARNING_MARK := "\u0001"   # at the start of an info line: draw the line in the colour of the warnings
+const FACILITY_MARK := "\u0002"   # (0.5.24) at the start of an info line of a facility: followed by its colour (six hex digits) and "|"
 
 ## The info text as bbcode: brackets of the text are escaped, lines that start with WARNING_MARK are coloured.
 func _info_bbcode(text: String) -> String:
 	var out: PackedStringArray = []
 	for line in text.split("\n"):
+		if line.begins_with(FACILITY_MARK):   # (0.5.24) FACILITY_MARK, the colour as six hex digits, "|", the text
+			var rest := line.trim_prefix(FACILITY_MARK)
+			var bar := rest.find("|")
+			out.append("[color=#%s]%s[/color]" % [rest.substr(0, bar), rest.substr(bar + 1).replace("[", "[lb]")])
+			continue
 		var colored: bool = line.begins_with(WARNING_MARK)
 		var shown: String = line.trim_prefix(WARNING_MARK).replace("[", "[lb]")
 		out.append("[color=#ff8c4d]%s[/color]" % shown if colored else shown)
 	return "\n".join(out)
+
+
+## (0.5.24) The info line of a facility (its colour is added by the caller).
+func _facility_line(facility: Dictionary) -> String:
+	var unit := UnitFormat.mass_kg_unit()
+	var kind := str(facility["kind"])
+	if kind == "depot":   # (0.5.3) a cargo depot: the goods in it (and the kits)
+		var stored: PackedStringArray = []
+		var depot_goods := GameState.facility_goods(facility)
+		for resource_id: String in GameState.resource_order:
+			if float(depot_goods.get(resource_id, 0.0)) > 0.0:
+				stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(depot_goods[resource_id]))), unit])
+		var kit_count := (facility.get("kits", []) as Array).size()
+		if kit_count > 0:
+			stored.append("%d kit%s" % [kit_count, "" if kit_count == 1 else "s"])
+		return "%s: %s" % [str(facility["name"]), ", ".join(stored) if not stored.is_empty() else "empty"]
+	if kind == "mine":   # (0.5.14) the stock and the output of a mine; (0.5.24) the resources of the body's split
+		var split: PackedStringArray = []
+		var fractions := GameState.mining_fractions(str(facility["body"]))
+		for resource_id: String in fractions:
+			split.append("%s %d%%" % [str(GameState.resource_types[resource_id]["name"]).to_lower(), roundi(100.0 * float(fractions[resource_id]))])
+		return "%s (%s): %s %s of %s %s (+%s %s/day, power %d%%)" % [facility["name"], ", ".join(split) if not split.is_empty() else "idle",
+				GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))), unit, GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), unit,
+				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), unit, roundi(100.0 * GameState.power_share(facility))]
+	if kind == "processor":   # (0.5.22) smelter and factory: the output stock, the output per day and the input available
+		var recipe := GameState.recipe_of(facility)
+		var feed_id := GameState.feed_resource(facility)
+		return "%s (%s): %s %s of %s %s (up to %s %s/day, power %d%%; %s available at the body: %s %s)" % [facility["name"], str(recipe.get("name", "")).to_lower(),
+				GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))), unit, GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), unit,
+				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), unit, roundi(100.0 * GameState.power_share(facility)),
+				str(GameState.resource_types[feed_id]["name"]).to_lower() if GameState.resource_types.has(feed_id) else "nothing",
+				GameState.thousands(UnitFormat.mass_kg(GameState.feed_available_kg(facility) + GameState.feed_kg(facility))), unit]
+	if kind != "propellant_plant":
+		return str(facility["name"])
+	return "%s: %s %s of %s %s (up to %s %s/day, power %d%%; water available at the body: %s %s)" % [facility["name"], GameState.thousands(UnitFormat.mass_kg(float(facility["stock_kg"]))), unit,
+			GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), unit,
+			GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), unit, roundi(100.0 * GameState.power_share(facility)),
+			GameState.thousands(UnitFormat.mass_kg(GameState.feed_available_kg(facility) + GameState.feed_kg(facility))), unit]
 
 
 func _info_text() -> String:
@@ -2644,41 +2690,9 @@ func _info_text() -> String:
 				names.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(GameState.stock_of(resource_id))), UnitFormat.mass_kg_unit()])   # (0.5.1)
 		lines.append("Cargo (%s of %s %s): %s" % [GameState.thousands(UnitFormat.mass_kg(GameState.cargo_mass_kg())),
 				GameState.thousands(UnitFormat.mass_kg(GameState.ship_payload_kg)), UnitFormat.mass_kg_unit(), ", ".join(names)])
-	for id in GameState.facilities:
+	for id in GameState.facilities:   # (0.5.24, Jon) every line has the colour of its type, so that the types can be told apart
 		var facility: Dictionary = GameState.facilities[id]
-		if facility["kind"] == "depot":   # (0.5.3) a cargo depot: the goods in it
-			var stored: PackedStringArray = []
-			var depot_goods := GameState.facility_goods(facility)
-			for resource_id: String in GameState.resource_order:
-				if float(depot_goods.get(resource_id, 0.0)) > 0.0:
-					stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(depot_goods[resource_id]))), UnitFormat.mass_kg_unit()])
-			lines.append("%s: %s" % [str(facility["name"]), ", ".join(stored) if not stored.is_empty() else "empty"])
-			continue
-		if facility["kind"] == "mine":   # (0.5.14) the resource, the stock and the output of a mine
-			var mine_unit := UnitFormat.mass_kg_unit()
-			var mined := str(facility.get("mine_resource", ""))
-			lines.append("%s (%s): %s %s of %s %s (+%s %s/day, power %d%%)" % [facility["name"], str(GameState.resource_types[mined]["name"]).to_lower() if GameState.resource_types.has(mined) else "nothing",
-					GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))), mine_unit, GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), mine_unit,
-					GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), mine_unit, roundi(100.0 * GameState.power_share(facility))])
-			continue
-		if facility["kind"] == "processor":   # (0.5.22) smelter and factory: the output stock, the output per day and the input available
-			var proc_unit := UnitFormat.mass_kg_unit()
-			var proc_recipe := GameState.recipe_of(facility)
-			var feed_id := GameState.feed_resource(facility)
-			lines.append("%s (%s): %s %s of %s %s (up to %s %s/day, power %d%%; %s available at the body: %s %s)" % [facility["name"], str(proc_recipe.get("name", "")).to_lower(),
-					GameState.thousands(UnitFormat.mass_kg(GameState.goods_total_kg(facility))), proc_unit, GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), proc_unit,
-					GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), proc_unit, roundi(100.0 * GameState.power_share(facility)),
-					str(GameState.resource_types[feed_id]["name"]).to_lower() if GameState.resource_types.has(feed_id) else "nothing",
-					GameState.thousands(UnitFormat.mass_kg(GameState.feed_available_kg(facility) + GameState.feed_kg(facility))), proc_unit])
-			continue
-		if facility["kind"] != "propellant_plant":
-			lines.append(str(facility["name"]))
-			continue
-		var plant_unit := UnitFormat.mass_kg_unit()
-		lines.append("%s: %s %s of %s %s (up to %s %s/day, power %d%%; water available at the body: %s %s)" % [facility["name"], GameState.thousands(UnitFormat.mass_kg(float(facility["stock_kg"]))), plant_unit,
-				GameState.thousands(UnitFormat.mass_kg(float(facility["storage_capacity_kg"]))), plant_unit,
-				GameState.thousands(UnitFormat.mass_kg(GameState.facility_output_per_day(facility))), plant_unit, roundi(100.0 * GameState.power_share(facility)),
-				GameState.thousands(UnitFormat.mass_kg(GameState.feed_available_kg(facility) + GameState.feed_kg(facility))), plant_unit])
+		lines.append(FACILITY_MARK + str(GameState.facility_types[str(facility.get("type", ""))].get("colour", "ffffff")) + "|" + _facility_line(facility))
 	if plan.is_empty():
 		if not route_draft.is_empty():
 			lines.append("Plan: %s %s (route not calculated yet)" % ["new orbit around" if str(route_draft["target_id"]) == str(GameState.ship_body()) else "to", bodies[str(route_draft["target_id"])]["name"]])
@@ -3187,9 +3201,11 @@ func _draw_body(id: String, screen_position: Vector2, px_per_km: float) -> void:
 		if UserSettings.flag("show_tiny_rings"):
 			draw_arc(screen_position, RING_RADIUS_PX, 0.0, TAU, 32, colour, 1.5, true)
 		radius_px = RING_RADIUS_PX
-	var facility_count := GameState.facilities_at(id).size()
-	for n in facility_count:
-		draw_rect(Rect2(screen_position + Vector2(-radius_px - 9.0 - 9.0 * n, -radius_px - 9.0), Vector2(7, 7)), _mfade(Color(1.0, 0.6, 0.2)))
+	var body_facilities := GameState.facilities_at(id)   # (0.5.25, Jon) one square per facility, in the colour of its type (the same as its text line)
+	for n in body_facilities.size():
+		var type_id := str((body_facilities[n] as Dictionary).get("type", ""))
+		var icon_hex := str((GameState.facility_types[type_id] as Dictionary).get("colour", "ff9933")) if GameState.facility_types.has(type_id) else "ff9933"
+		draw_rect(Rect2(screen_position + Vector2(-radius_px - 9.0 - 9.0 * n, -radius_px - 9.0), Vector2(7, 7)), _mfade(Color.html("#" + icon_hex)))
 	if UserSettings.flag("show_body_names"):
 		draw_string(ThemeDB.fallback_font, screen_position + Vector2(radius_px + 4.0, 5.0), body["name"],
 				HORIZONTAL_ALIGNMENT_LEFT, -1, UserSettings.map_text_px(16), _mfade(Color(1, 1, 1, 0.8)))

@@ -12,7 +12,8 @@ signal view_pressed
 const SCREENS := [
 	["Map", "res://main.tscn"],
 	["Construction", "res://construction.tscn"],
-	["Cargo", "res://cargo.tscn"],   # (0.5.2, Jon) with the other screen buttons; the goods belong to the selected ship
+	["Operations", "res://cargo.tscn"],   # (0.5.24, Jon) was "Cargo": the facilities of a body (the file keeps its old name)
+	["Ship status", "res://ship_status.tscn"],   # (0.5.24) what the selected ship carries, and jettisoning
 	["Bodies", "res://body_index.tscn"],
 	["Settings", "res://settings.tscn"],
 	["Menu", "res://menu.tscn"],

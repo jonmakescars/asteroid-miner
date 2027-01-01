@@ -1,9 +1,11 @@
 {
   "format_version": 1,
-  "notes": "Facility types (0.5.3: a depot is a facility of the player that stores goods; a shipyard is not the player's: it sells goods at the Earth price and takes them back at that price. Only a shipyard builds ships). Placeholder values for balancing. (0.5.22: a smelter and a factory are 'processor' facilities: recipe input from their feed stock, the mine, the depot or another processor; output into their own goods.) (0.5.21) A propellant plant is a refinery: it turns the water in its own feed stock (put there from a mine or a depot) into propellant, up to the peak output of its recipe x conversion x power share per day; it does not depend on the water of the body. A type with a 'kit' can be loaded onto a ship at a shipyard (costs cost_eur, takes mass_kg of the ship's payload) and deployed at a body from orbit.",
+  "notes": "(0.5.24: every type has a 'colour' (six hex digits, used on the orbit map info list and the Operations screen); a type with 'several_per_body' can be built more than once at a body: plants, mines, smelters, factories.) Facility types (0.5.3: a depot is a facility of the player that stores goods; a shipyard is not the player's: it sells goods at the Earth price and takes them back at that price. Only a shipyard builds ships). Placeholder values for balancing. (0.5.22: a smelter and a factory are 'processor' facilities: recipe input from their feed stock, the mine, the depot or another processor; output into their own goods.) (0.5.21) A propellant plant is a refinery: it turns the water in its own feed stock (put there from a mine or a depot) into propellant, up to the peak output of its recipe x conversion x power share per day; it does not depend on the water of the body. A type with a 'kit' can be loaded onto a ship at a shipyard (costs cost_eur, takes mass_kg of the ship's payload) and deployed at a body from orbit.",
   "types": [
     {
       "id": "propellant_plant",
+      "colour": "E69F00",
+      "several_per_body": true,
       "name": "Propellant plant",
       "kind": "propellant_plant",
       "on_ground": true,
@@ -15,6 +17,8 @@
     },
     {
       "id": "mine",
+      "colour": "56B4E9",
+      "several_per_body": true,
       "name": "Mine",
       "kind": "mine",
       "player_built": true,
@@ -26,6 +30,8 @@
     },
     {
       "id": "smelter",
+      "colour": "D55E00",
+      "several_per_body": true,
       "name": "Smelter",
       "kind": "processor",
       "player_built": true,
@@ -37,6 +43,8 @@
     },
     {
       "id": "factory",
+      "colour": "CC79A7",
+      "several_per_body": true,
       "name": "Factory",
       "kind": "processor",
       "player_built": true,
@@ -48,6 +56,7 @@
     },
     {
       "id": "shipyard",
+      "colour": "F0E442",
       "name": "Orbital shipyard",
       "kind": "shipyard",
       "player_built": false,
@@ -55,6 +64,7 @@
     },
 	{
 	"id": "ground_shipyard",
+      "colour": "0072B2",
 	"name": "Ground shipyard",
 	"kind": "shipyard",
 	"player_built": false,
@@ -63,6 +73,7 @@
 	},
 	{
 	"id": "depot",
+      "colour": "009E73",
       "name": "Cargo depot",
       "kind": "depot",
       "player_built": true,
