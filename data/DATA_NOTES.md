@@ -1942,3 +1942,58 @@ Install 0.5.24 first. (The cargo routes planned as 0.5.25 move to 0.5.26; the re
 - Not tested in Godot or on the phone.
 - Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/cargo_view.gd, scripts/ship_status_view.gd, scripts/settings_view.gd, scripts/ship_design_view.gd, scripts/keyboard_avoid.gd, scripts/menu_view.gd, data/DATA_NOTES.md
 - Build label: Alpha v0.5.25 Testing
+
+## 0.5.26 - Keyboard fixes and everything in the depot (Jon, 1 January)
+Install 0.5.25 (the corrected zip) first. (The cargo routes move to 0.5.27; the rest of the order moves up by one more.)
+- **Keyboard:** when the phone has reported a keyboard height above 0 once, a height of 0 now means "closed": the text box releases its focus and the reserved space goes away (no more 45% fallback after that). On the Construction screen the extra space is inside the scroll area, so the box is now scrolled by hand to a place above the keyboard.
+- **Everything in the depot:** mines, plants, smelters and factories keep no stock of their own. What they mine or make (propellant too, as the good "propellant") goes into the cargo depot of their body, which has no size limit. A body with a production facility but no ground depot gets a depot automatically (Jon: until stations and ships can be built on site). A ship loads propellant from the depot and unloads propellant into it. Old saves: the goods, the feed stock and the propellant that a facility still holds move into the depot of its body when the game loads.
+- **Pack up:** a plant can be packed up with propellant in the depot (the old "load the propellant onto a ship first" block is gone).
+- **Screens:** the Operations sections and the orbit map info lines show output and power only; the depot line shows all goods and the propellant.
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/orbit_view.gd, scripts/keyboard_avoid.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.26 Testing
+
+## 0.5.27 - Keyboard flash fix and cargo routes (Jon, 1 January)
+Install 0.5.26 first. (The build time for ships moves to 0.5.28, the rest of the order moves up by one more.)
+- **Keyboard flash (0.5.26 test 9):** the first tap in a box after the game started showed the keyboard and closed it at once. Cause: the 0.5.26 rule that lets go of a box when the keyboard reports a height of 0 also fired during the re-grab of the first edit (B-094, touch_scroll.gd), when the keyboard hides for a moment. Now the box is let go only when the keyboard was open for that box, then reports 0 for 0.7 s, and the box has had the focus for at least 1 s; a box that gets the focus again starts its timers over.
+- **Cargo routes (Operations screen, section "Cargo routes"):** a route is a saved job: kg of a good (any of the eight resources, or propellant) from one place to another. A place is a body with a level: its ground depot, its orbit (orbital shipyard or depot), and, for the destination only, a ship in orbit round the body. The selected ship runs a route one step at a time with the button of the route: at the start place it loads what the route needs ("Load N kg ..."), at the destination it unloads into the depot or shipyard, or, for a ship destination, hands the goods over to the ship in orbit that it is docked with. Otherwise the button is greyed out and says where to go ("Fly to ...", "Dock with a ship in orbit round ..."). Propellant routes start at a ground depot (load into the tank) and end at a ground depot or a ship (unload or hand over). Routes are saved in the game (`routes`); Delete route removes one. New game functions: `route_places`, `add_route`, `delete_route`, `route_step`, `run_route_step`.
+- Surface to a ship in orbit: a ship on the ground loads at the start place, lifts off, docks with the ship in orbit and the route's button hands the cargo over (the lift-off costs the usual propellant).
+- Not tested in Godot or on the phone.
+- Changed files: scripts/game_state.gd, scripts/cargo_view.gd, scripts/keyboard_avoid.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.27 Testing
+
+## 0.5.28 - Automatic route run and per-ship tank capacity (Jon, 1 January)
+Install 0.5.27 first.
+- Each ship's own tank capacity is used for fuel levels, propellant transfer between ships (slider in the orbit map and Operations), and route hand-over (a 110000 kg ship can no longer be filled past its limit from a 160000 kg ship).
+- A route with the same start and end now says "The route destination must be different from the origin."
+- Operations: each route has "Run automatically" (disabled with the reason when it cannot start) and "Stop route" while it runs. One route at a time; only the ship that started it is driven. Ship-in-orbit destinations are not automated yet (use the step button).
+- The orbit map carries out the route: load at the start, lift off if landed, open the planner for the destination with nothing changed (default orbit, automatic aerobraking, slider at the knee), launch if the plan is fine, wait for the flight (the player runs time), land if the end is on the ground, unload. If the plan has an error, a warning, too little propellant, a passed window, or the ship is docked or locked, the route stops before launching and says why. Never "Launch anyway".
+- Route status is shown in the orbit map info list. The job is saved in the save file (key route_job).
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/cargo_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.28 Testing
+
+## 0.5.29 - Route run fixes from the 0.5.28 test (Jon, 1 January)
+Install 0.5.28 first.
+- Loop between Phobos/Deimos and lift-off (test 6): after a lift-off from a small moon the route no longer calls Land unless the body it would land on is the destination (inside the sphere of Phobos, Land lands on Phobos).
+- Planner after a lift-off from Phobos or Deimos with Mars as destination: the draft (default 400 km orbit) is now the orbit that is planned, and the route is calculated at once when the planner opens (it used the moon's synchronous orbit, and was not calculated). This applies to the planner opened by hand too.
+- An automatic route plans in the background: the planner rows are not shown, only the "Calculating Course." overlay.
+- An automatic route drives its own ship also when another ship is selected: it selects the ship for a step (plan and launch, landing, unloading, lift-off) and gives the selection back; while the ship flies it waits. Selecting another ship during the planning stops the route.
+- When a route stops, the Operations screen opens and shows the reason (it is not only in the info list of the map). Stop route on Operations says that a launched ship flies on to its destination.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/cargo_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.29 Testing
+
+## 0.5.30 - Dry run before an automatic route, route form starts at the shown body (Jon, 1 January)
+Install 0.5.29 first.
+- "Run automatically" now starts with a dry run on the orbit map ("Calculating Course." overlay): nothing is loaded and the ship does not lift off until the check passes. It plans the transfer from the orbit the ship is on, or (landed) from the orbit it reaches by lifting off (the moon's own orbit after Phobos/Deimos; then the default orbit of the planet), adds lift-off, transfer (aerobraking included, and a follow-up stage) and landing at the end, asks for 2% more than that, and compares it with the delta-v of the ship with the cargo of the route on board (a hauled propellant load counts as fuel, up to the tank). The plan's own error, outcome and warning stop the route too, and so does too little thrust to lift off or land.
+- When the check fails the Operations screen opens with the reason and the numbers ("The route did not start: ... needs X km/s, the ship has Y km/s"). The ship has not moved. The check before the launch stays as a second guard.
+- The route form on Operations starts at the body that is shown (its ground depot, else its orbit), when the screen opens and whenever the body is changed; a start picked by hand stays until the body changes.
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/cargo_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.30 Testing
+
+## 0.5.31 - Propellant as a good, mission settings for routes, ships in orbit as a route end (Jon, 1 January)
+Install 0.5.30 first.
+- Propellant is a good like the others: a route can carry it from any place to any place (the rule "from a ground depot to a ground depot or a ship" is gone). It can be stored in a player depot on the ground or in orbit, sold at a shipyard of the game (the yard buys it back at its price: 2000 EUR/kg in orbit, 200 EUR/kg at the Earth ground yard), and bought there (Buy, up to the free tank room and the budget). On Operations the propellant section shows at any depot or shipyard with a ship there (Load/Unload at a depot, Buy/Sell at a yard). The hauled propellant is the contents of the tank: a route loads up to its amount (up to the tank) and unloads what the tank holds at the end, up to its amount.
+- Mission settings for a route (Operations, button "Mission settings" under each route): the target orbit (periapsis and apoapsis altitude, for a body), the balance of fuel and time (the planner's choice, or 0 to 1), and aerobraking automatic or off. The settings are saved with the route and used by the dry run and by the automatic run; without them the route uses the default plan.
+- A route to a ship in orbit names the ship (a picker appears on the route form when "ship in orbit" is the end). "Run automatically" now works for it: the ship flies to the named ship (a rendezvous, planned in the background), docks and hands the goods over. The receiving ship has to be in a circular orbit round the body (the same rule as for a rendezvous by hand).
+- Changed files: scripts/game_state.gd, scripts/orbit_view.gd, scripts/cargo_view.gd, scripts/menu_view.gd, data/DATA_NOTES.md
+- Build label: Alpha v0.5.31 Testing

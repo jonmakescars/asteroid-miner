@@ -109,6 +109,9 @@ static var ship_context_id := ""                        # the body whose space t
 
 # Facilities: id -> state dictionary (type values plus body, name, stock_kg and last_jd).
 static var facilities: Dictionary = {}
+static var route_notice := ""   # (0.5.29) why a route stopped: the Operations screen shows it once
+static var route_job: Dictionary = {}   # (0.5.28) the route that runs automatically: {"route", "ship", "loaded", "planning", "note"}; empty when none
+static var routes: Array = []   # (0.5.27) the saved cargo routes: {"resource", "kg", "from_body", "from_level", "to_body", "to_level"}; a level is "ground", "orbit" or (destination only) "ship"
 static var body_ops: Dictionary = {}   # (0.5.24) body id -> {"share": {resource: weight}, "mine_goal": {resource: kg}, "prod_goal": {product: kg}}: the mining split and the goals of a body (saved)
 static var operations_body := ""   # (0.5.24) the body the Operations screen shows (not saved)
 static var map_focus_body := ""   # (0.5.25) the body that the orbit map was focused on when it was left (the Operations screen opens on it; not saved)
@@ -203,6 +206,8 @@ static func reset_mission() -> void:
 	earn("start", UserSettings.number("start_budget_billion_eur") * 1.0e9, "Starting budget")   # (0.4.5) a setting; start_budget_eur of settings.json is not used any more; (0.4.26) the first entry of the ledger
 	facilities = {}
 	body_ops = {}
+	routes = []
+	route_job = {}
 	for entry in start_facilities:
 		create_facility(str(entry["type"]), str(entry["body"]), entry.get("goods", {}))   # (0.5.3) a depot can start with goods
 	# (0.4.5) The starting ships (number and place are settings): ship 1 as set up above, the others copies of its design in a circular orbit round their start body.
@@ -239,7 +244,7 @@ static func export_state() -> Dictionary:
 		if str((bodies[id] as Dictionary).get("type", "")) == "ship":
 			ship_bodies[id] = (bodies[id] as Dictionary).duplicate(true)
 	return {
-		"time_jd": time_jd, "budget_eur": budget_eur, "facilities": facilities.duplicate(true), "body_ops": body_ops.duplicate(true), "ships": ship_list, "active_ship": active_ship,
+		"time_jd": time_jd, "budget_eur": budget_eur, "facilities": facilities.duplicate(true), "body_ops": body_ops.duplicate(true), "routes": routes.duplicate(true), "route_job": route_job.duplicate(true), "ships": ship_list, "active_ship": active_ship,
 		"ship_bodies": ship_bodies, "view_target_id": view_target_id, "start_jd": start_jd, "ledger": ledger.duplicate(true), "ledger_totals": ledger_totals.duplicate(),
 	}
 
@@ -283,6 +288,10 @@ static func import_state(saved: Dictionary) -> bool:
 			if not facilities.has("%s_%s" % [str(entry["type"]), str(entry["body"])]):
 				create_facility(str(entry["type"]), str(entry["body"]), entry.get("goods", {}))
 	var ops_value: Variant = saved.get("body_ops", null)
+	var routes_value: Variant = saved.get("routes", null)
+	routes = (routes_value as Array) if routes_value is Array else []   # (0.5.27)
+	var job_value: Variant = saved.get("route_job", null)
+	route_job = (job_value as Dictionary) if job_value is Dictionary else {}   # (0.5.28)
 	body_ops = ops_value if ops_value is Dictionary else {}   # (0.5.24) a game saved before the mining menu has no split: the mines keep their resources
 	ships = restored
 	active_ship = clampi(int(saved.get("active_ship", 0)), 0, ships.size() - 1)
@@ -587,11 +596,18 @@ static func docked_names(index: int) -> String:
 ## (0.4.16) Propellant of any ship (the stored state for a ship that is not selected). A tank that is not set yet counts as full.
 static func fuel_of(index: int) -> float:
 	var value := ship_fuel_kg if index == _cur_index() else float(((ships[index] as Dictionary)["state"] as Dictionary)["ship_fuel_kg"])
-	return ship_fuel_capacity_kg if value < 0.0 else value
+	return fuel_capacity_of(index) if value < 0.0 else value
+
+
+## (0.5.28, Jon) The tank capacity of any ship (the ships have designs of their own, so the tanks differ).
+static func fuel_capacity_of(index: int) -> float:
+	if index == _cur_index():
+		return ship_fuel_capacity_kg
+	return float(((ships[index] as Dictionary)["state"] as Dictionary).get("ship_fuel_capacity_kg", ship_fuel_capacity_kg))
 
 
 static func _set_fuel_of(index: int, kg: float) -> void:
-	var value := clampf(kg, 0.0, ship_fuel_capacity_kg)
+	var value := clampf(kg, 0.0, fuel_capacity_of(index))
 	if index == active_ship:
 		ship_fuel_kg = value
 	else:
@@ -606,8 +622,8 @@ static func transfer_propellant(index: int, partner: int, new_kg: float) -> floa
 		return 0.0
 	var own := fuel_of(index)
 	var total := own + fuel_of(partner)
-	var low := maxf(0.0, total - ship_fuel_capacity_kg)
-	var high := minf(ship_fuel_capacity_kg, total)
+	var low := maxf(0.0, total - fuel_capacity_of(partner))   # (0.5.28, Jon) each ship keeps to its own tank
+	var high := minf(fuel_capacity_of(index), total)
 	var level := clampf(new_kg, low, high)
 	_set_fuel_of(index, level)
 	_set_fuel_of(partner, total - level)
@@ -2425,48 +2441,80 @@ static func create_facility(type_id: String, body_id: String, start_goods: Dicti
 		var available := mine_resources_at(state)
 		state["mine_resource"] = str(available[0]) if not available.is_empty() else str((state["mine_resources"] as Array)[0])
 	facilities[state["id"]] = state
+	if ["propellant_plant", "mine", "processor"].has(str(state.get("kind", ""))):
+		depot_for_output(body_id)   # (0.5.26, Jon) a body with a production facility always has a depot that takes what it makes
 	return state
+
+
+## (0.5.26, Jon) The ground depot of a body, which all facilities there store their output in. A body with a production facility but no depot gets one automatically
+## (until stations and ships can be built on site).
+static func depot_for_output(body_id: String) -> Dictionary:
+	var depot := ground_depot_at(body_id)
+	if depot.is_empty() and facility_types.has("depot"):
+		depot = create_facility("depot", body_id)
+	return depot
+
+
+## (0.5.26, Jon) Everything that is made or mined is stored in the depot of the body. Moves what a facility of an older save still holds (its goods, its feed stock, the propellant
+## of a plant) into the depot, and creates the depot where it is missing.
+static func _move_stocks_to_depots() -> void:
+	for facility: Dictionary in facilities.values():
+		var kind := str(facility.get("kind", ""))
+		if kind != "propellant_plant" and kind != "mine" and kind != "processor":
+			continue
+		var depot := depot_for_output(str(facility["body"]))
+		if depot.is_empty():
+			continue
+		var depot_goods := facility_goods(depot)
+		var stocks: Array = [facility_goods(facility), feed_dict(facility)]
+		for stock: Dictionary in stocks:
+			for resource_id: Variant in stock.keys():
+				if float(stock[resource_id]) > 0.0:
+					depot_goods[resource_id] = float(depot_goods.get(resource_id, 0.0)) + float(stock[resource_id])
+				stock.erase(resource_id)
+		if float(facility.get("stock_kg", 0.0)) > 0.0:
+			depot_goods["propellant"] = float(depot_goods.get("propellant", 0.0)) + float(facility["stock_kg"])
+		facility["stock_kg"] = 0.0
 
 
 ## Propellant plants produce continuously: output per day is the peak output times the availability
 ## of the resource on the body times the conversion, up to the storage capacity.
 static func _update_facilities() -> void:
+	_move_stocks_to_depots()
 	for id in facilities:
 		var facility: Dictionary = facilities[id]
 		var days := time_jd - float(facility["last_jd"])
 		if days <= 0.0:
 			continue
 		facility["last_jd"] = time_jd
-		if facility["kind"] == "propellant_plant":
-			# (0.5.21, Jon) the plant is a refinery: it turns water into propellant; (0.5.22) the water comes from its own feed stock, then by itself from the mine and the depot at its body
+		var kind := str(facility["kind"])
+		if kind != "propellant_plant" and kind != "processor" and kind != "mine":
+			continue
+		var depot_goods := facility_goods(depot_for_output(str(facility["body"])))   # (0.5.26, Jon) everything goes into the depot of the body, which has no size limit
+		if kind == "propellant_plant":
+			# (0.5.21, Jon) the plant is a refinery: it turns water into propellant; (0.5.22) the water comes by itself from the mine and the depot at its body
 			var plant_recipe := recipe_of(facility)
 			var plant_conversion := maxf(float(plant_recipe.get("conversion", 1.0)), 0.0001)
-			var plant_room := maxf(float(facility["storage_capacity_kg"]) - float(facility["stock_kg"]), 0.0)
-			var wanted := minf(facility_output_per_day(facility) * days, plant_room)
+			var wanted := facility_output_per_day(facility) * days
 			wanted = minf(wanted, goal_headroom_kg(str(facility["body"]), "prod_goal", "propellant"))   # (0.5.24) a production goal of the body
 			var plant_made := _draw_feed(facility, wanted / plant_conversion) * plant_conversion
 			if plant_made > 0.0:
-				facility["stock_kg"] = float(facility["stock_kg"]) + plant_made
-		elif facility["kind"] == "processor":   # (0.5.22) smelter and factory: the input comes from the feed stock, the mine, the depot or another processor; the output goes into the goods of the facility
+				depot_goods["propellant"] = float(depot_goods.get("propellant", 0.0)) + plant_made
+		elif kind == "processor":   # (0.5.22) smelter and factory: the input comes from the feed stock, the mine, the depot or another processor; (0.5.26) the output goes into the depot
 			var recipe := recipe_of(facility)
 			var conversion := maxf(float(recipe.get("conversion", 1.0)), 0.0001)
-			var out_goods := facility_goods(facility)
-			var out_room := maxf(float(facility["storage_capacity_kg"]) - goods_total_kg(facility), 0.0)
-			var out_wanted := minf(facility_output_per_day(facility) * days, out_room)
+			var out_wanted := facility_output_per_day(facility) * days
 			out_wanted = minf(out_wanted, goal_headroom_kg(str(facility["body"]), "prod_goal", str(recipe.get("output", ""))))   # (0.5.24)
 			var out_made := _draw_feed(facility, out_wanted / conversion) * conversion
 			if out_made > 0.0:
 				var out_id := str(recipe["output"])
-				out_goods[out_id] = float(out_goods.get(out_id, 0.0)) + out_made
-		elif facility["kind"] == "mine":   # (0.5.14) the goods go into the stock of the mine, up to its capacity; (0.5.24) the body's split decides which resources, and a resource at its goal is left out
-			var goods := facility_goods(facility)
-			var room := maxf(float(facility["storage_capacity_kg"]) - goods_total_kg(facility), 0.0)
+				depot_goods[out_id] = float(depot_goods.get(out_id, 0.0)) + out_made
+		else:   # (0.5.14) a mine; (0.5.24) the body's split decides which resources, and a resource at its goal is left out; (0.5.26) the goods go into the depot
 			var by_resource := mine_output_by_resource(facility)
 			for resource_id: String in by_resource:
-				var made := minf(minf(float(by_resource[resource_id]) * days, room), goal_headroom_kg(str(facility["body"]), "mine_goal", resource_id))
+				var made := minf(float(by_resource[resource_id]) * days, goal_headroom_kg(str(facility["body"]), "mine_goal", resource_id))
 				if made > 0.0:
-					goods[resource_id] = float(goods.get(resource_id, 0.0)) + made
-					room -= made
+					depot_goods[resource_id] = float(depot_goods.get(resource_id, 0.0)) + made
 
 
 ## (0.5.10) The recipe of a facility (an empty dictionary if it makes nothing). Facilities saved before 0.5.10 have no recipe field: a propellant plant makes propellant from water.
@@ -2708,11 +2756,9 @@ static func goal_of(body_id: String, kind: String, resource_id: String) -> float
 static func body_stock_kg(body_id: String, resource_id: String) -> float:
 	var total := 0.0
 	for facility in facilities_at(body_id):
-		if resource_id == "propellant":
-			if str(facility["kind"]) == "propellant_plant":
-				total += float(facility["stock_kg"])
-		else:
-			total += float(facility_goods(facility).get(resource_id, 0.0))
+		total += float(facility_goods(facility).get(resource_id, 0.0))   # (0.5.26) propellant is a good of the depot too
+		if resource_id == "propellant" and str(facility["kind"]) == "propellant_plant":
+			total += float(facility["stock_kg"])
 	return total
 
 
@@ -2904,11 +2950,31 @@ static func unload_resource(resource_id: String, kg: float) -> String:
 
 ## (0.5.4, E5) The first propellant plant at the ship's place (an empty dictionary if there is none; one that holds propellant comes first).
 static func plant_here() -> Dictionary:
-	var all := plants_here()
-	for plant: Dictionary in all:
-		if float(plant["stock_kg"]) > 0.0:
-			return plant
-	return (all[0] as Dictionary) if not all.is_empty() else {}
+	# (0.5.26, Jon) the propellant is kept in the depot of the body: this is the depot at the ship's place, if it has plants or propellant
+	# (0.5.31) also a depot in orbit, and only a depot of the player (a shipyard sells and buys propellant, see propellant_place)
+	var depot := propellant_place()
+	if depot.is_empty() or not is_player_built(depot):
+		return {}
+	if not plants_here().is_empty() or float(facility_goods(depot).get("propellant", 0.0)) > 0.0:
+		return depot
+	return {}
+
+
+## (0.5.31, Jon) Where the ship at its place can load and unload propellant like any other good: the cargo depot of the player there (on the ground or in orbit,
+## as the ship is), else the shipyard (which sells it at its price and buys it back at the same price). {} when there is neither.
+static func propellant_place() -> Dictionary:
+	var body_id := ship_place()
+	if body_id == "":
+		return {}
+	var yard := {}
+	for facility in facilities_at(body_id):
+		if is_ground_facility(facility) != on_ground_now():
+			continue
+		if str(facility["kind"]) == "depot":
+			return facility
+		if str(facility["kind"]) == "shipyard" and yard.is_empty():
+			yard = facility
+	return yard
 
 
 ## (0.5.24) All the propellant plants at the ship's place.
@@ -2925,71 +2991,81 @@ static func plants_here() -> Array:
 
 ## (0.5.24) The propellant (kg) in the stock of all the plants at the ship's place.
 static func plants_stock_here() -> float:
-	var total := 0.0
-	for plant: Dictionary in plants_here():
-		total += float(plant["stock_kg"])
-	return total
+	var depot := plant_here()
+	return float(facility_goods(depot).get("propellant", 0.0)) if not depot.is_empty() else 0.0
 
 
 static func _tank_level() -> float:
 	return ship_fuel_capacity_kg if ship_fuel_kg < 0.0 else ship_fuel_kg
 
 
-## Moves up to kg of propellant from the stocks of the plants at the ship's place into the tank, from each plant in proportion to its stock (0.5.25, Jon). Returns the propellant moved (kg).
+## Moves up to kg of propellant from the depot at the ship's place into the tank. Returns the propellant moved (kg).
 static func _plant_to_tank(kg: float) -> float:
-	var plants := plants_here()
-	var total := plants_stock_here()
-	var wanted := minf(kg, minf(total, ship_fuel_capacity_kg - _tank_level()))
-	if wanted <= 0.0 or total <= 0.0:
+	var depot := plant_here()
+	if depot.is_empty():
 		return 0.0
-	var moved := 0.0
-	for plant: Dictionary in plants:
-		var amount := minf(wanted * float(plant["stock_kg"]) / total, float(plant["stock_kg"]))
-		if amount <= 0.0:
-			continue
-		plant["stock_kg"] = float(plant["stock_kg"]) - amount
-		moved += amount
+	var goods := facility_goods(depot)
+	var moved := minf(kg, minf(float(goods.get("propellant", 0.0)), ship_fuel_capacity_kg - _tank_level()))
+	if moved <= 0.0:
+		return 0.0
+	goods["propellant"] = float(goods.get("propellant", 0.0)) - moved
 	ship_fuel_kg = _tank_level() + moved
 	return moved
 
 
-## Cargo screen: propellant from the plant stock into the tank. Returns a message.
+## Cargo screen: propellant from the depot into the tank. Returns a message.
 static func load_propellant(kg: float) -> String:
-	var plant := plant_here()
-	if plant.is_empty():
-		return "There is no propellant plant here."
+	var place := propellant_place()
+	if place.is_empty():
+		return "Propellant is loaded at a cargo depot or a shipyard."
 	if kg <= 0.0:
 		return "Nothing to load."
+	if not is_player_built(place):
+		# (0.5.31, Jon) a shipyard sells propellant at its price, up to the free room in the tank and what the budget allows
+		var price := propellant_price_here()
+		var room := ship_fuel_capacity_kg - _tank_level()
+		if price <= 0.0:
+			return "%s does not sell propellant." % str(place["name"])
+		if room <= 0.0:
+			return "Nothing was loaded: the tank is full."
+		var bought := minf(minf(kg, room), budget_eur / price)
+		if bought <= 0.0:
+			return "Nothing was loaded: the budget is used up."
+		spend("propellant", bought * price, "%s kg of propellant at %s" % [thousands(bought), str(place["name"])])
+		ship_fuel_kg = _tank_level() + bought
+		GameSave.save()
+		return "Bought %s kg propellant at %s for %s EUR." % [thousands(bought), str(place["name"]), thousands(bought * price)]
 	var moved := _plant_to_tank(kg)
 	if moved <= 0.0:
-		return "Nothing was loaded: the plant has no propellant or the tank is full."
+		return "Nothing was loaded: the depot has no propellant or the tank is full."
 	GameSave.save()
-	return "Loaded %s kg propellant from %s." % [thousands(moved), str(plant["name"]) if plants_here().size() == 1 else "the plants"]
+	return "Loaded %s kg propellant from %s." % [thousands(moved), str(place["name"])]
 
 
-## Operations screen: propellant from the tank into the stock of the plants (up to their storage capacity), into each plant in proportion to its free room so that they fill evenly (0.5.25, Jon). Returns a message.
+## Operations screen: propellant from the tank into the depot of the body (no size limit). Returns a message.
 static func unload_propellant(kg: float) -> String:
-	var plants := plants_here()
-	if plants.is_empty():
-		return "There is no propellant plant here."
-	var room := 0.0
-	for plant: Dictionary in plants:
-		room += maxf(float(plant["storage_capacity_kg"]) - float(plant["stock_kg"]), 0.0)
-	var wanted := minf(kg, minf(_tank_level(), room))
-	if wanted <= 0.0 or room <= 0.0:
-		return "Nothing was unloaded: the tank is empty or the plant stock is full."
-	var moved := 0.0
-	for plant: Dictionary in plants:
-		var free := maxf(float(plant["storage_capacity_kg"]) - float(plant["stock_kg"]), 0.0)
-		var amount := minf(wanted * free / room, free)
-		if amount <= 0.0:
-			continue
-		plant["stock_kg"] = float(plant["stock_kg"]) + amount
-		moved += amount
+	var place := propellant_place()
+	if place.is_empty():
+		return "Propellant is unloaded at a cargo depot or a shipyard."
+	var moved := minf(kg, _tank_level())
+	if moved <= 0.0:
+		return "Nothing was unloaded: the tank is empty."
+	var text := ""
+	if is_player_built(place):
+		var goods := facility_goods(place)
+		goods["propellant"] = float(goods.get("propellant", 0.0)) + moved
+		text = "Unloaded %s kg propellant into %s." % [thousands(moved), str(place["name"])]
+	else:
+		# (0.5.31, Jon) a shipyard buys propellant back at its price, like the goods that have a price
+		var price := propellant_price_here()
+		if price <= 0.0:
+			return "%s does not buy propellant." % str(place["name"])
+		earn("propellant", moved * price, "%s kg of propellant sold at %s" % [thousands(moved), str(place["name"])])
+		text = "Sold %s kg propellant at %s for %s EUR." % [thousands(moved), str(place["name"]), thousands(moved * price)]
 	ship_fuel_kg = _tank_level() - moved
 	ship_burned = true   # (the tanks are not filled up again when a design is changed)
 	GameSave.save()
-	return "Unloaded %s kg propellant into the plant stock." % thousands(moved)
+	return text
 
 
 ## (0.5.25, Jon) The ships that are at a body: landed on it or in orbit round it (not on the way). Each entry {index, name, landed}.
@@ -3681,6 +3757,236 @@ static func ground_depot_at(body_id: String) -> Dictionary:
 	return {}
 
 
+## ---------------------------------------------------------------- cargo routes (0.5.27)
+## A cargo route is a saved job: kg of a good (a resource or propellant) from one place to another. A place is a body and a level: the "ground" (the depot),
+## "orbit" (the orbital shipyard or depot) or, for the destination only, "ship" (a ship in orbit round the body, docked with the ship that runs the route).
+## The player runs the route step by step with the selected ship: where the ship is at the start it loads, where it is at the destination it unloads or hands over.
+## Cargo from the surface to a ship in orbit: a ship on the ground loads, lifts off (the propellant it costs is the normal one), docks with the ship in orbit and hands the cargo over.
+
+## The places that a route can start from or go to: [{body, level, label}]. Start places have a depot or shipyard; "ship" places are only for destinations.
+static func route_places(as_destination: bool) -> Array:
+	var result: Array = []
+	for body_id: String in bodies:
+		var has_ground := false
+		var has_orbit := false
+		for facility in facilities_at(body_id):
+			var kind := str(facility["kind"])
+			if kind != "depot" and kind != "shipyard":
+				continue
+			if is_ground_facility(facility):
+				has_ground = true
+			else:
+				has_orbit = true
+		var body_name := str(bodies[body_id]["name"])
+		if has_ground:
+			result.append({"body": body_id, "level": "ground", "label": "%s, ground depot" % body_name})
+		if has_orbit:
+			result.append({"body": body_id, "level": "orbit", "label": "%s, orbit" % body_name})
+		if as_destination and (has_ground or has_orbit):
+			result.append({"body": body_id, "level": "ship", "label": "%s, ship in orbit" % body_name})
+	return result
+
+
+static func _route_place_text(body_id: String, level: String) -> String:
+	var body_name := str(bodies[body_id]["name"]) if bodies.has(body_id) else body_id
+	return "%s, %s" % [body_name, {"ground": "ground depot", "orbit": "orbit", "ship": "ship in orbit"}.get(level, level)]
+
+
+static func _route_good_name(resource_id: String) -> String:
+	return "propellant" if resource_id == "propellant" else str(resource_types[resource_id]["name"]).to_lower()
+
+
+## One line for a route.
+static func route_text(route: Dictionary) -> String:
+	var end_text := _route_place_text(str(route["to_body"]), str(route["to_level"]))
+	if str(route.get("to_ship", "")) != "":
+		end_text += " (%s)" % str(route["to_ship"])
+	return "%s kg %s: %s to %s" % [thousands(float(route["kg"])), _route_good_name(str(route["resource"])), _route_place_text(str(route["from_body"]), str(route["from_level"])), end_text]
+
+
+## Saves a new route. Returns a message.
+static func add_route(resource_id: String, kg: float, from_body: String, from_level: String, to_body: String, to_level: String, to_ship := "") -> String:
+	if resource_id != "propellant" and not resource_types.has(resource_id):
+		return "Pick a good."
+	if kg <= 0.0:
+		return "Enter how many kg the route carries."
+	if from_body == "" or to_body == "" or (from_body == to_body and from_level == to_level):
+		return "The route destination must be different from the origin."
+	if to_level == "ship" and to_ship == "":
+		return "Pick the ship in orbit that receives the goods."
+	var entry := {"resource": resource_id, "kg": kg, "from_body": from_body, "from_level": from_level, "to_body": to_body, "to_level": to_level}
+	if to_level == "ship":
+		entry["to_ship"] = to_ship   # (0.5.31) the ship that the route docks with
+	routes.append(entry)
+	GameSave.save()
+	return "Route saved: %s." % route_text(routes[routes.size() - 1])
+
+
+static func delete_route(index: int) -> void:
+	if index >= 0 and index < routes.size():
+		if not route_job.is_empty():
+			if int(route_job["route"]) == index:
+				route_job = {}
+			elif int(route_job["route"]) > index:
+				route_job["route"] = int(route_job["route"]) - 1
+		routes.remove_at(index)
+		GameSave.save()
+
+
+## Is the selected ship at this place? A landed ship is at a "ground" place, a ship in orbit at an "orbit" place.
+static func _ship_at_place(body_id: String, level: String) -> bool:
+	if ship_place() != body_id or ship_lost:
+		return false
+	return on_ground_now() if level == "ground" else (not on_ground_now() and (level == "orbit" or level == "ship"))
+
+
+## The ship in orbit round a body that the selected ship is docked with (-1 if none).
+static func _route_partner(body_id: String, wanted := -1) -> int:
+	for index: int in docked_direct(active_ship):
+		if wanted >= 0 and index != wanted:
+			continue   # (0.5.31) the route names the ship that receives the goods
+		for entry: Dictionary in ships_at(body_id):
+			if int(entry["index"]) == index and not bool(entry["landed"]):
+				return index
+	return -1
+
+
+## (0.5.31) The index of the ship that a route delivers to (by its name), or -1 (no name: any ship docked there is taken).
+static func route_ship_index(route: Dictionary) -> int:
+	var ship_title := str(route.get("to_ship", ""))
+	if ship_title == "":
+		return -1
+	for i in ships.size():
+		if ship_name_at(i) == ship_title:
+			return i
+	return -2   # named, but no such ship any more
+
+
+## (0.5.31, Jon) What a route run is set to do in the mission planner: {"rp": km, "ra": km, "slider": 0..1 or -1, "aero": "auto" | "off"}; {} = the default plan.
+static func route_settings(route: Dictionary) -> Dictionary:
+	return route.get("settings", {}) as Dictionary
+
+
+static func set_route_settings(index: int, settings: Dictionary) -> void:
+	if index < 0 or index >= routes.size():
+		return
+	if settings.is_empty():
+		(routes[index] as Dictionary).erase("settings")
+	else:
+		(routes[index] as Dictionary)["settings"] = settings
+	GameSave.save()
+
+
+## What the next step of a route is for the selected ship: {"kind": "load" | "unload" | "hand_over" | "none", "text": what the button says or why there is nothing to do}.
+static func route_step(route: Dictionary) -> Dictionary:
+	var resource_id := str(route["resource"])
+	var good := _route_good_name(resource_id)
+	var kg := float(route["kg"])
+	var to_level := str(route["to_level"])
+	var at_start := _ship_at_place(str(route["from_body"]), str(route["from_level"]))
+	var to_ship_partner := _route_partner(str(route["to_body"]), route_ship_index(route)) if to_level == "ship" and _ship_at_place(str(route["to_body"]), "ship") else -1
+	var at_end := (to_ship_partner >= 0) if to_level == "ship" else _ship_at_place(str(route["to_body"]), to_level)
+	var carried := _tank_level() if resource_id == "propellant" else stock_of(resource_id)
+	if at_end and carried > 0.0 and not at_start:
+		if to_level == "ship":
+			return {"kind": "hand_over", "text": "Hand over %s to %s" % [good, ship_name_at(to_ship_partner)]}
+		return {"kind": "unload", "text": "Unload %s here" % good}
+	if at_start:
+		var need := kg if resource_id == "propellant" else maxf(kg - stock_of(resource_id), 0.0)
+		if need <= 0.0:
+			return {"kind": "none", "text": "Loaded: fly to %s" % _route_place_text(str(route["to_body"]), to_level)}
+		return {"kind": "load", "text": "Load %s kg %s here" % [thousands(need), good]}
+	if to_level == "ship" and _ship_at_place(str(route["to_body"]), "ship"):
+		return {"kind": "none", "text": "Dock with a ship in orbit round %s" % str(bodies[str(route["to_body"])]["name"])}
+	if carried > 0.0:
+		return {"kind": "none", "text": "Fly to %s" % _route_place_text(str(route["to_body"]), to_level)}
+	return {"kind": "none", "text": "Go to %s" % _route_place_text(str(route["from_body"]), str(route["from_level"]))}
+
+
+## (0.5.28, Jon) "" when the selected ship can start running route `index` automatically, else why not.
+static func route_auto_problem(index: int) -> String:
+	if index < 0 or index >= routes.size():
+		return "There is no such route."
+	var route: Dictionary = routes[index]
+	if not route_job.is_empty():
+		return "Another route is running: stop it first."
+	if str(route["to_level"]) == "ship":
+		var receiver := route_ship_index(route)
+		if receiver == -2:
+			return "The receiving ship (%s) is not in the game any more." % str(route.get("to_ship", ""))
+		if receiver == active_ship:
+			return "The ship cannot deliver to itself."
+		if receiver >= 0:
+			var in_orbit := false
+			for entry: Dictionary in ships_at(str(route["to_body"])):
+				if int(entry["index"]) == receiver and not bool(entry["landed"]):
+					in_orbit = true
+			if not in_orbit:
+				return "%s has to be in orbit round %s." % [str(route["to_ship"]), str(bodies[str(route["to_body"])]["name"])]
+		else:
+			return "Pick the receiving ship again: delete the route and add it with a ship."
+	if ship_lost:
+		return "The ship is lost."
+	if not docked_direct(active_ship).is_empty():
+		return "Undock the ship first."
+	if ship_in_transit() or not saved_plan.is_empty() or (not plan.is_empty() and bool(plan["committed"])):
+		return "The ship is flying a mission: let it finish first."
+	if not _ship_at_place(str(route["from_body"]), str(route["from_level"])):
+		return "The ship has to be at %s to start." % _route_place_text(str(route["from_body"]), str(route["from_level"]))
+	return ""
+
+
+## Starts route `index` with the selected ship. The orbit map runs the steps (load, lift off, default plan, launch, land, unload) as time goes on. Returns a message.
+static func start_route_job(index: int) -> String:
+	var problem := route_auto_problem(index)
+	if problem != "":
+		return problem
+	route_job = {"route": index, "ship": active_ship, "checked": false, "dry": "", "loaded": false, "planning": false, "note": "Checking that the ship can do the whole route."}
+	GameSave.save()
+	return "Route started: %s. The orbit map carries it out as time runs." % route_text(routes[index])
+
+
+static func stop_route_job(reason: String) -> void:
+	if route_job.is_empty():
+		return
+	route_job = {}
+	message = reason
+	route_notice = reason
+	GameSave.save()
+
+
+## Does the next step of a route for the selected ship. Returns a message.
+static func run_route_step(index: int) -> String:
+	if index < 0 or index >= routes.size():
+		return "There is no such route."
+	var route: Dictionary = routes[index]
+	var step := route_step(route)
+	var resource_id := str(route["resource"])
+	var kg := float(route["kg"])
+	match str(step["kind"]):
+		"load":
+			if resource_id == "propellant":
+				return load_propellant(kg)
+			return load_from_depot(resource_id, maxf(kg - stock_of(resource_id), 0.0))
+		"unload":
+			if resource_id == "propellant":
+				return unload_propellant(minf(kg, _tank_level()))
+			return unload_resource(resource_id, minf(kg, stock_of(resource_id)))
+		"hand_over":
+			var partner := _route_partner(str(route["to_body"]), route_ship_index(route))
+			if partner < 0:
+				return "No ship is docked here." if route_ship_index(route) < 0 else "%s is not docked with this ship." % str(route["to_ship"])
+			if resource_id == "propellant":
+				var room := fuel_capacity_of(partner) - fuel_of(partner)
+				var amount := minf(minf(kg, _tank_level()), room)
+				if amount <= 0.0:
+					return "Nothing was handed over: the tank is empty or the other tank is full."
+				transfer_propellant(active_ship, partner, _tank_level() - amount)
+				return "Handed %s kg propellant to %s." % [thousands(amount), ship_name_at(partner)]
+			return move_goods(active_ship, partner, resource_id, minf(kg, stock_of(resource_id)))
+	return str(step["text"])
+
+
 ## (0.5.24, Jon) The kits stored in the depot at a body (type ids).
 static func depot_kits_at(body_id: String) -> Array:
 	var depot := ground_depot_at(body_id)
@@ -3710,9 +4016,7 @@ static func undeploy_problem(facility: Dictionary) -> String:
 		return "This facility cannot be packed up."
 	if ground_depot_at(str(facility["body"])).is_empty():
 		return "A cargo depot on the ground takes the kit and the goods."
-	if str(facility["kind"]) == "propellant_plant" and float(facility["stock_kg"]) > 0.5:
-		return "Load the propellant of the plant onto a ship first."
-	return ""
+	return ""   # (0.5.26) facilities keep no stock of their own: everything is already in the depot
 
 
 ## (0.5.24, Jon) Packs a facility up into its kit: the kit and all the goods in it go into the depot of the body. Returns a message.

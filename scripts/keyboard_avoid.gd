@@ -13,6 +13,14 @@ var scroll_box: ScrollContainer
 var base_margin := 16            # the bottom margin without the keyboard
 var pad := -1                    # the keyboard height (screen units) that the bottom margin was made for
 var last_focus: Control = null
+const CLOSE_AFTER_S := 0.7       # (0.5.27) the keyboard has to report a height of 0 for this long before it counts as closed
+const GRACE_S := 1.0             # (0.5.27) a box that just got the focus is never let go in this time
+
+var tracked_focus: Control = null   # the box that the timers below belong to
+var focus_time := 0.0            # seconds since that box got the focus
+var zero_time := 0.0             # seconds that the keyboard has reported a height of 0 for that box
+var open_seen := false           # the keyboard reported a height above 0 for that box
+var reported_once := false       # (0.5.26) the phone has reported a keyboard height above 0 at least once: then a height of 0 means "closed" and the fallback is never used
 
 
 ## Adds the helper to a screen: margin is the MarginContainer whose bottom margin is made larger, scroll the ScrollContainer that shows the box.
@@ -25,7 +33,7 @@ static func attach(screen: Control, margin: MarginContainer, scroll: ScrollConta
 	return helper
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if margin_box == null or scroll_box == null:
 		return
 	var window := get_window()
@@ -33,7 +41,23 @@ func _process(_delta: float) -> void:
 	var focused := get_viewport().gui_get_focus_owner()
 	var edit_focus: Control = focused if focused is LineEdit else null
 	var keyboard_px := DisplayServer.virtual_keyboard_get_height()
-	if keyboard_px <= 0 and edit_focus != null and OS.has_feature("mobile"):
+	if edit_focus != tracked_focus:   # (0.5.27) a box that gets the focus again (the first edit after the start lets go of the box and takes it again, B-094) starts over
+		tracked_focus = edit_focus
+		focus_time = 0.0
+		zero_time = 0.0
+		open_seen = false
+	focus_time += delta
+	if keyboard_px > 0:
+		reported_once = true
+		open_seen = true
+		zero_time = 0.0
+	else:
+		zero_time += delta
+	if edit_focus != null and reported_once and open_seen and zero_time >= CLOSE_AFTER_S and focus_time >= GRACE_S:
+		edit_focus.release_focus()   # (0.5.26, Jon) the keyboard was closed: the box no longer keeps the space reserved (0.5.27: only after a steady 0 that follows an open keyboard)
+		edit_focus = null
+		tracked_focus = null
+	if keyboard_px <= 0 and edit_focus != null and not reported_once and OS.has_feature("mobile"):
 		var window_height := float(window.size.y) / scale
 		if edit_focus.get_global_rect().position.y > window_height * LOWER_PART:
 			keyboard_px = int(float(window.size.y) * FALLBACK_SHARE)
@@ -50,7 +74,18 @@ func _process(_delta: float) -> void:
 
 func _show_focused(control: Control) -> void:
 	await get_tree().process_frame   # the new margin has to be laid out first
-	if is_instance_valid(control) and control.is_inside_tree():
+	if not is_instance_valid(control) or not control.is_inside_tree():
+		return
+	if scroll_box.is_ancestor_of(margin_box) and pad > 0:
+		# (0.5.26, Jon) the extra space is inside the scroll area (Construction): the visible part is smaller by the keyboard, so scroll by hand
+		var box := control.get_global_rect()
+		var view := scroll_box.get_global_rect()
+		var visible_bottom := view.end.y - float(pad)
+		if box.end.y + 12.0 > visible_bottom:
+			scroll_box.scroll_vertical += int(ceil(box.end.y + 12.0 - visible_bottom))
+		elif box.position.y < view.position.y:
+			scroll_box.scroll_vertical -= int(ceil(view.position.y - box.position.y + 12.0))
+	else:
 		scroll_box.ensure_control_visible(control)
 
 

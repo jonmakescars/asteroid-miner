@@ -123,10 +123,13 @@ func _build() -> void:
 	message_label.custom_minimum_size = Vector2(100, 0)
 	message_label.add_theme_color_override("font_color", UserSettings.colour("warning"))
 	header.add_child(message_label)
+	message_label.text = GameState.route_notice   # (0.5.29) why a route run stopped
+	GameState.route_notice = ""
 	_add_facilities()
 	_add_mining_menu()
 	_add_production_goals()
 	_add_kits()
+	_add_routes()   # (0.5.27)
 	if _ship_here():
 		_add_propellant()
 		var depot := GameState.cargo_facility()   # (0.5.3) the shipyard or cargo depot where the ship is
@@ -150,6 +153,271 @@ func _goods_text(facility: Dictionary) -> String:
 		if float(goods.get(resource_id, 0.0)) > 0.0:
 			stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(goods[resource_id]))), UnitFormat.mass_kg_unit()])
 	return ", ".join(stored) if not stored.is_empty() else "nothing"
+
+
+var route_good := 0              # (0.5.27) the choices in the form for a new route
+var route_from := 0
+var route_to_ship := ""   # (0.5.31) the ship that a route to "ship in orbit" docks with
+var route_settings_open := -1   # (0.5.31) the route whose mission settings are shown
+var settings_rp_text := ""
+var settings_ra_text := ""
+var settings_slider_default := true
+var settings_slider := 0.5
+var settings_aero_off := false
+var route_from_body := ""   # (0.5.30) the body that the start of the route form was last set for
+var route_to := 0
+var route_kg_text := "1000"
+
+
+## (0.5.27, Jon) Cargo routes: saved jobs "kg of a good from place A to place B", run step by step with the selected ship (load at the start, unload or hand over at the end).
+## A route can also end at a ship in orbit: a ship that loads on the ground, lifts off and docks hands the cargo over.
+func _add_routes() -> void:
+	var head := Label.new()
+	head.text = "Cargo routes"
+	head.add_theme_font_size_override("font_size", UserSettings.text_px(20))
+	column.add_child(head)
+	if GameState.routes.is_empty():
+		_add_note(column, "No routes yet. A route says how much of which good goes from one place to another; the selected ship runs it one step at a time.")
+	for n in GameState.routes.size():
+		var route: Dictionary = GameState.routes[n]
+		_add_note(column, GameState.route_text(route))
+		var step := GameState.route_step(route)
+		var row := HFlowContainer.new()
+		row.add_theme_constant_override("h_separation", 8)
+		column.add_child(row)
+		var run := Button.new()
+		run.text = str(step["text"])
+		run.custom_minimum_size = Vector2(0, 44)
+		run.disabled = str(step["kind"]) == "none"
+		var route_index := n
+		run.pressed.connect(func() -> void:
+			var text := GameState.run_route_step(route_index)
+			_build()
+			message_label.text = text)
+		row.add_child(run)
+		var auto_run := Button.new()   # (0.5.28, Jon) the whole route in one go, driven by the orbit map
+		auto_run.custom_minimum_size = Vector2(0, 44)
+		var job_here: bool = not GameState.route_job.is_empty() and int(GameState.route_job["route"]) == n
+		if job_here:
+			auto_run.text = "Stop route"
+			auto_run.pressed.connect(func() -> void:
+				GameState.stop_route_job("The route was stopped. A ship that has already been launched flies on to its destination.")
+				_build()
+				message_label.text = GameState.message)
+		else:
+			var auto_problem := GameState.route_auto_problem(n)
+			auto_run.text = "Run automatically"
+			auto_run.disabled = auto_problem != ""
+			auto_run.pressed.connect(func() -> void:
+				var started := GameState.start_route_job(route_index)
+				if GameState.route_job.is_empty():
+					_build()
+					message_label.text = started
+				else:
+					GameState.message = started
+					get_tree().change_scene_to_file("res://main.tscn"))
+			if auto_problem != "":
+				_add_note(column, auto_problem)
+		row.add_child(auto_run)
+		var settings_button := Button.new()   # (0.5.31, Jon) mission planning for the route
+		settings_button.text = "Mission settings" + (" (set)" if not GameState.route_settings(route).is_empty() else "")
+		settings_button.custom_minimum_size = Vector2(0, 44)
+		settings_button.pressed.connect(func() -> void:
+			route_settings_open = -1 if route_settings_open == route_index else route_index
+			if route_settings_open == route_index:
+				_load_settings_form(GameState.routes[route_index])
+			_build())
+		row.add_child(settings_button)
+		if job_here:
+			_add_note(column, "Running: %s" % str(GameState.route_job.get("note", "")))
+		if route_settings_open == n:
+			_add_route_settings(n, route)
+		var remove := Button.new()
+		remove.text = "Delete route"
+		remove.custom_minimum_size = Vector2(0, 44)
+		remove.pressed.connect(func() -> void:
+			GameState.delete_route(route_index)
+			_build())
+		row.add_child(remove)
+	var goods: Array = []   # [id, name]
+	for resource_id: String in GameState.resource_order:
+		goods.append([resource_id, str(GameState.resource_types[resource_id]["name"])])
+	goods.append(["propellant", "Propellant"])
+	var starts := GameState.route_places(false)
+	var ends := GameState.route_places(true)
+	if starts.is_empty() or ends.is_empty():
+		return
+	if route_from_body != ops_body:   # (0.5.30, Jon) the route form starts at the body that is shown (its ground depot, else its orbit); a pick by hand stays until the body changes
+		route_from_body = ops_body
+		for level: String in ["ground", "orbit"]:
+			var found := -1
+			for n in starts.size():
+				if str((starts[n] as Dictionary)["body"]) == ops_body and str((starts[n] as Dictionary)["level"]) == level:
+					found = n
+					break
+			if found >= 0:
+				route_from = found
+				break
+	route_good = clampi(route_good, 0, goods.size() - 1)
+	route_from = clampi(route_from, 0, starts.size() - 1)
+	route_to = clampi(route_to, 0, ends.size() - 1)
+	var good_picker := OptionButton.new()
+	good_picker.custom_minimum_size = Vector2(0, 44)
+	for entry: Array in goods:
+		good_picker.add_item(str(entry[1]))
+	good_picker.selected = route_good
+	good_picker.item_selected.connect(func(chosen: int) -> void: route_good = chosen)
+	column.add_child(good_picker)
+	var from_picker := OptionButton.new()
+	from_picker.custom_minimum_size = Vector2(0, 44)
+	for entry: Dictionary in starts:
+		from_picker.add_item("From: %s" % str(entry["label"]))
+	from_picker.selected = route_from
+	from_picker.item_selected.connect(func(chosen: int) -> void: route_from = chosen)
+	column.add_child(from_picker)
+	var to_picker := OptionButton.new()
+	to_picker.custom_minimum_size = Vector2(0, 44)
+	for entry: Dictionary in ends:
+		to_picker.add_item("To: %s" % str(entry["label"]))
+	to_picker.selected = route_to
+	to_picker.item_selected.connect(func(chosen: int) -> void:
+		route_to = chosen
+		_build())
+	column.add_child(to_picker)
+	var to_is_ship: bool = str((ends[route_to] as Dictionary)["level"]) == "ship"
+	if to_is_ship:
+		# (0.5.31, Jon) a route to a ship in orbit names the ship: the route flies to it, docks and hands the goods over
+		var ship_picker := OptionButton.new()
+		ship_picker.custom_minimum_size = Vector2(0, 44)
+		var ship_names: Array = []
+		for i in GameState.ships.size():
+			if i != GameState.active_ship:
+				ship_names.append(GameState.ship_name_at(i))
+		if ship_names.is_empty():
+			_add_note(column, "There is no other ship to deliver to.")
+		else:
+			if not ship_names.has(route_to_ship):
+				route_to_ship = str(ship_names[0])
+			for ship_title: String in ship_names:
+				ship_picker.add_item("Ship: %s" % ship_title)
+			ship_picker.selected = ship_names.find(route_to_ship)
+			ship_picker.item_selected.connect(func(chosen: int) -> void: route_to_ship = str(ship_names[chosen]))
+			column.add_child(ship_picker)
+	var add_row := HFlowContainer.new()
+	add_row.add_theme_constant_override("h_separation", 8)
+	column.add_child(add_row)
+	var kg_box := LineEdit.new()
+	kg_box.text = route_kg_text
+	kg_box.custom_minimum_size = Vector2(120, 44)
+	kg_box.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER
+	kg_box.text_changed.connect(func(text: String) -> void: route_kg_text = text)
+	add_row.add_child(kg_box)
+	var kg_label := Label.new()
+	kg_label.text = "kg"
+	add_row.add_child(kg_label)
+	var add_button := Button.new()
+	add_button.text = "Add route"
+	add_button.custom_minimum_size = Vector2(0, 44)
+	add_button.pressed.connect(func() -> void:
+		var start: Dictionary = starts[route_from]
+		var end: Dictionary = ends[route_to]
+		var text := GameState.add_route(str((goods[route_good] as Array)[0]), maxf(route_kg_text.to_float(), 0.0), str(start["body"]), str(start["level"]), str(end["body"]), str(end["level"]), route_to_ship if str(end["level"]) == "ship" else "")
+		_build()
+		message_label.text = text)
+	add_row.add_child(add_button)
+	column.add_child(HSeparator.new())
+
+
+## (0.5.31, Jon) Fills the settings form from the route (or the defaults of its destination).
+func _load_settings_form(route: Dictionary) -> void:
+	var settings := GameState.route_settings(route)
+	var dest := str(route["to_body"])
+	var default_alt := float(GameState.bodies[dest].get("default_orbit_altitude_km", 400.0)) if GameState.bodies.has(dest) else 400.0
+	settings_rp_text = String.num(UnitFormat.length(float(settings.get("rp", default_alt))), 0)
+	settings_ra_text = String.num(UnitFormat.length(float(settings.get("ra", default_alt))), 0)
+	var slider := float(settings.get("slider", -1.0))
+	settings_slider_default = slider < 0.0
+	settings_slider = 0.5 if slider < 0.0 else slider
+	settings_aero_off = str(settings.get("aero", "auto")) == "off"
+
+
+## (0.5.31, Jon) Mission planning for a route: what the planner is set to when the route runs by itself. Without settings the route uses the default plan.
+func _add_route_settings(n: int, route: Dictionary) -> void:
+	var to_ship: bool = str(route["to_level"]) == "ship"
+	_add_note(column, "Mission settings: how the planner is set when this route runs by itself. Without settings the default plan is used.")
+	if not to_ship:
+		var orbit_row := HFlowContainer.new()
+		orbit_row.add_theme_constant_override("h_separation", 8)
+		column.add_child(orbit_row)
+		for pair: Array in [["Periapsis altitude", "rp"], ["Apoapsis altitude", "ra"]]:
+			var label := Label.new()
+			label.text = "%s (%s)" % [str(pair[0]), UnitFormat.length_unit()]
+			orbit_row.add_child(label)
+			var box := LineEdit.new()
+			box.text = settings_rp_text if str(pair[1]) == "rp" else settings_ra_text
+			box.custom_minimum_size = Vector2(120, 44)
+			box.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER
+			var which := str(pair[1])
+			box.text_changed.connect(func(text: String) -> void:
+				if which == "rp":
+					settings_rp_text = text
+				else:
+					settings_ra_text = text)
+			orbit_row.add_child(box)
+	var knee := CheckBox.new()
+	knee.text = "Balance of fuel and time: the planner's choice"
+	knee.button_pressed = settings_slider_default
+	knee.toggled.connect(func(pressed: bool) -> void: settings_slider_default = pressed)
+	column.add_child(knee)
+	var slider_label := Label.new()
+	slider_label.text = "Otherwise: 0 = least fuel, 1 = least time"
+	column.add_child(slider_label)
+	var slider := HSlider.new()
+	slider.min_value = 0.0
+	slider.max_value = 1.0
+	slider.step = 0.05
+	slider.value = settings_slider
+	slider.custom_minimum_size = Vector2(300, 40)
+	slider.value_changed.connect(func(value: float) -> void:
+		settings_slider = value
+		settings_slider_default = false
+		knee.set_pressed_no_signal(false))
+	column.add_child(slider)
+	var aero_picker := OptionButton.new()
+	aero_picker.custom_minimum_size = Vector2(0, 44)
+	aero_picker.add_item("Aerobraking: automatic")
+	aero_picker.add_item("Aerobraking: off (propulsive capture)")
+	aero_picker.selected = 1 if settings_aero_off else 0
+	aero_picker.item_selected.connect(func(chosen: int) -> void: settings_aero_off = chosen == 1)
+	column.add_child(aero_picker)
+	var buttons := HFlowContainer.new()
+	buttons.add_theme_constant_override("h_separation", 8)
+	column.add_child(buttons)
+	var save := Button.new()
+	save.text = "Save settings"
+	save.custom_minimum_size = Vector2(0, 44)
+	save.pressed.connect(func() -> void:
+		var settings := {"slider": -1.0 if settings_slider_default else settings_slider, "aero": "off" if settings_aero_off else "auto"}
+		if not to_ship:
+			var factor := UnitFormat.length_factor()
+			var rp := maxf(settings_rp_text.replace(",", "").to_float() / factor, 0.0)
+			var ra := maxf(settings_ra_text.replace(",", "").to_float() / factor, 0.0)
+			settings["rp"] = minf(rp, ra)
+			settings["ra"] = maxf(rp, ra)
+		GameState.set_route_settings(n, settings)
+		_build()
+		message_label.text = "Mission settings saved.")
+	buttons.add_child(save)
+	var reset := Button.new()
+	reset.text = "Use the default plan"
+	reset.custom_minimum_size = Vector2(0, 44)
+	reset.pressed.connect(func() -> void:
+		GameState.set_route_settings(n, {})
+		route_settings_open = -1
+		_build()
+		message_label.text = "The route uses the default plan.")
+	buttons.add_child(reset)
+	column.add_child(HSeparator.new())
 
 
 ## (0.5.25, Jon) The list of the ships that are at the body (landed on it or in orbit round it); picking one makes it the selected ship.
@@ -188,6 +456,8 @@ func _goods_text_of(list: Array) -> String:
 	for resource_id: String in GameState.resource_order:
 		if float(sum.get(resource_id, 0.0)) > 0.0:
 			stored.append("%s %s %s" % [str(GameState.resource_types[resource_id]["name"]), GameState.thousands(UnitFormat.mass_kg(float(sum[resource_id]))), UnitFormat.mass_kg_unit()])
+	if float(sum.get("propellant", 0.0)) > 0.0:   # (0.5.26) propellant is kept in the depot too
+		stored.append("Propellant %s %s" % [GameState.thousands(UnitFormat.mass_kg(float(sum["propellant"]))), UnitFormat.mass_kg_unit()])
 	return ", ".join(stored) if not stored.is_empty() else "nothing"
 
 
@@ -213,14 +483,9 @@ func _add_facilities() -> void:
 		head.add_theme_font_size_override("font_size", UserSettings.text_px(20))
 		head.add_theme_color_override("font_color", _colour_of(first))
 		column.add_child(head)
-		var stock_kg := 0.0
-		var capacity_kg := 0.0
 		var output_kg := 0.0
 		for facility: Dictionary in list:
-			stock_kg += float(facility["stock_kg"]) if kind == "propellant_plant" else GameState.goods_total_kg(facility)
-			capacity_kg += float(facility.get("storage_capacity_kg", 0.0))
 			output_kg += GameState.facility_output_per_day(facility)
-		var stock_text := "%s of %s %s" % [GameState.thousands(UnitFormat.mass_kg(stock_kg)), GameState.thousands(UnitFormat.mass_kg(capacity_kg)), unit]
 		var power := roundi(100.0 * GameState.power_share(first))
 		match kind:
 			"depot":
@@ -239,13 +504,13 @@ func _add_facilities() -> void:
 				var output: PackedStringArray = []
 				for resource_id: String in by_resource:
 					output.append("%s +%s %s/day" % [str(GameState.resource_types[resource_id]["name"]).to_lower(), GameState.thousands(UnitFormat.mass_kg(float(by_resource[resource_id]))), unit])
-				_add_note(column, "Mining: %s (power %d%%). Stock %s: %s." % [", ".join(output) if not output.is_empty() else "idle (every resource is at its goal, or has no share)", power, stock_text, _goods_text_of(list)])
+				_add_note(column, "Mining: %s (power %d%%). Everything goes into the depot." % [", ".join(output) if not output.is_empty() else "idle (every resource is at its goal, or has no share)", power])
 			"processor":
 				var recipe := GameState.recipe_of(first)
-				_add_note(column, "%s: up to %s %s/day at %d%% power. Stock %s: %s." % [str(recipe.get("name", "")), GameState.thousands(UnitFormat.mass_kg(output_kg)), unit, power, stock_text, _goods_text_of(list)])
+				_add_note(column, "%s: up to %s %s/day at %d%% power. The product goes into the depot." % [str(recipe.get("name", "")), GameState.thousands(UnitFormat.mass_kg(output_kg)), unit, power])
 				_add_input_note(first)
 			"propellant_plant":
-				_add_note(column, "Propellant: %s in stock; up to %s %s/day at %d%% power." % [stock_text, GameState.thousands(UnitFormat.mass_kg(output_kg)), unit, power])
+				_add_note(column, "Propellant: up to %s %s/day at %d%% power. It goes into the depot." % [GameState.thousands(UnitFormat.mass_kg(output_kg)), unit, power])
 				_add_input_note(first)
 		var type_id := str(first.get("type", ""))
 		if GameState.facility_types.has(type_id) and (GameState.facility_types[type_id] as Dictionary).has("kit"):
@@ -452,15 +717,20 @@ func _add_kits() -> void:
 
 ## (0.5.4) With a ship at a propellant plant: the stock of the plants and the tank, with Load (plants to tank) and Unload (tank to plants).
 func _add_propellant() -> void:
-	if GameState.plants_here().is_empty():
+	var place := GameState.propellant_place()   # (0.5.31, Jon) a depot of the player (ground or orbit) or a shipyard
+	if place.is_empty():
 		return
+	var at_yard := not GameState.is_player_built(place)
 	var unit := UnitFormat.mass_kg_unit()
 	var head := Label.new()
 	head.text = "Propellant: tank %s of %s %s" % [GameState.thousands(UnitFormat.mass_kg(GameState.fuel_of(GameState.active_ship))),
 			GameState.thousands(UnitFormat.mass_kg(GameState.ship_fuel_capacity_kg)), unit]
 	head.add_theme_font_size_override("font_size", UserSettings.text_px(20))
 	column.add_child(head)
-	_add_note(column, "The plants here hold %s %s of propellant." % [GameState.thousands(UnitFormat.mass_kg(GameState.plants_stock_here())), unit])
+	if at_yard:
+		_add_note(column, "%s sells propellant at %s EUR/kg and buys it back at the same price." % [str(place["name"]), GameState.thousands(GameState.propellant_price_here())])
+	else:
+		_add_note(column, "The depot here holds %s %s of propellant." % [GameState.thousands(UnitFormat.mass_kg(float(GameState.facility_goods(place).get("propellant", 0.0)))), unit])
 	var row := HFlowContainer.new()
 	row.add_theme_constant_override("h_separation", 8)
 	column.add_child(row)
@@ -471,12 +741,12 @@ func _add_propellant() -> void:
 	row.add_child(box)
 	amount_boxes["propellant"] = box
 	var load_button := Button.new()
-	load_button.text = "Load"
+	load_button.text = "Buy" if at_yard else "Load"
 	load_button.custom_minimum_size = Vector2(110, 44)
 	load_button.pressed.connect(func() -> void: _act("propellant", "fuel_load"))
 	row.add_child(load_button)
 	var unload_button := Button.new()
-	unload_button.text = "Unload"
+	unload_button.text = "Sell" if at_yard else "Unload"
 	unload_button.custom_minimum_size = Vector2(130, 44)
 	unload_button.pressed.connect(func() -> void: _act("propellant", "fuel_unload"))
 	row.add_child(unload_button)
