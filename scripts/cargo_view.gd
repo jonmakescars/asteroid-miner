@@ -164,6 +164,10 @@ var settings_ra_text := ""
 var settings_slider_default := true
 var settings_slider := 0.5
 var settings_aero_off := false
+var repeat_mode := 0   # (0.5.32) the repeat options in the form: an index of GameState.REPEAT_MODES
+var repeat_n_text := "2"
+var repeat_kg_text := ""
+var repeat_stock_text := ""
 var route_from_body := ""   # (0.5.30) the body that the start of the route form was last set for
 var route_to := 0
 var route_kg_text := "1000"
@@ -181,6 +185,8 @@ func _add_routes() -> void:
 	for n in GameState.routes.size():
 		var route: Dictionary = GameState.routes[n]
 		_add_note(column, GameState.route_text(route))
+		if GameState.route_repeat_mode(route) != "once":
+			_add_note(column, "Repeat: %s." % GameState.route_repeat_text(route))   # (0.5.32)
 		var step := GameState.route_step(route)
 		var row := HFlowContainer.new()
 		row.add_theme_constant_override("h_separation", 8)
@@ -220,7 +226,7 @@ func _add_routes() -> void:
 				_add_note(column, auto_problem)
 		row.add_child(auto_run)
 		var settings_button := Button.new()   # (0.5.31, Jon) mission planning for the route
-		settings_button.text = "Mission settings" + (" (set)" if not GameState.route_settings(route).is_empty() else "")
+		settings_button.text = "Mission settings" + (" (set)" if not GameState.route_settings(route).is_empty() or GameState.route_repeat_mode(route) != "once" else "")
 		settings_button.custom_minimum_size = Vector2(0, 44)
 		settings_button.pressed.connect(func() -> void:
 			route_settings_open = -1 if route_settings_open == route_index else route_index
@@ -229,7 +235,7 @@ func _add_routes() -> void:
 			_build())
 		row.add_child(settings_button)
 		if job_here:
-			_add_note(column, "Running: %s" % str(GameState.route_job.get("note", "")))
+			_add_note(column, "Running: %s" % GameState.route_job_text())
 		if route_settings_open == n:
 			_add_route_settings(n, route)
 		var remove := Button.new()
@@ -339,6 +345,11 @@ func _load_settings_form(route: Dictionary) -> void:
 	settings_slider_default = slider < 0.0
 	settings_slider = 0.5 if slider < 0.0 else slider
 	settings_aero_off = str(settings.get("aero", "auto")) == "off"
+	var repeat := GameState.route_repeat(route)   # (0.5.32, Jon)
+	repeat_mode = maxi(GameState.REPEAT_MODES.find(GameState.route_repeat_mode(route)), 0)
+	repeat_n_text = str(maxi(int(repeat.get("n", 2)), 1))
+	repeat_kg_text = String.num(float(repeat.get("kg", float(route["kg"]) * 2.0)), 0)
+	repeat_stock_text = String.num(float(repeat.get("stock", float(route["kg"]))), 0)
 
 
 ## (0.5.31, Jon) Mission planning for a route: what the planner is set to when the route runs by itself. Without settings the route uses the default plan.
@@ -390,6 +401,39 @@ func _add_route_settings(n: int, route: Dictionary) -> void:
 	aero_picker.selected = 1 if settings_aero_off else 0
 	aero_picker.item_selected.connect(func(chosen: int) -> void: settings_aero_off = chosen == 1)
 	column.add_child(aero_picker)
+	# (0.5.32, Jon) Repeat: what happens after a delivery. The ship flies back to the start (default plan, refuelled where needed) and loads again; after the last delivery it stays where it is.
+	var repeat_head := Label.new()
+	repeat_head.text = "Repeat"
+	column.add_child(repeat_head)
+	var repeat_picker := OptionButton.new()
+	repeat_picker.custom_minimum_size = Vector2(0, 44)
+	for repeat_name: String in ["Once", "A number of times", "Until an amount has been delivered", "Keep a minimum stock at the destination", "For ever"]:
+		repeat_picker.add_item(repeat_name)
+	repeat_picker.set_item_disabled(3, to_ship)   # a ship in orbit has no stock to keep
+	repeat_picker.selected = repeat_mode
+	repeat_picker.item_selected.connect(func(chosen: int) -> void:
+		repeat_mode = chosen
+		_build())
+	column.add_child(repeat_picker)
+	if repeat_mode >= 1 and repeat_mode <= 3:
+		var repeat_row := HFlowContainer.new()
+		repeat_row.add_theme_constant_override("h_separation", 8)
+		column.add_child(repeat_row)
+		var repeat_field := Label.new()
+		repeat_field.text = str(["", "Trips", "kg to deliver in all", "Keep at least (kg) at the destination"][repeat_mode])
+		repeat_row.add_child(repeat_field)
+		var repeat_box := LineEdit.new()
+		repeat_box.custom_minimum_size = Vector2(120, 44)
+		repeat_box.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER
+		repeat_box.text = str([repeat_n_text, repeat_n_text, repeat_kg_text, repeat_stock_text][repeat_mode])
+		repeat_box.text_changed.connect(func(text: String) -> void:
+			if repeat_mode == 1:
+				repeat_n_text = text
+			elif repeat_mode == 2:
+				repeat_kg_text = text
+			else:
+				repeat_stock_text = text)
+		repeat_row.add_child(repeat_box)
 	var buttons := HFlowContainer.new()
 	buttons.add_theme_constant_override("h_separation", 8)
 	column.add_child(buttons)
@@ -405,8 +449,14 @@ func _add_route_settings(n: int, route: Dictionary) -> void:
 			settings["rp"] = minf(rp, ra)
 			settings["ra"] = maxf(rp, ra)
 		GameState.set_route_settings(n, settings)
+		var mode_id := str(GameState.REPEAT_MODES[repeat_mode])
+		var repeat_values := {}
+		if mode_id != "once":
+			repeat_values = {"mode": mode_id, "n": maxi(repeat_n_text.to_int(), 1), "kg": maxf(repeat_kg_text.replace(",", "").to_float(), 0.0), "stock": maxf(repeat_stock_text.replace(",", "").to_float(), 0.0)}
+		GameState.set_route_repeat(n, repeat_values)
+		var repeat_problem := GameState.route_repeat_problem(GameState.routes[n])
 		_build()
-		message_label.text = "Mission settings saved.")
+		message_label.text = "Mission settings saved." + (" " + repeat_problem if repeat_problem != "" else ""))
 	buttons.add_child(save)
 	var reset := Button.new()
 	reset.text = "Use the default plan"

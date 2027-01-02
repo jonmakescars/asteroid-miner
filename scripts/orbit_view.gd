@@ -161,6 +161,7 @@ var abort_button: Button
 var keep_button: Button
 var warning_label: Label
 var launch_dialog: ConfirmationDialog
+var route_dialog: AcceptDialog   # (0.5.32, Jon) the pop-up of a route that stopped after it had started
 var lock_dialog: ConfirmationDialog   # (0.4.8) the notice that a ship has to stay in its orbit for another ship's rendezvous
 var lock_ship := -1   # the incoming ship that the dialog offers to jump to
 var lock_undock := false   # (0.4.12) the dialog is the one of a docked ship: its button undocks
@@ -316,6 +317,11 @@ func _build_ui() -> void:
 	lock_dialog.dialog_autowrap = true
 	lock_dialog.wrap_controls = true
 	add_child(lock_dialog)
+	route_dialog = AcceptDialog.new()   # (0.5.32)
+	route_dialog.title = "Route stopped"
+	route_dialog.dialog_autowrap = true
+	route_dialog.wrap_controls = true
+	add_child(route_dialog)
 	rescue_row = bar.add_row()
 	rescue_check = CheckButton.new()
 	rescue_check.text = "Rescue burn: raise the orbit out of the atmosphere"
@@ -1757,14 +1763,26 @@ func _route_stop(reason: String, prefix := "The route stopped: ") -> void:
 	if not route_draft.is_empty() or (not plan.is_empty() and not bool(plan["committed"])):
 		_cancel_plan()   # a draft or a plan that was not launched is closed
 	_route_restore_selection()
-	GameState.stop_route_job("%s%s" % [prefix, reason])
-	get_tree().change_scene_to_file("res://cargo.tscn")   # (0.5.29, Jon) the reason is shown on the Operations screen
+	_route_halt("%s%s" % [prefix, reason])
+
+
+## (0.5.32, Jon) The route is over with a reason. Before anything has moved the Operations screen shows it (0.5.29); a run that has started shows a pop-up on the orbit map
+## (whichever ship is selected) and the time stops, so the reason is not missed.
+func _route_halt(text: String) -> void:
+	var moved := bool(GameState.route_job.get("moved", false))
+	GameState.stop_route_job(text)
+	if moved:
+		route_dialog.dialog_text = text
+		paused = true
+		route_dialog.popup_centered(Vector2i(int(minf(520.0, get_viewport().get_visible_rect().size.x - 40.0)), 0))
+	else:
+		get_tree().change_scene_to_file("res://cargo.tscn")
 
 
 ## (0.5.31) The mission settings of the route that plans now ({} = the default plan).
 func _route_settings_now() -> Dictionary:
-	if not _route_plans_now():
-		return {}
+	if not _route_plans_now() or bool(GameState.route_job.get("back", false)):
+		return {}   # (0.5.32) the way back uses the default plan
 	var index := int(GameState.route_job["route"])
 	if index < 0 or index >= GameState.routes.size():
 		return {}
@@ -1829,6 +1847,22 @@ func _route_launch_problem() -> String:
 	return ""
 
 
+## (0.5.32) Where a leg of the route goes: the destination on the way out (with the mission settings and the cargo) or the start on the way back (the default plan, no cargo yet).
+func _route_leg(route: Dictionary, back: bool) -> Dictionary:
+	if back:
+		var start_body := str(route["from_body"])
+		return {"body": start_body, "level": str(route["from_level"]), "id": start_body, "text": str(bodies[start_body]["name"]), "receiver": -1, "settings": {}, "cargo_kg": 0.0, "resource": ""}
+	var dest_body := str(route["to_body"])
+	var leg := {"body": dest_body, "level": str(route["to_level"]), "id": dest_body, "text": str(bodies[dest_body]["name"]), "receiver": -1,
+			"settings": GameState.route_settings(route), "cargo_kg": float(route["kg"]), "resource": str(route["resource"])}
+	if str(route["to_level"]) == "ship":
+		var receiver := GameState.route_ship_index(route)
+		leg["text"] = str(route.get("to_ship", ""))
+		leg["receiver"] = receiver
+		leg["id"] = "%s%d" % [GameState.SHIP_TARGET_PREFIX, receiver]
+	return leg
+
+
 func _drive_route_job(delta: float) -> void:
 	if GameState.route_job.is_empty():
 		return
@@ -1844,13 +1878,11 @@ func _drive_route_job(delta: float) -> void:
 	var job_ship := int(job["ship"])
 	if GameState.active_ship != job_ship:
 		if bool(job.get("planning", false)):
-			GameState.stop_route_job("The route stopped: another ship was selected while the course was planned.")
-			get_tree().change_scene_to_file("res://cargo.tscn")
+			_route_halt("The route stopped: another ship was selected while the course was planned.")
 			return
 		var other_state: Dictionary = (GameState.ships[job_ship] as Dictionary)["state"]
 		if bool(other_state.get("ship_lost", false)):
-			GameState.stop_route_job("The route stopped: the ship is lost.")
-			get_tree().change_scene_to_file("res://cargo.tscn")
+			_route_halt("The route stopped: the ship is lost.")
 			return
 		if _route_ship_busy(job_ship):
 			job["note"] = "Flying. Run time to go on."
@@ -1866,25 +1898,57 @@ func _drive_route_job(delta: float) -> void:
 	if GameState.ship_lost:
 		_route_stop("the ship is lost.")
 		return
-	var route: Dictionary = GameState.routes[index]
-	var dest_body := str(route["to_body"])
-	var dest_level := str(route["to_level"])
+	var base_route: Dictionary = GameState.routes[index]
+	var route: Dictionary = GameState.route_effective(index)   # (0.5.32) with the kg of this trip
+	var back := bool(job.get("back", false))   # (0.5.32) on the way back to the start (a route that repeats)
+	var leg := _route_leg(route, back)
+	var dest_body := str(leg["body"])
+	var dest_level := str(leg["level"])
 	var resource_id := str(route["resource"])
-	var dest_text := str(bodies[dest_body]["name"])
-	var dest_id := dest_body   # (0.5.31) what the planner is sent to: the body, or the receiving ship
-	if dest_level == "ship":
-		var receiver := GameState.route_ship_index(route)
-		if receiver < 0:
-			_route_stop("the receiving ship (%s) is not in the game any more." % str(route.get("to_ship", "")))
+	var dest_text := str(leg["text"])
+	var dest_id := str(leg["id"])   # (0.5.31) what the planner is sent to: the body, or the receiving ship
+	var receiver := int(leg["receiver"])
+	if dest_level == "ship" and receiver < 0:
+		_route_stop("the receiving ship (%s) is not in the game any more." % dest_text)
+		return
+	# -1. (0.5.32, Jon) The start of a trip: a route that keeps a minimum stock waits until the stock at the destination is below it; the kg of the trip are fixed.
+	if not back and not bool(job.get("begun", true)):
+		var waiting := GameState.route_wait_text(base_route)
+		if waiting != "":
+			job["note"] = waiting
 			return
-		dest_id = "%s%d" % [GameState.SHIP_TARGET_PREFIX, receiver]
-		dest_text = str(route["to_ship"])
-	# 0. (0.5.30, Jon) Before anything moves: can the ship do the whole route (lift-off, transfer, landing)?
+		var trip_kg := GameState.route_trip_kg(base_route, job)
+		if trip_kg <= 0.0:
+			_route_restore_selection()
+			GameState.route_job = {}
+			GameSave.save()
+			message = "Route finished. %s." % GameState.route_progress_text(base_route, job)
+			return
+		job["trip_kg"] = trip_kg
+		job["begun"] = true
+		job["note"] = "Starting trip %d." % (int(job.get("trips", 0)) + 1)
+		return
+	# 0. (0.5.30, Jon) Before anything moves: can the ship do the whole leg (lift-off, transfer, landing)? (0.5.32) If it can with a full tank, it is refuelled first.
 	if not bool(job.get("checked", true)):
-		_route_dry_run(job, route)
+		_route_dry_run(job, route, leg)
+		return
+	# 0b. (0.5.32, Jon) Refuel: the place has the propellant and the full ship can do the leg.
+	if bool(job.get("refuel", false)):
+		var fill_problem := GameState.refuel_problem()
+		if fill_problem != "":
+			_route_stop("the ship cannot be refuelled: %s." % fill_problem)
+			return
+		var fill_text := GameState.load_propellant(GameState.ship_fuel_capacity_kg - GameState._tank_level())
+		job["refuel"] = false
+		job["moved"] = true
+		if GameState._tank_level() < GameState.ship_fuel_capacity_kg - 0.5:
+			_route_stop("the ship could not be refuelled. %s" % fill_text)
+			return
+		message = fill_text
+		job["note"] = "Refuelled."
 		return
 	# 1. Load at the start.
-	if not bool(job["loaded"]):
+	if not back and not bool(job["loaded"]):
 		var step := GameState.route_step(route)
 		if str(step["kind"]) == "load":
 			var before := GameState._tank_level() if resource_id == "propellant" else GameState.stock_of(resource_id)
@@ -1895,36 +1959,85 @@ func _drive_route_job(delta: float) -> void:
 				_route_stop("nothing could be loaded. %s" % text)
 				return
 			message = text
+			job["moved"] = true
 		elif str(step["kind"]) != "none":
 			_route_stop("the ship is not at the start of the route.")
 			return
 		job["loaded"] = true
 		job["note"] = "Loaded."
 		return
-	# 2. At the end: unload.
-	var at_end: bool = (str(GameState.route_step(route)["kind"]) == "hand_over") if dest_level == "ship" else GameState._ship_at_place(dest_body, dest_level)
+	# 1b. (0.5.32) On the way back from a ship in orbit: undock first (the ship is then at the start when it is in orbit round the same body).
+	if back and not GameState.docked_direct(GameState.active_ship).is_empty():
+		GameState.undock(GameState.active_ship)
+		job["note"] = "Undocked."
+		return
+	# 2. At the end: unload. (0.5.32) At the start again after the way back: the next trip begins.
+	var at_end: bool
+	if dest_level == "ship" and not back:
+		at_end = str(GameState.route_step(route)["kind"]) == "hand_over"
+	else:
+		at_end = GameState._ship_at_place(dest_body, dest_level)
+	if at_end and back:
+		job["back"] = false
+		job["begun"] = false
+		job["checked"] = false
+		job["dry"] = ""
+		job["loaded"] = false
+		job["refuel"] = false
+		job["planning"] = false
+		job["tries"] = 0
+		job["note"] = "Back at the start."
+		GameSave.save()
+		return
 	if at_end:
 		var end_step := GameState.route_step(route)
 		if str(end_step["kind"]) != "unload" and str(end_step["kind"]) != "hand_over":
 			_route_stop("nothing to unload here (%s)." % str(end_step["text"]))
 			return
+		var carried_before := GameState._tank_level() if resource_id == "propellant" else GameState.stock_of(resource_id)
 		var result := GameState.run_route_step(index)
+		var carried_after := GameState._tank_level() if resource_id == "propellant" else GameState.stock_of(resource_id)
+		var delivered := maxf(carried_before - carried_after, 0.0)
+		job["trips"] = int(job.get("trips", 0)) + 1
+		job["kg_done"] = float(job.get("kg_done", 0.0)) + delivered
+		job["moved"] = true
+		if GameState.route_repeat_mode(base_route) != "once" and delivered <= 0.001:
+			_route_stop("nothing was delivered. %s" % result)
+			return
+		if GameState.route_repeat_again(base_route, job):
+			job["back"] = true
+			job["checked"] = false
+			job["dry"] = ""
+			job["refuel"] = false
+			job["planning"] = false
+			job["tries"] = 0
+			job["note"] = "Delivered %s kg. Going back to the start." % GameState.thousands(delivered)
+			message = "Trip %d done. %s" % [int(job["trips"]), result]
+			GameSave.save()
+			return
 		_route_restore_selection()
+		var progress := GameState.route_progress_text(base_route, job)
 		GameState.route_job = {}
 		GameSave.save()
-		message = "Route finished. %s" % result
+		message = "Route finished. %s%s" % [result, (" %s." % progress) if progress != "" else ""]
 		return
-	# 3. Landed somewhere else: lift off.
+	# 3. Landed somewhere else: lift off. (0.5.32, B-122) Before that: a ship that receives the goods has to be a possible target, or the ship would lift off for nothing.
+	var flying := GameState.ship_in_transit() or not GameState.saved_plan.is_empty() or (not plan.is_empty() and bool(plan["committed"]))
+	if dest_level == "ship" and not back and not flying:
+		var target_problem := GameState.ship_target_problem(receiver, dest_body)
+		if target_problem != "":
+			_route_stop("%s %s." % [dest_text, target_problem])
+			return
 	if GameState.landed_on != "":
 		var lift_problem := GameState.lift_off_problem()
 		if lift_problem != "":
 			_route_stop(lift_problem)
 			return
 		message = GameState.lift_off()
+		job["moved"] = true
 		job["note"] = "Lifted off."
 		return
 	# 4. In flight or in a mission: wait (the player runs time).
-	var flying := GameState.ship_in_transit() or not GameState.saved_plan.is_empty() or (not plan.is_empty() and bool(plan["committed"]))
 	if flying:
 		job["note"] = "Flying to %s. Run time to go on." % dest_text
 		return
@@ -1934,7 +2047,8 @@ func _drive_route_job(delta: float) -> void:
 		if land_problem != "":
 			_route_stop(land_problem)
 			return
-		message = GameState.land()
+		message = GameState.land() + GameState.replace_heat_shield()   # (0.5.32, Jon) a new heat shield at every landing of a route run
+		job["moved"] = true
 		job["note"] = "Landed."
 		return
 	# 6. In orbit elsewhere: plan the default transfer and launch it.
@@ -1946,10 +2060,14 @@ func _drive_route_job(delta: float) -> void:
 			return   # the list of destinations is filled in the next frame
 		var at := destination_ids.find(dest_id)
 		if at < 0 and dest_level == "ship":
-			_fill_destinations(dest_id)   # (0.5.31) the ships in a circular orbit are offered as targets once the targets are brought up to date
+			_fill_destinations(dest_id)   # (0.5.31) the ships that can be targets are offered once the targets are brought up to date
 			at = destination_ids.find(dest_id)
 		if at < 0:
-			_route_stop("%s is not offered as a destination from here%s." % [dest_text, " (a ship is a target only in a circular orbit)" if dest_level == "ship" else ""])
+			var not_offered := GameState.ship_target_problem(receiver, dest_body) if dest_level == "ship" else ""
+			if not_offered != "":
+				_route_stop("%s %s." % [dest_text, not_offered])
+			else:
+				_route_stop("%s is not offered as a destination from here." % dest_text)
 			return
 		if GameState.docked_partner(GameState.active_ship) >= 0:
 			_route_stop("the ship is docked.")
@@ -1983,9 +2101,10 @@ func _drive_route_job(delta: float) -> void:
 		_route_stop("the launch did not happen.")
 		return
 	job["planning"] = false
+	job["moved"] = true
 	_route_restore_selection()
 	job["note"] = "Launched to %s." % dest_text
-	message = "Route: the %s to %s is launched. Run time to fly it; the route goes on when the ship arrives." % ["course of the mission settings" if not GameState.route_settings(route).is_empty() else "default plan", dest_text]
+	message = "Route: the %s to %s is launched. Run time to fly it; the route goes on when the ship arrives." % ["course of the mission settings" if not (leg["settings"] as Dictionary).is_empty() else "default plan", dest_text]
 	GameSave.save()
 
 
@@ -2013,7 +2132,12 @@ func _dry_origin() -> Dictionary:
 	return {"parent": str(parked["parent"]), "segment": parked["segment"]}
 
 
-func _route_dry_run(job: Dictionary, route: Dictionary) -> void:
+## (0.5.32) "The route did not start" while nothing has moved, "The route stopped" later in a run.
+func _route_dry_prefix(job: Dictionary) -> String:
+	return "The route stopped: " if bool(job.get("moved", false)) else "The route did not start: "
+
+
+func _route_dry_run(job: Dictionary, _route: Dictionary, leg: Dictionary) -> void:
 	var phase := str(job.get("dry", ""))
 	if phase == "running" and _dry_result.is_empty():
 		job["dry"] = ""   # (a game that was saved and loaded during the calculation: it starts again)
@@ -2021,20 +2145,20 @@ func _route_dry_run(job: Dictionary, route: Dictionary) -> void:
 	if phase == "":
 		var origin := _dry_origin()
 		if origin.is_empty():
-			_route_stop("the ship has no orbit to start from.", "The route did not start: ")
+			_route_stop("the ship has no orbit to start from.", _route_dry_prefix(job))
 			return
-		var dest_body := str(route["to_body"])
+		var dest_body := str(leg["body"])
 		# after a lift-off from Phobos or Deimos (or in an orbit that belongs to one) the ship goes to the default orbit of the planet: that needs a plan
 		var moon_context := (GameState.landed_on != "" and GameState.landed_on != GameState.ship_body()) \
 				or (GameState.landed_on == "" and GameState.ship_context_id != "" and GameState.ship_context_id != str(origin["parent"]))
-		var settings := GameState.route_settings(route)   # (0.5.31) the mission settings of the route
-		var to_ship: bool = str(route["to_level"]) == "ship"
-		var dest_id := dest_body
+		var settings: Dictionary = leg["settings"]   # (0.5.31) the mission settings of the route (none on the way back)
+		var to_ship: bool = str(leg["level"]) == "ship"
+		var dest_id := str(leg["id"])
 		if to_ship:
-			GameState.refresh_ship_targets()
-			dest_id = "%s%d" % [GameState.SHIP_TARGET_PREFIX, GameState.route_ship_index(route)]
-			if not GameState.bodies.has(dest_id):
-				_route_stop("%s is not in a circular orbit, so the route cannot fly to it." % str(route["to_ship"]), "The route did not start: ")
+			# (0.5.32, B-122) the same rule as the planner's list of targets, with the reason (a ship on a mission is no target)
+			var target_problem := GameState.ship_target_problem(int(leg["receiver"]), dest_body)
+			if target_problem != "" or not GameState.bodies.has(dest_id):
+				_route_stop("%s %s." % [str(leg["text"]), target_problem if target_problem != "" else "cannot be a target for a rendezvous"], _route_dry_prefix(job))
 				return
 		var target_orbit := {}
 		if not to_ship and settings.has("rp"):
@@ -2048,7 +2172,7 @@ func _route_dry_run(job: Dictionary, route: Dictionary) -> void:
 			job["dry"] = "running"
 			return
 		job["dry"] = "running"
-		job["note"] = "Checking the course to %s." % (str(route["to_ship"]) if to_ship else str(bodies[dest_body]["name"]))
+		job["note"] = "Checking the course to %s." % str(leg["text"])
 		var parent := str(origin["parent"])
 		var segment: Dictionary = origin["segment"]
 		FlightPlanner.rescue_mode = false
@@ -2084,12 +2208,12 @@ func _route_dry_run(job: Dictionary, route: Dictionary) -> void:
 	var result := _dry_result
 	_dry_result = {}
 	job["dry"] = "done"
-	var problem := _route_dry_problem(route, result)
+	var problem := _route_dry_problem(leg, result, job)
 	if problem != "":
-		_route_stop(problem, "The route did not start: ")
+		_route_stop(problem, _route_dry_prefix(job))
 		return
 	job["checked"] = true
-	job["note"] = "The ship can do the route."
+	job["note"] = "The ship can do the leg." if not bool(job.get("refuel", false)) else "The ship can do the leg when it is refuelled."
 
 
 func _poll_dry_thread() -> void:
@@ -2106,20 +2230,23 @@ func _poll_dry_thread() -> void:
 	_dry_result = (outcome as Dictionary) if outcome is Dictionary else {"error": "The course calculation failed (see the Godot output)."}
 
 
-## "" when the ship can do the whole route, else why not. `result` is the plan of the transfer (or says that there is none).
-func _route_dry_problem(route: Dictionary, result: Dictionary) -> String:
-	var dest_body := str(route["to_body"])
-	var dest_name := str(bodies[dest_body]["name"])
+## "" when the ship can do the whole leg, else why not. `result` is the plan of the transfer (or says that there is none).
+## (0.5.32, Jon) A ship that cannot do it with the fuel it has, but can with a full tank, is refuelled where it is (job["refuel"]): if the place has the propellant (else the run stops).
+func _route_dry_problem(leg: Dictionary, result: Dictionary, job: Dictionary) -> String:
+	var dest_body := str(leg["body"])
+	var dest_name := str(leg["text"])
 	if result.has("error"):
 		return "no course to %s: %s" % [dest_name, str(result["error"])]
 	if str(result.get("outcome", "ok")) != "ok":
 		return str(result.get("outcome_text", "the course to %s does not end well." % dest_name))
 	if str(result.get("warning", "")) != "":
 		return "the course to %s has a warning: %s" % [dest_name, str(result["warning"])]
+	var cargo_kg := float(leg["cargo_kg"])
+	var hauls_propellant := str(leg["resource"]) == "propellant"
 	var dv_lift := 0.0
 	if GameState.landed_on != "":
 		dv_lift = GameState.liftoff_dv_kms(GameState.landed_on)
-		var kg := float(route["kg"]) if str(route["resource"]) != "propellant" else 0.0
+		var kg := cargo_kg if not hauls_propellant else 0.0
 		var twr := ShipCalc.liftoff_twr(GameState.ship_thrust_kn, GameState.ship_total_mass_kg() + kg, GameState.surface_gravity_ms2(GameState.landed_on))
 		if twr < ShipCalc.LIFTOFF_MIN_TWR:
 			return "too little thrust to lift off from %s (thrust-to-weight %s, %s needed)." % [str(bodies[GameState.landed_on]["name"]), String.num(twr, 2), String.num(ShipCalc.LIFTOFF_MIN_TWR, 2)]
@@ -2128,23 +2255,31 @@ func _route_dry_problem(route: Dictionary, result: Dictionary) -> String:
 	if not follow.is_empty():
 		dv_transfer += float(follow["dv_departure"]) + float(follow["dv_arrival"])
 	var dv_landing := 0.0
-	if str(route["to_level"]) == "ground":
+	if str(leg["level"]) == "ground":
 		var check := GameState.landing_check(dest_body, GameState.aids_of_design(GameState.ship_design), GameState.ship_thrust_kn, GameState.ship_total_mass_kg(), GameState.ship_total_mass_kg())
 		if not bool(check["can"]) and not bool(check["free"]):
 			return "too little thrust to land on %s (thrust-to-weight %s, %s needed)." % [dest_name, String.num(float(check["twr_ship"]), 2), String.num(float(check["twr"]), 2)]
 		dv_landing = 0.0 if bool(check["free"]) else float(check["dv_kms"])
 	var needed := (dv_lift + dv_transfer + dv_landing) * ROUTE_DRY_MARGIN
-	# the ship with the cargo of the route on board (propellant that is hauled is counted as fuel, up to the tank)
+	# the ship with the cargo of the leg on board (propellant that is hauled is counted as fuel, up to the tank)
 	var dry_mass := GameState.dry_mass_kg()
-	var fuel := GameState.ship_fuel_kg
-	if str(route["resource"]) == "propellant":
-		fuel = minf(GameState.ship_fuel_capacity_kg, fuel + float(route["kg"]))
+	var fuel := GameState._tank_level()
+	if hauls_propellant:
+		fuel = minf(GameState.ship_fuel_capacity_kg, fuel + cargo_kg)
 	else:
-		dry_mass += float(route["kg"])
+		dry_mass += cargo_kg
 	var available := GameState.ship_ve_ms * log((dry_mass + fuel) / dry_mass) / 1000.0
-	if needed > available + 0.00001:
-		return "the ship cannot do the whole route: lift-off %s + transfer %s + landing %s km/s, %s km/s with the %s%% margin, but the ship has %s km/s with the cargo on board." % [
-				String.num(dv_lift, 2), String.num(dv_transfer, 2), String.num(dv_landing, 2), String.num(needed, 2), String.num((ROUTE_DRY_MARGIN - 1.0) * 100.0, 0), String.num(available, 2)]
+	if needed <= available + 0.00001:
+		return ""
+	var available_full := GameState.ship_ve_ms * log((dry_mass + GameState.ship_fuel_capacity_kg) / dry_mass) / 1000.0
+	var numbers := "lift-off %s + transfer %s + landing %s km/s, %s km/s with the %s%% margin" % [
+			String.num(dv_lift, 2), String.num(dv_transfer, 2), String.num(dv_landing, 2), String.num(needed, 2), String.num((ROUTE_DRY_MARGIN - 1.0) * 100.0, 0)]
+	if needed > available_full + 0.00001:
+		return "the ship cannot do the whole leg to %s: %s, but even with a full tank the ship has only %s km/s with the cargo on board." % [dest_name, numbers, String.num(available_full, 2)]
+	var fill_problem := GameState.refuel_problem()
+	if fill_problem != "":
+		return "the ship has to be refuelled for the leg to %s (%s, the tank gives %s km/s), but %s." % [dest_name, numbers, String.num(available, 2), fill_problem]
+	job["refuel"] = true
 	return ""
 
 
@@ -3093,7 +3228,7 @@ func _info_text() -> String:
 				(1.0 - GameState.shield_used_share()) * 100.0, GameState.ship_health * 100.0])
 	lines.append("Budget: %s EUR" % GameState.thousands(GameState.budget_eur))
 	if not GameState.route_job.is_empty() and int(GameState.route_job["route"]) < GameState.routes.size():   # (0.5.28)
-		lines.append("Route: %s | %s" % [GameState.route_text(GameState.routes[int(GameState.route_job["route"])]), str(GameState.route_job.get("note", ""))])
+		lines.append("Route: %s | %s" % [GameState.route_text(GameState.routes[int(GameState.route_job["route"])]), GameState.route_job_text()])
 	if UserSettings.flag("show_frame_rate"):
 		lines.append("Frame rate: %d fps (limit %d)" % [Engine.get_frames_per_second(), int(UserSettings.number("frame_cap"))])
 	if UserSettings.flag("show_new_course"):
@@ -3965,6 +4100,9 @@ func _notification(what: int) -> void:
 		return
 	if is_instance_valid(event_dialog):
 		_on_event_closed()
+		return
+	if is_instance_valid(route_dialog) and route_dialog.visible:
+		route_dialog.hide()
 		return
 	for dialog: ConfirmationDialog in [launch_dialog, lock_dialog, transfer_dialog, abort_dialog]:
 		if is_instance_valid(dialog) and dialog.visible:

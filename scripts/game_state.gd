@@ -507,6 +507,34 @@ static func refresh_ship_targets() -> void:
 			(bodies[id] as Dictionary)["stale"] = true
 
 
+## (0.5.32, B-122) "" when ship `index` can be the target of a rendezvous of the selected ship in orbit round `body_id` now, else why not (words that follow the ship's name).
+## One rule for the button, the dry run and the driver of an automatic route: the same conditions as refresh_ship_targets uses for the list of targets.
+static func ship_target_problem(index: int, body_id: String) -> String:
+	if index < 0 or index >= ships.size():
+		return "is not in the game any more"
+	if index == active_ship:
+		return "is the ship that runs the route"
+	refresh_ship_targets()
+	var state: Dictionary = (ships[index] as Dictionary)["state"]
+	if bool(state["ship_lost"]):
+		return "is lost"
+	if str(state.get("landed_on", "")) != "":
+		return "has landed"
+	if docked_group(active_ship).has(index):
+		return "is docked with this ship"
+	var ship_legs: Array = state["legs"]
+	var leg_at := _leg_index_in(ship_legs, time_jd)
+	var leg: Dictionary = ship_legs[leg_at]
+	if str(leg["kind"]) != "orbit" or leg_at != ship_legs.size() - 1 or not _plan_finished_in(state):
+		return "has begun a mission or is manoeuvring, so it cannot be a target for a rendezvous until it has finished"
+	if str(leg["parent"]) != body_id:
+		return "is not in orbit round %s" % (str(bodies[body_id]["name"]) if bodies.has(body_id) else body_id)
+	var id := "%s%d" % [SHIP_TARGET_PREFIX, index]
+	if not bodies.has(id) or bool((bodies[id] as Dictionary).get("stale", false)):
+		return "is in an orbit that cannot be a target (its periapsis is in the atmosphere)"
+	return ""
+
+
 ## (0.4.12) Docking. A rendezvous with a ship that ends (the last plan, not a stage 1 with a phasing to come) docks the ship with its target: the ship
 ## takes over the orbit of the target (the two are at the same place and stay together), `docked_with` is set on the ship that arrived and a message is
 ## made. The ships stay separate ships. While docked neither can plan a manoeuvre; "Undock" ends the link (the ships stay on the same orbit).
@@ -3804,6 +3832,173 @@ static func route_text(route: Dictionary) -> String:
 	return "%s kg %s: %s to %s" % [thousands(float(route["kg"])), _route_good_name(str(route["resource"])), _route_place_text(str(route["from_body"]), str(route["from_level"])), end_text]
 
 
+## (0.5.32, Jon) Repeat options of a route (they are kept apart from the mission settings): {"mode": "once" | "count" | "quantity" | "stock" | "forever", "n": trips, "kg": kg in all, "stock": kg to keep}; {} = once.
+const REPEAT_MODES: Array = ["once", "count", "quantity", "stock", "forever"]
+
+
+static func route_repeat(route: Dictionary) -> Dictionary:
+	return route.get("repeat", {}) as Dictionary
+
+
+static func route_repeat_mode(route: Dictionary) -> String:
+	var mode := str(route_repeat(route).get("mode", "once"))
+	return mode if REPEAT_MODES.has(mode) else "once"
+
+
+static func set_route_repeat(index: int, repeat: Dictionary) -> void:
+	if index < 0 or index >= routes.size():
+		return
+	if repeat.is_empty() or str(repeat.get("mode", "once")) == "once":
+		(routes[index] as Dictionary).erase("repeat")
+	else:
+		(routes[index] as Dictionary)["repeat"] = repeat
+	GameSave.save()
+
+
+## One line about the repeat options ("" for a route that runs once).
+static func route_repeat_text(route: Dictionary) -> String:
+	var repeat := route_repeat(route)
+	match route_repeat_mode(route):
+		"count":
+			return "%d times" % maxi(int(repeat.get("n", 1)), 1)
+		"quantity":
+			return "until %s kg have been delivered" % thousands(float(repeat.get("kg", 0.0)))
+		"stock":
+			return "keeps at least %s kg in stock at the destination" % thousands(float(repeat.get("stock", 0.0)))
+		"forever":
+			return "for ever"
+	return ""
+
+
+## The cargo depot of the player at the destination of a route (ground or orbit), {} if there is none (or the end is a ship).
+static func route_dest_depot(route: Dictionary) -> Dictionary:
+	var level := str(route["to_level"])
+	if level == "ship":
+		return {}
+	for facility in facilities_at(str(route["to_body"])):
+		if str(facility["kind"]) == "depot" and is_player_built(facility) and is_ground_facility(facility) == (level == "ground"):
+			return facility
+	return {}
+
+
+## "" when the repeat options of the route can run, else why not.
+static func route_repeat_problem(route: Dictionary) -> String:
+	match route_repeat_mode(route):
+		"stock":
+			if str(route["to_level"]) == "ship":
+				return "Keeping a minimum stock does not work for a ship in orbit: pick a depot as the destination."
+			if route_dest_depot(route).is_empty():
+				return "Keeping a minimum stock needs a cargo depot of yours at the destination."
+		"quantity":
+			if float(route_repeat(route).get("kg", 0.0)) <= 0.0:
+				return "Enter how many kg the route has to deliver in all."
+	return ""
+
+
+## The kg of the good at the destination depot of a route (for the minimum stock).
+static func route_dest_stock(route: Dictionary) -> float:
+	var depot := route_dest_depot(route)
+	if depot.is_empty():
+		return 0.0
+	return float(facility_goods(depot).get(str(route["resource"]), 0.0))
+
+
+## The kg that the next trip carries: the route's amount, less for the last trip of a run "until a quantity has been delivered".
+static func route_trip_kg(route: Dictionary, job: Dictionary) -> float:
+	var kg := float(route["kg"])
+	if route_repeat_mode(route) == "quantity":
+		kg = minf(kg, maxf(float(route_repeat(route).get("kg", 0.0)) - float(job.get("kg_done", 0.0)), 0.0))
+	return kg
+
+
+## After a delivery: does the run go on with another trip? (the numbers of the job are up to date)
+static func route_repeat_again(route: Dictionary, job: Dictionary) -> bool:
+	var repeat := route_repeat(route)
+	match route_repeat_mode(route):
+		"count":
+			return int(job.get("trips", 0)) < maxi(int(repeat.get("n", 1)), 1)
+		"quantity":
+			return float(job.get("kg_done", 0.0)) < float(repeat.get("kg", 0.0)) - 0.001
+		"stock", "forever":
+			return true
+	return false
+
+
+## "" when the next trip can start now; else why the ship waits (keeping a minimum stock at the destination).
+static func route_wait_text(route: Dictionary) -> String:
+	if route_repeat_mode(route) != "stock":
+		return ""
+	var have := route_dest_stock(route)
+	var wanted := float(route_repeat(route).get("stock", 0.0))
+	if have + 0.001 >= wanted:
+		return "Waiting: the stock of %s at %s is %s kg (at least %s kg are kept)." % [_route_good_name(str(route["resource"])), _route_place_text(str(route["to_body"]), str(route["to_level"])), thousands(have), thousands(wanted)]
+	return ""
+
+
+## How far the run is ("" for a route that runs once).
+static func route_progress_text(route: Dictionary, job: Dictionary) -> String:
+	var trips := int(job.get("trips", 0))
+	var repeat := route_repeat(route)
+	match route_repeat_mode(route):
+		"count":
+			return "%d of %d trips done" % [trips, maxi(int(repeat.get("n", 1)), 1)]
+		"quantity":
+			return "%s of %s kg delivered in %d trips" % [thousands(float(job.get("kg_done", 0.0))), thousands(float(repeat.get("kg", 0.0))), trips]
+		"stock", "forever":
+			return "%d trips done, %s kg delivered" % [trips, thousands(float(job.get("kg_done", 0.0)))]
+	return ""
+
+
+## What the running route says about itself: the step and how far the run is.
+static func route_job_text() -> String:
+	if route_job.is_empty():
+		return ""
+	var text := str(route_job.get("note", ""))
+	var index := int(route_job["route"])
+	if index >= 0 and index < routes.size():
+		var progress := route_progress_text(routes[index], route_job)
+		if progress != "":
+			text += " (%s)" % progress
+	return text
+
+
+## (0.5.32) The route with the kg of the trip that runs now (a run "until a quantity has been delivered" carries less on its last trip).
+static func route_effective(index: int) -> Dictionary:
+	var route: Dictionary = (routes[index] as Dictionary).duplicate()
+	if not route_job.is_empty() and int(route_job["route"]) == index and route_job.has("trip_kg"):
+		route["kg"] = float(route_job["trip_kg"])
+	return route
+
+
+## (0.5.32, Jon) "" when the tank of the ship can be filled up where it is (the depot has the propellant, or the shipyard sells it and the budget pays), else why not.
+static func refuel_problem() -> String:
+	var room := ship_fuel_capacity_kg - _tank_level()
+	if room <= 0.5:
+		return ""
+	var place := propellant_place()
+	if place.is_empty():
+		return "there is no cargo depot or shipyard here to refuel at"
+	if not is_player_built(place):
+		var price := propellant_price_here()
+		if price <= 0.0:
+			return "%s does not sell propellant" % str(place["name"])
+		if budget_eur < room * price:
+			return "the budget (%s EUR) does not pay for %s kg of propellant at %s EUR/kg" % [thousands(budget_eur), thousands(room), thousands(price)]
+		return ""
+	var stock := float(facility_goods(place).get("propellant", 0.0))
+	if stock + 0.001 < room:
+		return "%s has %s kg of propellant, the tank needs %s kg" % [str(place["name"]), thousands(stock), thousands(room)]
+	return ""
+
+
+## (0.5.32, Jon) A ship that lands in a route run gets a new heat shield (a cheat until shields are made). Returns the text to add to the message ("" if it was not worn).
+static func replace_heat_shield() -> String:
+	if shield_used_mj_m2 <= 0.0:
+		return ""
+	shield_used_mj_m2 = 0.0
+	return " The heat shield was replaced."
+
+
 ## Saves a new route. Returns a message.
 static func add_route(resource_id: String, kg: float, from_body: String, from_level: String, to_body: String, to_level: String, to_ship := "") -> String:
 	if resource_id != "propellant" and not resource_types.has(resource_id):
@@ -3917,14 +4112,14 @@ static func route_auto_problem(index: int) -> String:
 		if receiver == active_ship:
 			return "The ship cannot deliver to itself."
 		if receiver >= 0:
-			var in_orbit := false
-			for entry: Dictionary in ships_at(str(route["to_body"])):
-				if int(entry["index"]) == receiver and not bool(entry["landed"]):
-					in_orbit = true
-			if not in_orbit:
-				return "%s has to be in orbit round %s." % [str(route["to_ship"]), str(bodies[str(route["to_body"])]["name"])]
+			var target_problem := ship_target_problem(receiver, str(route["to_body"]))   # (0.5.32, B-122) the rule of the planner
+			if target_problem != "":
+				return "%s %s." % [str(route["to_ship"]), target_problem]
 		else:
 			return "Pick the receiving ship again: delete the route and add it with a ship."
+	var repeat_problem := route_repeat_problem(route)   # (0.5.32)
+	if repeat_problem != "":
+		return repeat_problem
 	if ship_lost:
 		return "The ship is lost."
 	if not docked_direct(active_ship).is_empty():
@@ -3941,7 +4136,8 @@ static func start_route_job(index: int) -> String:
 	var problem := route_auto_problem(index)
 	if problem != "":
 		return problem
-	route_job = {"route": index, "ship": active_ship, "checked": false, "dry": "", "loaded": false, "planning": false, "note": "Checking that the ship can do the whole route."}
+	route_job = {"route": index, "ship": active_ship, "checked": false, "dry": "", "loaded": false, "planning": false, "note": "Checking that the ship can do the whole route.",
+			"begun": false, "trips": 0, "kg_done": 0.0, "back": false, "refuel": false, "moved": false}   # (0.5.32) the repeat cycle
 	GameSave.save()
 	return "Route started: %s. The orbit map carries it out as time runs." % route_text(routes[index])
 
@@ -3959,7 +4155,7 @@ static func stop_route_job(reason: String) -> void:
 static func run_route_step(index: int) -> String:
 	if index < 0 or index >= routes.size():
 		return "There is no such route."
-	var route: Dictionary = routes[index]
+	var route: Dictionary = route_effective(index)   # (0.5.32) the kg of this trip
 	var step := route_step(route)
 	var resource_id := str(route["resource"])
 	var kg := float(route["kg"])
